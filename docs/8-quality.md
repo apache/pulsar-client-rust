@@ -19,7 +19,7 @@ under the License.
 
 # 8. Quality
 
-> Previous: [7. Public API](7-api.md).
+> Previous: [7. Public API](7-api.md). Next: [9. Classic API](9-classic-api.md).
 
 ## 1. Observability
 

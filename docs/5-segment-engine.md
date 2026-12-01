@@ -23,8 +23,8 @@ under the License.
 
 The segment engine is the classic Pulsar producer, consumer and reader for **one topic**: a `segment://`
 topic, or the `persistent://` topic wrapped by a legacy segment. The scalable layer creates one per segment
-it uses ([6](6-scalable-topics.md)). Applications never see it. A classic-API crate could build on it later
-([1](1-scope.md) §6).
+it uses ([6](6-scalable-topics.md)). Applications never see it. The classic-API crate is planned on it
+([9](9-classic-api.md)).
 
 Each object is a protocol state machine in `apache-pulsar-protocol` (registration, pending requests, flow
 permits, ack tracking), driven by a task on its loop that connects it through the connection layer

@@ -43,6 +43,7 @@ I/O: io_uring on Linux, IOCP on Windows, and a polling backend elsewhere.
 | 6 | [Scalable topics](docs/6-scalable-topics.md) | Layout tracking, routing, the producer, the three consumer types, assignment, key-shared and the migration bridge. |
 | 7 | [Public API](docs/7-api.md) | The Rust API: types, builders, sending, acknowledgment, errors, schemas, identifiers, close and the blocking API. |
 | 8 | [Quality](docs/8-quality.md) | Observability, testing, compatibility, versioning and releases. |
+| 9 | [Classic API](docs/9-classic-api.md) | Proposed: the classic (v4) API in a crate of its own, the crates it shares with `apache-pulsar`, and what the engine needs for it. |
 | | [Plan](PLAN.md) | Milestones, from removing the main risks to a conformant client. |
 
 Spec references are written as *document §section*, for example *client-behavior §6*. They name the
@@ -62,12 +63,16 @@ documents in `spec/scalable-topics/` of `apache/pulsar`. The design cites the sp
 | Serialized MessageId and Checkpoint use the Java V5 encoding | Decided | [7](docs/7-api.md) |
 | `tracing` for logs; metrics through [nanometer](https://github.com/merlimat/nanometer), named as in the Java client | Decided | [8](docs/8-quality.md) |
 | Port the scenarios of the Java V5 tests | Decided | [8](docs/8-quality.md) |
-| A base for other language SDKs, possibly with a classic-API crate | Later phase | [1](docs/1-scope.md) |
+| A base for other language SDKs | Later phase | [1](docs/1-scope.md) |
+| A classic (v4) API, in a crate of its own, for other languages to wrap | Decided | [9](docs/9-classic-api.md) |
+| The engine, connections and loops in `apache-pulsar-core`, under `apache-pulsar` and `apache-pulsar-classic` | Proposed | [9](docs/9-classic-api.md) |
+| The classic crate supports every Pulsar release line still maintained | Proposed | [9](docs/9-classic-api.md) |
+| The classic crate comes after the first release | Proposed | [9](docs/9-classic-api.md) |
 | Protobuf library: `buffa`, with proto2-default accessors and open enums for `BaseCommand.type` | Decided | [3](docs/3-protocol.md) |
 | `send` shape: a plain lazy future, with ordering covered in rustdoc and examples | Leaning | [7](docs/7-api.md) |
-| Crate split and which crates carry semver guarantees | Proposed | [2](docs/2-architecture.md) |
+| Crate split and which crates carry semver guarantees | Proposed | [2](docs/2-architecture.md), [9](docs/9-classic-api.md) |
 | Producer batching: the batch format for every entry from the start, one message per batch first, then multi-message batches with entry-bucketing | Decided | [5](docs/5-segment-engine.md), [Plan](PLAN.md) |
-| Brokers before 5.0: not supported, with no classic fallback | Decided | [1](docs/1-scope.md) |
+| Brokers before 5.0: not supported by `apache-pulsar`, with no classic fallback in it | Decided | [1](docs/1-scope.md) |
 | Codecs: `lz4_flex`, `flate2` on `miniz_oxide`, `snap`, and `zstd` on the C `libzstd`, each behind a feature, all on by default | Decided | [3](docs/3-protocol.md) |
 
 ## Spec gaps to raise upstream
