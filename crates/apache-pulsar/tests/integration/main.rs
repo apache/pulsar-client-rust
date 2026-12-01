@@ -322,7 +322,7 @@ fn keys_keep_their_order_across_a_split(env: &Env) {
 }
 
 /// The migration bridge: a partitioned `persistent://` topic is a synthetic layout of legacy segments, and keys
-/// go to the partition a v4 producer would pick.
+/// go to the partition a v4 producer set to `Murmur3_32Hash` would pick (spec gap 32).
 fn a_partitioned_topic_routes_like_v4(env: &Env) {
     let name = unique("legacy");
     let topic = format!("persistent://public/default/{name}");

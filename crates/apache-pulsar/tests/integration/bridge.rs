@@ -123,7 +123,8 @@ fn segment(id: &MessageId) -> u64 {
     id.to_string().split(':').next().unwrap().parse().unwrap()
 }
 
-/// The partition a v4 producer sends `key` to: on a synthetic layout, the id of the legacy segment.
+/// The partition the bridge sends `key` to: on a synthetic layout, the id of the legacy segment. A v4 producer picks
+/// it too when set to `Murmur3_32Hash`, but not with Java's default, `JavaStringHash` (spec gap 32).
 fn partition_of(key: &str, partitions: u32) -> u64 {
     if partitions == 0 { 0 } else { u64::from(KeyHash::of(key.as_bytes()).partition(partitions)) }
 }
@@ -135,7 +136,7 @@ fn text(messages: &[Message<Vec<u8>>]) -> Vec<String> {
 /// Java's `V5RegularTopicInteropTest`, with the Java clients running throughout: on a regular topic, partitioned and
 /// not, a v4 producer and a v4 consumer run beside a Rust producer, Queue consumer and Checkpoint consumer. Every
 /// consumer gets every message both producers stored, and the Rust producer sends each key to the partition a v4
-/// producer would.
+/// producer set to `Murmur3_32Hash` would (spec gap 32). The v4 producer, `pulsar-perf`, sends no keys.
 fn v4_and_rust_clients_share_a_regular_topic(env: &Env) {
     for partitions in [0, 3] {
         let (topic, _) = regular_topic(env, "side-by-side", partitions);

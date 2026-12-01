@@ -26,8 +26,9 @@ under the License.
 1. **A conformant scalable-topics client.** It implements the spec's required core (*conformance* §2,
    C1–C15) and no optional capability halfway (*conformance* §4).
 2. **It also works on existing topics.** Through the migration bridge (*compatibility* §1), a
-   `persistent://` topic, partitioned or not, is used with the same API, and keys keep their v4
-   key-to-partition routing. This is also how pulsar-rs users move to this client.
+   `persistent://` topic, partitioned or not, is used with the same API, and keys keep the partitions
+   that a v4 producer set to `Murmur3_32Hash` gives them ([spec gap 32](../DESIGN.md#spec-gaps-to-raise-upstream)).
+   This is also how pulsar-rs users move to this client.
 3. **Idiomatic Rust.** Each spec operation maps to Rust conventions, and the type system enforces what the
    spec allows: for example, only a Stream consumer has a cumulative ack ([7](7-api.md)).
 4. **Thread-per-core performance.** All the state of a producer or consumer lives on one event loop, with

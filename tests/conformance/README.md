@@ -60,8 +60,10 @@ messages were sent.
 ### Routing
 
 **`routing-vectors`** (C2; no broker). For each key of `routing.json`: the raw and masked 32-bit Murmur3 hashes of
-its UTF-8 bytes, the segment hash (the high 16 bits), the entry-bucket hash (the low 16 bits), and the partition a
-v4 producer picks among N partitions, for each N listed. *Passes* when the SDK computes every one of them as listed.
+its UTF-8 bytes, the segment hash (the high 16 bits), the entry-bucket hash (the low 16 bits), and the partition the
+all-legacy routing picks among N partitions, for each N listed: a v4 producer picks the same only when set to
+`Murmur3_32Hash` ([spec gap 32](../../DESIGN.md#spec-gaps-to-raise-upstream)). *Passes* when the SDK computes every
+one of them as listed.
 *This client:* [`routing_vectors.rs`](../../crates/apache-pulsar-protocol/tests/routing_vectors.rs)
 `routing_matches_java`.
 
@@ -72,8 +74,8 @@ holds the key's segment hash in the layout `get-metadata` returns, and every seg
 read from its id: the reference client prints it. *This client:* `conformance::routing_across_clients`.
 
 **`legacy-routing`** (C2, the migration bridge). A partitioned `persistent://` topic of three partitions. The SDK's
-producer sends keyed messages to it. *Passes* when each key's messages are in the partition a v4 producer picks
-(`routing.json`'s partition for N = 3), read back with the reference client. *This client:*
+producer sends keyed messages to it. *Passes* when each key's messages are in the partition the spec's mod-N routing
+picks (`routing.json`'s partition for N = 3), read back with the reference client. *This client:*
 `conformance::legacy_routing`.
 
 ### Layout changes during traffic

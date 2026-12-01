@@ -353,8 +353,10 @@ A `persistent://` name resolves to a **synthetic layout** of legacy segments, ea
 one segment for a non-partitioned topic, one per partition for a partitioned one (*compatibility* §1).
 
 - The per-segment producers and consumers attach to the wrapped `persistent://` names directly.
-- While every active segment is legacy, keyed messages route mod-N (§3.1). So each key keeps its v4 partition,
-  and v4 and v5 clients can run side by side during a migration.
+- While every active segment is legacy, keyed messages route mod-N (§3.1), as a v4 producer set to `Murmur3_32Hash`
+  routes them. So such a v4 producer and a v5 one can run side by side during a migration, each key on one
+  partition. A v4 producer with Java's default, `JavaStringHash`, or the C++ client's, `BoostHash`, sends most keys
+  to another partition ([spec gap 32](../DESIGN.md#spec-gaps-to-raise-upstream)).
 - Each per-segment producer and consumer on a legacy segment carries `__pulsar.v5.managed=true`. The broker's
   migration refuses a topic while a client without it, a v4 one, is attached, unless forced.
 - The 5.0.1 controller serves only migrated topics, so the Stream consumer and the members of a Checkpoint consumer
