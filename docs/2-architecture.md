@@ -81,9 +81,9 @@ This gives three things:
 | `apache-pulsar-protocol` | Generated protobuf types, framing, and the sans-IO connection and producer/consumer protocol state machines. No I/O, no runtime. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
 | `apache-pulsar-testkit` | The simulated broker and test helpers. | Not published at first. |
 
-Few published crates mean few semver commitments. The segment engine stays a module of `apache-pulsar`.
-If a classic-API crate comes later, it either lives in `apache-pulsar` as a module or feature, or the engine
-moves into its own crate then.
+Few published crates mean few semver commitments. The segment engine stays a module of `apache-pulsar` for now.
+A classic-API crate is planned, in a crate of its own: [9](9-classic-api.md) §3 proposes moving the engine, the
+connections and the loops into a crate that both build on.
 
 ## 4. Event loops
 

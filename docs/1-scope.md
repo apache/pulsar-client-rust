@@ -75,7 +75,8 @@ on a 5.0 broker. On an older broker, the first create or subscribe fails with a 
 watch, as in the Java client.
 
 There is no fallback for brokers before 5.0. Applications on older brokers upgrade the broker first, or keep
-using a classic client until then.
+using a classic client until then. The classic-API crate is proposed to support older brokers too
+([9](9-classic-api.md) §8).
 
 ## 4. Platforms and toolchain
 
@@ -90,7 +91,7 @@ using a classic client until then.
 
 ## 5. Non-goals for now
 
-- A classic (v4) public API.
+- A classic (v4) public API in `apache-pulsar`. One is planned in a crate of its own ([9](9-classic-api.md)).
 - Bindings for other languages (§6).
 - An admin REST client, beyond a test-only helper for driving splits and merges ([8](8-quality.md)).
 - Geo-replication of scalable topics, which the spec doesn't cover yet.
@@ -101,14 +102,15 @@ using a classic client until then.
 
 ## 6. Later phases
 
-Once the Rust SDK is proven, it can become the core that other language clients wrap, possibly with a
-classic-API crate. The design keeps this possible without building it now:
+Once the Rust SDK is proven, it can become the core that other language clients wrap, with a classic-API crate
+([9](9-classic-api.md)). The design keeps this possible without building it now:
 
 - the thread-safe API owns its threads and doesn't need a runtime from the caller;
 - configuration is plain data (structs with public fields, behind builders), which maps onto a C ABI or
   onto bindings like PyO3 and napi-rs;
 - the single-topic segment engine ([5](5-segment-engine.md)) already implements classic producers and
-  consumers on one topic, which a classic API would need.
+  consumers on one topic, which the classic crate builds on once the producer's single-topic part is carved out
+  ([9](9-classic-api.md) §7).
 
 ## 7. Open questions
 

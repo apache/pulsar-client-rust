@@ -244,7 +244,57 @@ itself, would too. An ignored test pins it until it is fixed.
 
 In rough order: OAuth2 authentication, dead-letter policy, namespace subscription, transactions, end-to-end
 encryption, chunking, Windows as a tested platform. Then the later phase: a base for other language SDKs
-([1](docs/1-scope.md) §6).
+([1](docs/1-scope.md) §6). The classic API, below, is part of it; where it goes in this order is open
+([9](docs/9-classic-api.md) §12).
 
 After M2, the three consumer milestones (M3–M5) can proceed in parallel. They share the segment consumer from M3,
 so its subscription and ack parts land first.
+
+## The classic API (proposed)
+
+A classic (v4) API in a crate of its own, so that other languages can wrap this client's core
+([9](docs/9-classic-api.md)). These steps are proposed. The crates' layout and names, the brokers they support, and
+whether they wait for the first release are open questions there (§12).
+
+### 1. The engine apart from the scalable layer
+
+- A single-topic producer, carved out of the scalable producer, and each task's work on one topic apart from its
+  following of layouts ([9](docs/9-classic-api.md) §7).
+- `apache-pulsar-core`: the driver, the connections, the loops and the engine, moved out of `apache-pulsar`, and
+  its place in the release ([9](docs/9-classic-api.md) §10).
+
+**Checks:** the existing tests pass unchanged, and `apache-pulsar`'s public API doesn't change.
+
+### 2. Producer
+
+- `apache-pulsar-classic`: the client, and the producer on a topic partitioned or not: partitioned metadata,
+  routing modes, hashing schemes, partition-count updates, batching, compression, access modes and dedup
+  ([9](docs/9-classic-api.md) §6.1).
+- `MessageId`, the errors, and the producer in the three APIs ([9](docs/9-classic-api.md) §5).
+
+**Checks:** a Java v4 consumer reads what Rust produces, keys land on the partitions Java's producer picks, and
+message-id bytes round-trip with Java, against a broker of each supported line ([9](docs/9-classic-api.md) §8).
+
+### 3. Consumer
+
+- Exclusive, Shared, Failover and `Key_Shared` subscriptions; acks, negative acks, the ack timeout, seek and
+  unsubscribe; partitioned topics ([9](docs/9-classic-api.md) §6.2).
+
+**Checks:** a Java v4 producer and a Rust consumer on each subscription type, and Java and Rust consumers on one
+subscription. Failover moves the active consumer when it closes. Seek works by id and by time.
+
+### 4. Several topics, and the reader
+
+- Consumers on a list of topics or on a pattern, with the topic-list watch ([9](docs/9-classic-api.md) §6.3).
+- The reader ([9](docs/9-classic-api.md) §6.4).
+
+**Checks:** a pattern consumer picks up a topic created after it subscribed. A reader starts at the earliest, the
+latest and a stored id, inclusive or not.
+
+### 5. Java's v4 tests
+
+- The client scenarios of Java's v4 tests, mapped as `tests/PORTING.md` maps the V5 ones, and those in scope
+  ported ([9](docs/9-classic-api.md) §9).
+
+Whatever the order, the capabilities in the list above are built once, in the shared engine, for both crates. The
+bindings come after the classic API ([9](docs/9-classic-api.md) §11).
