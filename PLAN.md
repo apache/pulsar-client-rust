@@ -265,6 +265,11 @@ whether they wait for the first release are open questions there (§12).
 
 **Checks:** the existing tests pass unchanged, and `apache-pulsar`'s public API doesn't change.
 
+The single-topic producer is carved out: `SegmentProducer`, in the protocol crate, registers, batches, writes and
+completes one topic's messages, and hands back what a terminated topic didn't store. The scalable producer runs one
+on each segment, as the Queue consumer runs a `SegmentConsumer`, and keeps the routing, the parking and the holding.
+The existing tests pass unchanged.
+
 ### 2. Producer
 
 - `apache-pulsar-classic`: the client, and the producer on a topic partitioned or not: partitioned metadata,

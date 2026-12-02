@@ -124,8 +124,9 @@ was not stored, and goes to the successors without being duplicated.
 **Close** sends `CommandCloseProducer` and waits for the answer, which comes once the broker has written what it
 had: those messages complete. What was never written fails with `AlreadyClosed`, as in Java.
 
-All of a scalable producer's segment producers are state in one sans-IO machine (`apache-pulsar-protocol`'s
-`producer` module), run by one task on its loop.
+Each segment's producer is a sans-IO machine of its own, `apache-pulsar-protocol`'s `SegmentProducer`, as each
+segment's consumer is a `SegmentConsumer`. The scalable producer holds those of its segments, and one task on its loop
+runs it.
 
 ## 3. Consumer
 
