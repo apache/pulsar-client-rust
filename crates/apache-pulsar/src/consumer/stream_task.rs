@@ -18,8 +18,8 @@
 //! The task that runs one Stream consumer on its loop.
 //!
 //! It owns the sans-IO [`StreamConsumer`], and does what it asks: it registers with the topic's controller and leaves
-//! it, looks up and connects each assigned segment, subscribes the segment's consumer there, sends its flows and
-//! acks, and closes it. It feeds back the outcome, the assignments the controller pushes, the commands the brokers
+//! it, and its assigned segments' consumers are looked up, connected, subscribed, sent their flows and acks, and closed
+//! through their [`Links`]. It feeds back the outcome, the assignments the controller pushes, the commands the brokers
 //! push for each segment's consumer, and the passing of time. It hands the application its messages as receives ask
 //! for them, in the order they asked, and takes its acks and its close. Everything is polled from one future.
 //!
@@ -28,11 +28,9 @@
 //! does (docs/4-connections.md §3). The broker gives no `pulsar+ssl://` controller URL: a client on TLS uses the
 //! service URL.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -51,9 +49,10 @@ use futures_channel::{mpsc, oneshot};
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
-use super::task::{Link, Linked, close_command, subscribe, subscribe_error};
+use super::links::{Link, Links};
+use super::task::subscribe_error;
 use super::writers::{Delivered, Writers};
-use crate::conn::{ConnHandle, Push};
+use crate::conn::Push;
 use crate::error::Result;
 use crate::local;
 
@@ -70,20 +69,9 @@ pub(crate) enum Request {
 }
 
 type Sleep = Pin<Box<dyn Future<Output = ()>>>;
-type Subscription = Pin<Box<dyn Future<Output = Subscribed>>>;
 type Registration = Pin<Box<dyn Future<Output = (u64, std::result::Result<Session, RegisterError>)>>>;
 type Ending = Pin<Box<dyn Future<Output = u64>>>;
-type Closing = Pin<Box<dyn Future<Output = (u64, u64)>>>;
 type Pushes = Pin<Box<dyn Stream<Item = (u64, u64, Push)>>>;
-/// Where a subscribe in flight registered its consumer id, once it did.
-type Registering = Rc<RefCell<Option<(ConnHandle, u64)>>>;
-
-/// The outcome of subscribing a segment's consumer.
-struct Subscribed {
-    segment: u64,
-    generation: u64,
-    outcome: std::result::Result<Linked, RegisterError>,
-}
 
 /// The registration with the controller: its link, the commands the controller pushes for it, and the assignment it
 /// answered with.
@@ -114,13 +102,7 @@ pub(crate) struct Task {
     session: Option<(u64, Link)>,
     session_pushes: SelectAll<Pushes>,
     endings: FuturesUnordered<Ending>,
-    links: HashMap<u64, Link>,
-    subscriptions: FuturesUnordered<Subscription>,
-    /// Subscribes in flight, and where they registered, once they did: to close them if the consumer goes before
-    /// they complete.
-    registering: HashMap<(u64, u64), Registering>,
-    closes: FuturesUnordered<Closing>,
-    pushes: SelectAll<Pushes>,
+    links: Links,
     /// Receives, in the order they came.
     waiters: VecDeque<Waiter>,
     /// Messages given back by receives that went away, for the next ones, and messages waiting for their schema.
@@ -151,11 +133,7 @@ impl Task {
             session: None,
             session_pushes: SelectAll::new(),
             endings: FuturesUnordered::new(),
-            links: HashMap::new(),
-            subscriptions: FuturesUnordered::new(),
-            registering: HashMap::new(),
-            closes: FuturesUnordered::new(),
-            pushes: SelectAll::new(),
+            links: Links::default(),
             waiters: VecDeque::new(),
             returned: VecDeque::new(),
             writers,
@@ -171,14 +149,7 @@ impl Task {
         // Requests that came in as the consumer closed fail as they drop: their senders see no answer coming.
         self.requests.close();
         while self.requests.try_recv().is_ok() {}
-        // Subscribes that never completed: close them, so that the broker doesn't keep a consumer nobody reads.
-        // Dropping them unregisters their consumer ids.
-        let pending: Vec<(ConnHandle, u64)> =
-            self.registering.values().filter_map(|registered| registered.borrow().clone()).collect();
-        self.subscriptions = FuturesUnordered::new();
-        for (connection, consumer_id) in pending {
-            let _ = connection.request(move |request_id| close_command(consumer_id, request_id)).await;
-        }
+        self.links.close_unfinished().await;
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -196,7 +167,7 @@ impl Task {
             progressed |= self.poll_timer(cx);
             // An action may start a future that must be polled before going to sleep.
             progressed |= self.drain_actions();
-            if self.closed && self.closes.is_empty() {
+            if self.closed && !self.links.is_closing() {
                 return Poll::Ready(());
             }
             if !progressed {
@@ -272,18 +243,11 @@ impl Task {
 
     fn poll_subscriptions(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some(subscribed)) = self.subscriptions.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((segment, generation, outcome))) = self.links.poll_subscribed(cx) {
             progressed = true;
-            let Subscribed { segment, generation, outcome } = subscribed;
-            self.registering.remove(&(segment, generation));
             let now = Instant::now();
             match outcome {
-                Ok((link, pushes)) => {
-                    let consumer_id = link.consumer_id;
-                    self.pushes.push(Box::pin(pushes.map(move |push| (segment, generation, push))));
-                    self.links.insert(segment, link);
-                    self.stream.on_subscribed(segment, generation, consumer_id, now);
-                }
+                Ok(consumer_id) => self.stream.on_subscribed(segment, generation, consumer_id, now),
                 Err(error) => self.stream.on_subscribe_failed(segment, generation, error, now),
             }
         }
@@ -292,7 +256,7 @@ impl Task {
 
     fn poll_pushes(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some((segment, generation, push))) = self.pushes.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((segment, generation, push))) = self.links.poll_push(cx) {
             progressed = true;
             match push {
                 Push::Command(frame) => self.on_push(segment, generation, &frame),
@@ -322,13 +286,13 @@ impl Task {
     /// The segment's consumer of `generation` is gone from its connection: forget its link, if it is still the
     /// current one, and tell the consumer.
     fn unlink(&mut self, segment: u64, generation: u64) {
-        self.links.retain(|&s, link| (s, link.generation) != (segment, generation));
+        self.links.unlink(segment, generation);
         self.stream.on_disconnected(segment, generation, Instant::now());
     }
 
     fn poll_closes(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some((segment, generation))) = self.closes.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((segment, generation))) = self.links.poll_closed(cx) {
             progressed = true;
             self.stream.on_closed(segment, generation, Instant::now());
         }
@@ -425,8 +389,8 @@ impl Task {
                 Action::Register { generation } => self.register(generation),
                 Action::Unregister { generation } => self.unregister(generation),
                 Action::Connect { segment, generation, topic } => self.connect(segment, generation, topic),
-                Action::Send { segment, command } => self.send(segment, *command),
-                Action::CloseConsumer { segment, generation } => self.close_consumer(segment, generation),
+                Action::Send { segment, command } => self.links.send(segment, *command),
+                Action::CloseConsumer { segment, generation } => self.links.close(segment, generation),
                 Action::Subscribed(result) => {
                     let subscribed = self.subscribed.take().expect("a consumer subscribes once");
                     // Nobody waits for it any more, as the subscribe was dropped: close it, before the broker
@@ -473,31 +437,7 @@ impl Task {
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.stream.subscribe_command(segment, 0) else { return };
         self.writers.connect(segment, &topic);
-        let client = self.client.clone();
-        let registered = Rc::new(RefCell::new(None));
-        self.registering.insert((segment, generation), registered.clone());
-        self.subscriptions.push(Box::pin(async move {
-            let outcome = subscribe(&client, &topic, generation, command, &registered).await;
-            Subscribed { segment, generation, outcome }
-        }));
-    }
-
-    /// Sends a flow or an ack on the segment consumer's connection. Without a link, the connection just went: the
-    /// consumer heard it from the pushes. A connection that is going is noticed from the pushes too.
-    fn send(&self, segment: u64, command: BaseCommand) {
-        let Some(link) = self.links.get(&segment) else { return };
-        let _ = link.connection.send(command);
-    }
-
-    /// Closes the segment's consumer on the broker. Without a link, the connection just went: the consumer heard it
-    /// from the pushes.
-    fn close_consumer(&mut self, segment: u64, generation: u64) {
-        let Some(link) = self.links.remove(&segment) else { return };
-        self.closes.push(Box::pin(async move {
-            let consumer_id = link.consumer_id;
-            let _ = link.connection.request(move |request_id| close_command(consumer_id, request_id)).await;
-            (segment, generation)
-        }));
+        self.links.subscribe(&self.client, segment, generation, topic, command);
     }
 }
 

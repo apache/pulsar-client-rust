@@ -268,7 +268,10 @@ whether they wait for the first release are open questions there (§12).
 The single-topic producer is carved out: `SegmentProducer`, in the protocol crate, registers, batches, writes and
 completes one topic's messages, and hands back what a terminated topic didn't store. The scalable producer runs one
 on each segment, as the Queue consumer runs a `SegmentConsumer`, and keeps the routing, the parking and the holding.
-The existing tests pass unchanged.
+Each task's work on one topic is apart from its following of layouts too: `Links`, one kind for producers and one for
+consumers, look up a topic, connect, register its producer or subscribe its consumer there, write to it, hand back
+what the broker pushes for it, and close it, while the tasks keep the layout watch, the controller's assignments and
+the application's requests. The existing tests pass unchanged. What is left of the step is `apache-pulsar-core`.
 
 ### 2. Producer
 

@@ -162,14 +162,14 @@ an inclusive start, seek, and `has_message_available`, which asks for the topic'
 ## 7. The engine, apart from the scalable layer
 
 [2](2-architecture.md) §1 has the segment engine as the classic client for one topic, under the scalable layer. The
-state machines are cut that way: in the protocol crate, `SegmentConsumer` is one topic's consumer and
-`SegmentProducer` one topic's producer, which the scalable layer runs on each segment and the classic crate would run
-on each partition. The tasks aren't yet: those that run producers and consumers own the layout watch, and feed the
-layouts to the state machines.
+code is cut that way:
 
-So what is left of the first step splits each task's work on one topic from its following of layouts. It changes no
-behavior: the existing tests pass unchanged. How big it is shows only once it starts, which makes it the plan's main
-risk.
+- In the protocol crate, `SegmentConsumer` is one topic's consumer and `SegmentProducer` one topic's producer, which
+  the scalable layer runs on each segment and the classic crate would run on each partition.
+- In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
+  for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
+  there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
+  controller's assignments, and the application's requests.
 
 The protocol crate also needs what the scalable layer never used:
 

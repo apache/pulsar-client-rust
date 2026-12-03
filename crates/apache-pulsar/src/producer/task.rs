@@ -17,35 +17,28 @@
 
 //! The task that runs one producer on its loop.
 //!
-//! It owns the sans-IO [`Producer`] and its layout watch, and does what the producer asks: it looks up and
-//! connects each segment, registers its producer there, writes its frames, closes it. It feeds back the outcome,
+//! It owns the sans-IO [`Producer`] and its layout watch, and does what the producer asks: its segments' producers
+//! are looked up, connected, registered, written to and closed through their [`Links`]. It feeds back the outcome,
 //! the commands the brokers push for each segment's producer, the layouts and the passing of time, and answers the
 //! application's sends, flushes and close. Everything is polled from one future.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use apache_pulsar_protocol::connection::IdKind;
 use apache_pulsar_protocol::frame::Frame;
-use apache_pulsar_protocol::producer::{Action, OutgoingMessage, Producer, RegisterError, SendError, SendId};
+use apache_pulsar_protocol::producer::{Action, OutgoingMessage, Producer, SendError, SendId};
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::{
-    BaseCommand, CommandCloseProducer, CommandProducerSuccess, MessageMetadata, ServerError,
-};
 use buffa::{EnumValue, MessageView};
-use bytes::Bytes;
 use futures_channel::{mpsc, oneshot};
-use futures_util::stream::{FuturesUnordered, SelectAll};
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 
-use crate::conn::{ConnHandle, Push};
+use super::links::{Links, Registration};
+use crate::conn::Push;
 use crate::error::{Error, ErrorKind, Result, server_error_kind};
 use crate::local;
 use crate::memory::Reservation;
@@ -74,33 +67,6 @@ pub(crate) enum Request {
 }
 
 type Sleep = Pin<Box<dyn Future<Output = ()>>>;
-type Registration = Pin<Box<dyn Future<Output = Registered>>>;
-type Closing = Pin<Box<dyn Future<Output = (u64, u64)>>>;
-type Pushes = Pin<Box<dyn Stream<Item = (u64, u64, Push)>>>;
-/// Where a registration in flight registered its producer id, once it did.
-type Registering = Rc<RefCell<Option<(ConnHandle, u64)>>>;
-/// A registered producer: its link, the commands pushed for it, and the broker's answer.
-type Linked = (Link, mpsc::UnboundedReceiver<Push>, CommandProducerSuccess);
-
-/// The outcome of registering a segment's producer.
-struct Registered {
-    segment: u64,
-    generation: u64,
-    outcome: std::result::Result<Linked, RegisterError>,
-}
-
-/// A segment's producer as registered on a connection. Dropping it unregisters the producer id there.
-struct Link {
-    generation: u64,
-    connection: ConnHandle,
-    producer_id: u64,
-}
-
-impl Drop for Link {
-    fn drop(&mut self) {
-        self.connection.unregister(IdKind::Producer, self.producer_id);
-    }
-}
 
 pub(crate) struct Task {
     producer: Producer,
@@ -109,13 +75,7 @@ pub(crate) struct Task {
     /// The client keeps a sender of its own, to close the producer: the channel doesn't end while the task runs.
     requests: mpsc::UnboundedReceiver<Request>,
     last_sequence: Arc<AtomicI64>,
-    links: HashMap<u64, Link>,
-    registrations: FuturesUnordered<Registration>,
-    /// Registrations in flight, and where they registered, once they did: to close them if the producer goes
-    /// before they complete.
-    registering: HashMap<(u64, u64), Registering>,
-    closes: FuturesUnordered<Closing>,
-    pushes: SelectAll<Pushes>,
+    links: Links,
     /// Sends in flight: where to answer each, and the room it holds.
     replies: HashMap<SendId, (oneshot::Sender<Result<MessageId>>, Reservation)>,
     /// Flushes: the last send each waits for, the first failure among them, and where to answer.
@@ -143,11 +103,7 @@ impl Task {
             watch,
             requests,
             last_sequence,
-            links: HashMap::new(),
-            registrations: FuturesUnordered::new(),
-            registering: HashMap::new(),
-            closes: FuturesUnordered::new(),
-            pushes: SelectAll::new(),
+            links: Links::default(),
             replies: HashMap::new(),
             flushes: Vec::new(),
             last_send: None,
@@ -164,14 +120,7 @@ impl Task {
         // their room goes back.
         self.requests.close();
         while self.requests.try_recv().is_ok() {}
-        // Registrations that never completed: close them, so a queued wait-for-exclusive producer leaves the
-        // broker's line. Dropping them unregisters their producer ids.
-        let pending: Vec<(ConnHandle, u64)> =
-            self.registering.values().filter_map(|registered| registered.borrow().clone()).collect();
-        self.registrations = FuturesUnordered::new();
-        for (connection, producer_id) in pending {
-            let _ = connection.request(move |request_id| close_command(producer_id, request_id)).await;
-        }
+        self.links.close_unfinished().await;
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -187,7 +136,7 @@ impl Task {
             progressed |= self.poll_timer(cx);
             // An action may start a future (a registration, a close) that must be polled before going to sleep.
             progressed |= self.drain_actions();
-            if self.closed && self.closes.is_empty() {
+            if self.closed && !self.links.is_closing() {
                 return Poll::Ready(());
             }
             if !progressed {
@@ -249,18 +198,11 @@ impl Task {
 
     fn poll_registrations(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some(registered)) = self.registrations.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((segment, generation, outcome))) = self.links.poll_registered(cx) {
             progressed = true;
-            let Registered { segment, generation, outcome } = registered;
-            self.registering.remove(&(segment, generation));
             let now = Instant::now();
             match outcome {
-                Ok((link, pushes, success)) => {
-                    let producer_id = link.producer_id;
-                    let max_message_size =
-                        link.connection.broker().max_message_size.map_or(5 << 20, |size| size as usize);
-                    self.pushes.push(Box::pin(pushes.map(move |push| (segment, generation, push))));
-                    self.links.insert(segment, link);
+                Ok(Registration { producer_id, max_message_size, success }) => {
                     self.producer.on_registered(segment, generation, producer_id, &success, max_message_size, now);
                     self.last_sequence.store(self.producer.last_sequence_id(), Ordering::Release);
                 }
@@ -272,7 +214,7 @@ impl Task {
 
     fn poll_closes(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some((segment, generation))) = self.closes.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((segment, generation))) = self.links.poll_closed(cx) {
             progressed = true;
             self.producer.on_producer_closed(segment, generation, Instant::now());
         }
@@ -281,7 +223,7 @@ impl Task {
 
     fn poll_pushes(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some((segment, generation, push))) = self.pushes.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((segment, generation, push))) = self.links.poll_push(cx) {
             progressed = true;
             match push {
                 Push::Command(frame) => self.on_push(segment, generation, &frame),
@@ -313,7 +255,7 @@ impl Task {
     /// The segment's producer of `generation` is gone from its connection: forget its link, if it is still the
     /// current one, and tell the producer.
     fn unlink(&mut self, segment: u64, generation: u64) {
-        self.links.retain(|&s, link| (s, link.generation) != (segment, generation));
+        self.links.unlink(segment, generation);
         self.producer.on_disconnected(segment, generation, Instant::now());
     }
 
@@ -346,9 +288,11 @@ impl Task {
             progressed = true;
             match action {
                 Action::Connect { segment, generation, topic } => self.connect(segment, generation, topic),
-                Action::Send { segment, command, metadata, payload } => self.write(segment, command, metadata, payload),
-                Action::CloseProducer { segment, generation } => self.close_producer(segment, generation),
-                Action::Disconnect { segment, generation } => self.disconnect(segment, generation),
+                Action::Send { segment, command, metadata, payload } => {
+                    self.links.write(segment, command, metadata, payload);
+                }
+                Action::CloseProducer { segment, generation } => self.links.close(segment, generation),
+                Action::Disconnect { segment, generation } => self.links.disconnect(segment, generation),
                 Action::Done { send, result } => self.done(send, result),
                 Action::Created(result) => {
                     let created = self.created.take().expect("a producer is created once");
@@ -367,46 +311,7 @@ impl Task {
 
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.producer.register_command(segment, 0) else { return };
-        let client = self.client.clone();
-        let registered = Rc::new(RefCell::new(None));
-        self.registering.insert((segment, generation), registered.clone());
-        self.registrations.push(Box::pin(async move {
-            let outcome = register(&client, &topic, generation, command, &registered).await;
-            Registered { segment, generation, outcome }
-        }));
-    }
-
-    /// Writes a message on its segment's connection. Without a link, the connection just went: the producer
-    /// heard it from the pushes, and writes the message again once registered anew. A connection that is going
-    /// is noticed from the pushes too.
-    fn write(&self, segment: u64, command: Box<BaseCommand>, metadata: Box<MessageMetadata>, payload: Bytes) {
-        let Some(link) = self.links.get(&segment) else { return };
-        let _ = link.connection.send_payload(command, metadata, payload);
-    }
-
-    /// Closes the segment's producer. Without a link, the connection just went: the producer heard it from the
-    /// pushes.
-    fn close_producer(&mut self, segment: u64, generation: u64) {
-        let Some(link) = self.links.remove(&segment) else { return };
-        debug_assert_eq!(link.generation, generation);
-        self.closes.push(Box::pin(async move {
-            // Its receipts keep coming until the answer: the broker answers once its pending writes are done.
-            let producer_id = link.producer_id;
-            let _ = link.connection.request(move |request_id| close_command(producer_id, request_id)).await;
-            (segment, generation)
-        }));
-    }
-
-    /// The broker and the segment's producer disagree on what was sent: end the connection, so that the producer
-    /// registers again and writes everything again. Its owners hear about it from their pushes.
-    fn disconnect(&mut self, segment: u64, generation: u64) {
-        let Some(link) = self.links.get(&segment).filter(|link| link.generation == generation) else { return };
-        tracing::warn!(segment, "a receipt did not match the producer's queue: reconnecting");
-        let connection = link.connection.clone();
-        self.closes.push(Box::pin(async move {
-            connection.close().await;
-            (u64::MAX, u64::MAX)
-        }));
+        self.links.connect(&self.client, segment, generation, topic, command);
     }
 
     fn done(
@@ -434,60 +339,6 @@ impl Task {
         for (_, failure, reply) in finished {
             let _ = reply.send(failure.map_or(Ok(()), Err));
         }
-    }
-}
-
-/// Looks up a segment's topic, connects, and registers a producer for it.
-async fn register(
-    client: &local::PulsarClient,
-    topic: &str,
-    generation: u64,
-    mut command: BaseCommand,
-    registered: &RefCell<Option<(ConnHandle, u64)>>,
-) -> std::result::Result<Linked, RegisterError> {
-    let address = client.lookup(topic).await?;
-    let connection = client.connection(&address).await?;
-    let (producer_id, pushes) = connection.register(IdKind::Producer).await?;
-    // From here, a failure unregisters the producer id as the link drops.
-    let link = Link { generation, connection, producer_id };
-    command.producer.get_or_insert_default().producer_id = producer_id;
-    *registered.borrow_mut() = Some((link.connection.clone(), producer_id));
-    let frame = link
-        .connection
-        .request(move |request_id| {
-            let mut command = command;
-            command.producer.get_or_insert_default().request_id = request_id;
-            command
-        })
-        .await?;
-    let success = frame
-        .command_view()
-        .ok()
-        .and_then(|c| c.producer_success.as_option().and_then(|s| s.to_owned_message().ok()))
-        .ok_or(RegisterError::Unavailable("not a producer success".into()))?;
-    Ok((link, pushes, success))
-}
-
-/// Why a producer or a consumer couldn't register: the broker's refusal, or no broker to ask. Credentials the broker
-/// refused, or the provider couldn't supply, count as the broker's `AuthenticationError`, which isn't retried, as a
-/// lookup doesn't retry them.
-impl From<Error> for RegisterError {
-    fn from(error: Error) -> Self {
-        match error.server_error() {
-            Some((error, message)) => RegisterError::Server { error, message },
-            None if error.kind() == ErrorKind::Authentication => {
-                RegisterError::Server { error: ServerError::AuthenticationError, message: error.message().to_string() }
-            }
-            None => RegisterError::Unavailable(error.to_string()),
-        }
-    }
-}
-
-fn close_command(producer_id: u64, request_id: u64) -> BaseCommand {
-    BaseCommand {
-        r#type: Type::CLOSE_PRODUCER.into(),
-        close_producer: CommandCloseProducer { producer_id, request_id, ..Default::default() }.into(),
-        ..Default::default()
     }
 }
 

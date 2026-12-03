@@ -18,6 +18,7 @@
 //! Consumers (docs/7-api.md §4) and the messages they receive (§5).
 
 mod checkpoint;
+mod links;
 mod stream;
 mod stream_task;
 mod task;
