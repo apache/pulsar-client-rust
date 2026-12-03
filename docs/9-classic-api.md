@@ -162,17 +162,14 @@ an inclusive start, seek, and `has_message_available`, which asks for the topic'
 ## 7. The engine, apart from the scalable layer
 
 [2](2-architecture.md) §1 has the segment engine as the classic client for one topic, under the scalable layer. The
-consumer's code is cut that way: `SegmentConsumer`, in the protocol crate, is one topic's consumer. The producer's
-isn't yet:
+state machines are cut that way: in the protocol crate, `SegmentConsumer` is one topic's consumer and
+`SegmentProducer` one topic's producer, which the scalable layer runs on each segment and the classic crate would run
+on each partition. The tasks aren't yet: those that run producers and consumers own the layout watch, and feed the
+layouts to the state machines.
 
-- The protocol crate's `Producer` is the whole scalable producer. Its per-segment state is one struct, but that
-  struct also holds the scalable layer's: whether the segment retires, its parked messages, its bucket boundaries.
-  The code that registers, batches and completes sends is in the scalable `Producer`.
-- The tasks that run producers and consumers own the layout watch, and feed the layouts to the state machines.
-
-So the first step carves out a single-topic producer, which the scalable producer and the classic producer both
-drive, and splits each task's work on one topic from its following of layouts. It changes no behavior: the existing
-tests pass unchanged. How big it is shows only once it starts, which makes it the plan's main risk.
+So what is left of the first step splits each task's work on one topic from its following of layouts. It changes no
+behavior: the existing tests pass unchanged. How big it is shows only once it starts, which makes it the plan's main
+risk.
 
 The protocol crate also needs what the scalable layer never used:
 
