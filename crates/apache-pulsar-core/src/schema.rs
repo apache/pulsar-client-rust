@@ -235,7 +235,8 @@ impl SchemaInfo {
     }
 
     /// What a producer or a consumer declares on registering: nothing for raw bytes, as Java declares nothing.
-    pub(crate) fn to_proto(&self) -> Option<proto::Schema> {
+    #[doc(hidden)]
+    pub fn to_proto(&self) -> Option<proto::Schema> {
         if self.schema_type == SchemaType::Bytes {
             return None;
         }
@@ -256,7 +257,8 @@ impl SchemaInfo {
 
     /// A schema as the broker records it, such as the one a message was written with. The broker names it after
     /// the topic.
-    pub(crate) fn from_proto(schema: &proto::Schema) -> Self {
+    #[doc(hidden)]
+    pub fn from_proto(schema: &proto::Schema) -> Self {
         Self {
             name: schema.name.clone(),
             schema_type: SchemaType::from_proto(schema.r#type),
@@ -490,29 +492,33 @@ impl<T> Schema<T> {
         &self.info
     }
 
-    pub(crate) fn encode(&self, value: &T) -> Result<Bytes> {
+    #[doc(hidden)]
+    pub fn encode(&self, value: &T) -> Result<Bytes> {
         (self.encode)(value)
     }
 
     /// Decodes a payload written with `writer`, which the schemas that fetch their messages' read: `None` for a message
     /// without a schema.
-    pub(crate) fn decode_with(&self, data: &[u8], writer: Option<&SchemaInfo>) -> Result<T> {
+    #[doc(hidden)]
+    pub fn decode_with(&self, data: &[u8], writer: Option<&SchemaInfo>) -> Result<T> {
         (self.decode)(data, writer)
     }
 
-    #[cfg(test)]
-    pub(crate) fn decode(&self, data: &[u8]) -> Result<T> {
+    #[doc(hidden)]
+    pub fn decode(&self, data: &[u8]) -> Result<T> {
         self.decode_with(data, None)
     }
 
     /// Fails for a schema a producer can't encode with: [`Schema::auto_consume`], which Java v4's producers refuse too,
     /// and a key/value schema with a part of it.
-    pub(crate) fn check_producer(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub fn check_producer(&self) -> Result<()> {
         self.generic.check_producer()
     }
 
     /// Fails for a key/value schema with a part of [`Schema::auto_consume`], which reads key/value messages whole.
-    pub(crate) fn check_consumer(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub fn check_consumer(&self) -> Result<()> {
         self.generic.check_consumer()
     }
 }

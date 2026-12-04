@@ -32,9 +32,7 @@ use std::task::{Context, Poll};
 use apache_pulsar_protocol::connection::IdKind;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::{
-    BaseCommand, CommandCloseProducer, CommandProducerSuccess, MessageMetadata, ServerError,
-};
+use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseProducer, CommandProducerSuccess, MessageMetadata};
 use buffa::MessageView;
 use bytes::Bytes;
 use futures_channel::mpsc;
@@ -42,7 +40,6 @@ use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
 use crate::conn::{ConnHandle, Push};
-use crate::error::{Error, ErrorKind};
 use crate::local;
 
 /// A registration under way.
@@ -238,21 +235,6 @@ async fn register(
         .and_then(|c| c.producer_success.as_option().and_then(|s| s.to_owned_message().ok()))
         .ok_or(RegisterError::Unavailable("not a producer success".into()))?;
     Ok((link, pushes, success))
-}
-
-/// Why a producer or a consumer couldn't register: the broker's refusal, or no broker to ask. Credentials the broker
-/// refused, or the provider couldn't supply, count as the broker's `AuthenticationError`, which isn't retried, as a
-/// lookup doesn't retry them.
-impl From<Error> for RegisterError {
-    fn from(error: Error) -> Self {
-        match error.server_error() {
-            Some((error, message)) => RegisterError::Server { error, message },
-            None if error.kind() == ErrorKind::Authentication => {
-                RegisterError::Server { error: ServerError::AuthenticationError, message: error.message().to_string() }
-            }
-            None => RegisterError::Unavailable(error.to_string()),
-        }
-    }
 }
 
 fn close_command(producer_id: u64, request_id: u64) -> BaseCommand {

@@ -45,14 +45,16 @@ DEST=$(cd "$DEST" && pwd)
 cd "$(dirname "$0")/.."
 git rev-parse --verify --quiet "$TREE^{tree}" > /dev/null || { echo "Not a git tree-ish: $TREE" >&2; exit 1; }
 
-# The crates' version is in two places: the workspace's, and apache-pulsar's exact requirement on
-# apache-pulsar-protocol. Both must be the version being released.
+# The crates' version is in three places: the workspace's, and the exact requirements on apache-pulsar-protocol and
+# apache-pulsar-core. All three must be the version being released.
 MANIFEST=$(git show "$TREE:Cargo.toml")
 WORKSPACE_VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' <<< "$MANIFEST")
 PROTOCOL_REQUIREMENT=$(sed -n 's/^apache-pulsar-protocol = .*version = "=\([^"]*\)".*$/\1/p' <<< "$MANIFEST")
-if [[ $WORKSPACE_VERSION != "$VERSION" || $PROTOCOL_REQUIREMENT != "$VERSION" ]]; then
-    echo "Cargo.toml at $TREE has version \"$WORKSPACE_VERSION\" and requires apache-pulsar-protocol" \
-        "\"=$PROTOCOL_REQUIREMENT\"; both must be $VERSION" >&2
+CORE_REQUIREMENT=$(sed -n 's/^apache-pulsar-core = .*version = "=\([^"]*\)".*$/\1/p' <<< "$MANIFEST")
+if [[ $WORKSPACE_VERSION != "$VERSION" || $PROTOCOL_REQUIREMENT != "$VERSION" ||
+      $CORE_REQUIREMENT != "$VERSION" ]]; then
+    echo "Cargo.toml at $TREE has version \"$WORKSPACE_VERSION\", and requires apache-pulsar-protocol" \
+        "\"=$PROTOCOL_REQUIREMENT\" and apache-pulsar-core \"=$CORE_REQUIREMENT\"; all three must be $VERSION" >&2
     exit 1
 fi
 

@@ -130,7 +130,7 @@ URLs included; the consumers that read parents first cover the lineage.
 
 Java-only. 3 tests: 3 Java-only. PIP-478's bridge for v4 credential plugins: whether a wrapped v4 plugin keeps its
 offload to a blocking executor or runs raw. Rust has no v4 plugins, and its `Authentication` providers return futures
-(`crates/apache-pulsar/src/auth.rs`), so a provider keeps its own blocking work off the loop.
+(`crates/apache-pulsar-core/src/auth.rs`), so a provider keeps its own blocking work off the loop.
 
 - Java-only:
   - `credentialV4PluginStaysWrappedAndOffloadsGetAuthData`: v4 plugin adapter and executor offload.
@@ -1572,15 +1572,15 @@ a helper of the command-line client's tests.
 [d-consumer-task]: ../crates/apache-pulsar/src/consumer/task.rs
 [d-driver]: ../crates/apache-pulsar/src/tests/driver.rs
 [d-errors]: ../crates/apache-pulsar/src/tests/errors.rs
-[d-generic]: ../crates/apache-pulsar/src/schema/generic.rs
-[d-memory]: ../crates/apache-pulsar/src/memory.rs
+[d-generic]: ../crates/apache-pulsar-core/src/schema/generic.rs
+[d-memory]: ../crates/apache-pulsar-core/src/memory.rs
 [d-message-id]: ../crates/apache-pulsar/src/message_id.rs
 [d-options]: ../crates/apache-pulsar/src/tests/options.rs
 [d-producer]: ../crates/apache-pulsar/src/producer_tests.rs
 [d-producer-mod]: ../crates/apache-pulsar/src/producer/mod.rs
 [d-producer-task]: ../crates/apache-pulsar/src/producer/task.rs
 [d-schema]: ../crates/apache-pulsar/src/schema_tests.rs
-[d-schema-types]: ../crates/apache-pulsar/src/schema.rs
+[d-schema-types]: ../crates/apache-pulsar-core/src/schema.rs
 [d-stream]: ../crates/apache-pulsar/src/stream_tests.rs
 [d-tests]: ../crates/apache-pulsar/src/tests.rs
 [it-bridge]: ../crates/apache-pulsar/tests/integration/bridge.rs

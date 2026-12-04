@@ -22,8 +22,8 @@ under the License.
 > Previous: [8. Quality](8-quality.md).
 
 **Status: proposed.** What is decided is the direction: a classic (v4) API for regular topics, in a crate of its
-own, so that other languages can wrap this client's core. The rest of this document is a proposal until it is
-settled; §12 lists what is open.
+own, so that other languages can wrap this client's core, and the crates' layout and names (§3). The rest of this
+document is a proposal until it is settled; §12 lists what is open.
 
 ## 1. Why
 
@@ -58,7 +58,7 @@ What the first version has to cover depends on which languages wrap it first (§
 ## 3. Crates
 
 A classic API could have been a module of `apache-pulsar`. A crate of its own needs the engine somewhere both crates
-can reach. Proposed: a crate of its own for the engine.
+can reach. Decided (§12, question 1): a crate of its own for the engine.
 
 | Crate | Contents | Stability |
 |---|---|---|
@@ -170,6 +170,8 @@ code is cut that way:
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
   controller's assignments, and the application's requests.
+- `apache-pulsar-core` (§3) holds the connections and their pool, authentication and TLS, schemas, errors, and the
+  client's options and memory limit. The loops, the local client and the `Links` are to follow them there.
 
 The protocol crate also needs what the scalable layer never used:
 
@@ -203,9 +205,10 @@ Proposed: support every Pulsar release line still maintained, and run the integr
 
 ## 10. Releases
 
-`apache-pulsar-core` and `apache-pulsar-classic` join the release ([RELEASE.md](../RELEASE.md)): its `cargo publish`
-commands and their order, the CI dry run, the minimum-Rust-version job, and an exact pin on core, as on the protocol
-crate. One source release holds every crate, and RAT checks the license header of every new file.
+`apache-pulsar-core` is in the release ([RELEASE.md](../RELEASE.md)), as the protocol crate is: in the `cargo publish`
+command, between the protocol crate and `apache-pulsar`, in the CI dry run and the minimum-Rust-version job, and
+pinned by an exact version, which the source archive's script checks. `apache-pulsar-classic` is to join it the same
+way. One source release holds every crate, and RAT checks the license header of every new file.
 
 ## 11. Bindings (later)
 
@@ -215,12 +218,12 @@ bindings share one C ABI or use native bindings such as PyO3 and napi-rs is deci
 
 ## 12. Open questions
 
-1. **Layout.** The engine, the connections and the loops in `apache-pulsar-core` (§3, proposed), or the classic
-   crate on `apache-pulsar`?
+1. **Layout.** Decided: the engine, the connections and the loops in `apache-pulsar-core` (§3), not the classic
+   crate on `apache-pulsar`.
 2. **Brokers.** Which is the oldest release line the classic crate supports (§8)?
 3. **Timing.** Proposed: after the first release. Moving the engine needn't change `apache-pulsar`'s public API.
 4. **The first languages.** Which ones wrap the core first? They decide what the first version covers (§2).
-5. **Names.** Proposed: `apache-pulsar-classic` and `apache-pulsar-core`. The docs already say "classic"; "v4" would
+5. **Names.** Decided: `apache-pulsar-classic` and `apache-pulsar-core`. The docs already say "classic"; "v4" would
    tie the name to a version, and "legacy" sounds deprecated.
 6. **One client for both.** How does an application get a V5 and a classic handle on one core client (§4)?
 7. **Hashing.** Which scheme does the classic producer use by default: `JavaStringHash`, which matches Java v4

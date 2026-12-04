@@ -74,7 +74,7 @@ enum Command {
 
 /// What a connection delivers to a registered producer, consumer, session or watch.
 #[derive(Debug)]
-pub(crate) enum Push {
+pub enum Push {
     /// A command the broker pushed for it.
     Command(Frame),
     /// The connection closed. Nothing more comes; the owner re-establishes itself on a new connection.
@@ -83,7 +83,7 @@ pub(crate) enum Push {
 
 /// A handle to a connection task. Cheap to clone; the task stops when the last handle is dropped.
 #[derive(Clone)]
-pub(crate) struct ConnHandle {
+pub struct ConnHandle {
     inner: Rc<Inner>,
 }
 
@@ -102,7 +102,6 @@ impl std::fmt::Debug for ConnHandle {
 }
 
 impl ConnHandle {
-    #[cfg(test)]
     pub fn address(&self) -> &BrokerAddress {
         &self.inner.address
     }

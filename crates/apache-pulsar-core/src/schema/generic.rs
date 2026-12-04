@@ -125,7 +125,7 @@ impl Schema<GenericRecord> {
     /// Values decoded with the schema each message was written with, whatever it is: Java V5's
     /// `Schema.autoConsume()`. Before it delivers a message, the consumer fetches the schema of the message's version
     /// from the broker, once for each version; a message without one reads as bytes. A fetch that fails fails the
-    /// message's [`value`](crate::Message::value), and the next message of that version fetches again.
+    /// message's `value`, and the next message of that version fetches again.
     ///
     /// The broker doesn't check this schema against the topic's, so it reads any topic, and registers none. It
     /// decodes the primitive types, key/value, and with their features JSON, Avro and Protobuf's `PROTOBUF_NATIVE`.

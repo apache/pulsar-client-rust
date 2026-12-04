@@ -22,23 +22,24 @@
 //! application keeps; in the thread-safe ([`PulsarClient`]), [`local`] and [`blocking`] APIs. The Stream consumer,
 //! and the grouped Checkpoint consumer, come next. See `DESIGN.md` and `PLAN.md` in the repository.
 
-pub mod auth;
 pub mod blocking;
 mod checkpoint;
 mod client;
 mod config;
-mod conn;
 mod consumer;
-mod error;
 pub mod local;
-mod memory;
 mod message_id;
-mod net;
-mod pool;
 mod producer;
-mod schema;
 mod watch;
 
+// The engine's modules, shared with the classic API, from `apache-pulsar-core` (docs/9-classic-api.md §3).
+pub use apache_pulsar_core::auth;
+#[cfg(test)]
+use apache_pulsar_core::net;
+use apache_pulsar_core::{conn, error, memory, pool, schema};
+
+// Shown as re-exports of `auth`, as they were before it moved to core.
+#[doc(no_inline)]
 pub use auth::{Authentication, TlsAuthentication, Token};
 pub use checkpoint::Checkpoint;
 pub use client::PulsarClient;

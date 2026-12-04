@@ -1,0 +1,72 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+[package]
+name = "apache-pulsar-core"
+description = "Internal engine of the apache-pulsar crate: connections, authentication, schemas and errors. Not a stable API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["pulsar", "messaging", "pubsub"]
+categories = ["network-programming", "asynchronous"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# The JSON and Avro schemas' definitions, which are Avro's, and Avro's encoding. Applications derive `AvroSchema`
+# with apache-avro's `derive` feature.
+apache-avro = { version = "0.23", optional = true }
+apache-pulsar-protocol.workspace = true
+# The Protobuf schema's descriptor set, which Java writes in base64.
+base64 = { version = "0.22", optional = true }
+buffa.workspace = true
+# The Protobuf schema's descriptors, and messages read with them; buffa's types bring theirs.
+buffa-descriptor = { workspace = true, optional = true, features = ["reflect"] }
+bytes.workspace = true
+# `ring` is the rustls crypto provider (Leaning, docs/4-connections.md §7).
+compio = { workspace = true, features = ["runtime", "net", "io", "io-compat", "time", "rustls", "ring"] }
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+# The Protobuf schema of prost's types.
+prost = { version = "0.14", optional = true, default-features = false, features = ["std"] }
+rustls-native-certs = "0.8"
+# The values of the JSON and Avro schemas.
+serde = { version = "1", optional = true }
+# Key/value schemas record their key's and value's properties as JSON, as Java's do.
+serde_json = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+apache-avro = { version = "0.23", features = ["derive"] }
+buffa-types = { version = "=0.9.2", features = ["reflect"] }
+prost-types = "0.14"
+serde = { version = "1", features = ["derive"] }
+
+# The schemas, each behind a feature, all on by default: `apache-pulsar` forwards a feature for each
+# (docs/7-api.md §8). Both JSON and Avro describe their records in Avro, as Java's do.
+[features]
+default = ["json", "avro", "protobuf", "prost"]
+json = ["dep:apache-avro", "dep:serde"]
+avro = ["dep:apache-avro", "dep:serde"]
+# `protobuf` reads descriptors with buffa's, and takes buffa's types; `prost` takes prost's.
+protobuf = ["dep:buffa-descriptor", "dep:base64"]
+prost = ["protobuf", "dep:prost"]

@@ -40,7 +40,7 @@ enum Slot {
 }
 
 #[derive(Clone)]
-pub(crate) struct Pool {
+pub struct Pool {
     inner: Rc<PoolInner>,
 }
 
@@ -48,7 +48,6 @@ struct PoolInner {
     config: Rc<ClientConfig>,
     slots: RefCell<HashMap<BrokerAddress, Slot>>,
     closed: std::cell::Cell<bool>,
-    #[cfg(test)]
     attempts: std::cell::Cell<usize>,
 }
 
@@ -65,7 +64,6 @@ impl Pool {
                 config,
                 slots: RefCell::new(HashMap::new()),
                 closed: std::cell::Cell::new(false),
-                #[cfg(test)]
                 attempts: std::cell::Cell::new(0),
             }),
         }
@@ -82,7 +80,6 @@ impl Pool {
                 Some(Slot::Ready(handle)) if !handle.is_closed() => return Ok(handle.clone()),
                 Some(Slot::Connecting(connecting)) => connecting.clone(),
                 _ => {
-                    #[cfg(test)]
                     self.inner.attempts.set(self.inner.attempts.get() + 1);
                     let config = self.inner.config.clone();
                     let target = address.clone();
@@ -131,7 +128,6 @@ impl Pool {
         }
     }
 
-    #[cfg(test)]
     pub fn connect_attempts(&self) -> usize {
         self.inner.attempts.get()
     }
