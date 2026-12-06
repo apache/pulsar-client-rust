@@ -147,6 +147,7 @@ name = "apache-pulsar"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
+ "apache-pulsar-core",
  "apache-pulsar-protocol",
  "apache-pulsar-testkit",
  "base64 0.22.1",
@@ -165,12 +166,33 @@ dependencies = [
  "prost-types",
  "rcgen",
  "ring",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "testcontainers",
  "thiserror",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "apache-pulsar-core"
+version = "0.1.0"
+dependencies = [
+ "apache-avro",
+ "apache-pulsar-protocol",
+ "base64 0.22.1",
+ "buffa",
+ "buffa-descriptor",
+ "buffa-types",
+ "bytes",
+ "compio",
+ "futures-channel",
+ "futures-util",
+ "prost",
+ "prost-types",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

@@ -33,11 +33,11 @@ use crate::error::{Error, ErrorKind, Result};
 
 /// What each pending message is charged on top of its payload, for its bookkeeping: Java's
 /// `PER_MESSAGE_OVERHEAD_BYTES`. It makes the limit bound the number of messages too.
-pub(crate) const PER_MESSAGE_OVERHEAD: u64 = 1024;
+pub const PER_MESSAGE_OVERHEAD: u64 = 1024;
 
 /// See the module documentation.
 #[derive(Debug)]
-pub(crate) struct MemoryLimit {
+pub struct MemoryLimit {
     /// 0 for no limit.
     limit: u64,
     used: AtomicU64,
@@ -61,17 +61,16 @@ impl Waiters {
 }
 
 impl MemoryLimit {
-    pub(crate) fn new(limit: u64) -> Self {
+    pub fn new(limit: u64) -> Self {
         Self { limit, used: AtomicU64::new(0), waiters: Mutex::new(Waiters::default()) }
     }
 
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> u64 {
+    pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
     }
 
     /// Reserves `bytes`, waiting for room if `block`, or failing with [`ErrorKind::MemoryBufferFull`].
-    pub(crate) fn reserve(self: &Arc<Self>, bytes: u64, block: bool) -> Reserve<'_> {
+    pub fn reserve(self: &Arc<Self>, bytes: u64, block: bool) -> Reserve<'_> {
         Reserve { limit: self, bytes, block, ticket: None }
     }
 
@@ -91,7 +90,7 @@ impl MemoryLimit {
 
 /// Room reserved under the limit. It goes back when dropped.
 #[derive(Debug)]
-pub(crate) struct Reservation {
+pub struct Reservation {
     limit: Arc<MemoryLimit>,
     bytes: u64,
 }
@@ -104,7 +103,7 @@ impl Drop for Reservation {
 
 /// The future of [`MemoryLimit::reserve`].
 #[derive(Debug)]
-pub(crate) struct Reserve<'a> {
+pub struct Reserve<'a> {
     limit: &'a Arc<MemoryLimit>,
     bytes: u64,
     block: bool,

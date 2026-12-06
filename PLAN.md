@@ -253,8 +253,8 @@ so its subscription and ack parts land first.
 ## The classic API (proposed)
 
 A classic (v4) API in a crate of its own, so that other languages can wrap this client's core
-([9](docs/9-classic-api.md)). These steps are proposed. The crates' layout and names, the brokers they support, and
-whether they wait for the first release are open questions there (§12).
+([9](docs/9-classic-api.md)). These steps are proposed. The crates' layout and names are decided; the brokers they
+support, and whether they wait for the first release, are open questions there (§12).
 
 ### 1. The engine apart from the scalable layer
 
@@ -271,7 +271,11 @@ on each segment, as the Queue consumer runs a `SegmentConsumer`, and keeps the r
 Each task's work on one topic is apart from its following of layouts too: `Links`, one kind for producers and one for
 consumers, look up a topic, connect, register its producer or subscribe its consumer there, write to it, hand back
 what the broker pushes for it, and close it, while the tasks keep the layout watch, the controller's assignments and
-the application's requests. The existing tests pass unchanged. What is left of the step is `apache-pulsar-core`.
+the application's requests. The existing tests pass unchanged.
+
+`apache-pulsar-core` holds the connections and their pool, authentication and TLS, schemas, errors, and the client's
+options and memory limit, and is in the release. `apache-pulsar` re-exports what it showed of them: its public API and
+its tests are unchanged. What is left of the step is moving the loops, the local client and the `Links` to core.
 
 ### 2. Producer
 

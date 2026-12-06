@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use apache_pulsar_protocol::connection::{ConnectionError, RequestError};
 use apache_pulsar_protocol::lookup::{LookupError, UrlError};
+use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::ServerError;
 use buffa::EnumValue;
 
@@ -50,7 +51,7 @@ pub enum ErrorKind {
     /// The topic doesn't exist and the broker doesn't create it, or the broker doesn't know the subscription or
     /// the consumer named.
     NotFound,
-    /// The broker refused the credentials, or the [`Authentication`](crate::Authentication) provider failed to
+    /// The broker refused the credentials, or the [`Authentication`](crate::auth::Authentication) provider failed to
     /// supply them.
     Authentication,
     /// The credentials are valid, but they don't allow the operation on the topic.
@@ -88,8 +89,7 @@ pub enum ErrorKind {
     /// what producers hold, as in Java V5.
     ProducerQueueFull,
     /// The client's memory limit is reached, and the producer doesn't wait for room
-    /// ([`ProducerBuilder::block_if_queue_full`](crate::ProducerBuilder::block_if_queue_full)). Room comes back as
-    /// the brokers store the messages in flight.
+    /// (`ProducerBuilder::block_if_queue_full`). Room comes back as the brokers store the messages in flight.
     MemoryBufferFull,
     /// A message larger than the broker accepts. It fails alone: the producer stays usable.
     MessageTooLarge,
@@ -127,12 +127,13 @@ pub struct Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
-    /// An error of `kind`, such as one an [`Authentication`](crate::Authentication) provider returns.
+    /// An error of `kind`, such as one an [`Authentication`](crate::auth::Authentication) provider returns.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self { kind, message: message.into(), source: None }
     }
 
-    pub(crate) fn with_source(
+    #[doc(hidden)]
+    pub fn with_source(
         kind: ErrorKind,
         message: impl Into<String>,
         source: impl std::error::Error + Send + Sync + 'static,
@@ -146,23 +147,27 @@ impl Error {
     }
 
     /// The message, without the kind.
-    pub(crate) fn message(&self) -> &str {
+    #[doc(hidden)]
+    pub fn message(&self) -> &str {
         &self.message
     }
 
     /// Whether trying again may succeed: connection and timeout failures, not configuration or permission ones.
-    pub(crate) fn is_retryable(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_retryable(&self) -> bool {
         matches!(self.kind, ErrorKind::Connect | ErrorKind::NotConnected | ErrorKind::Timeout)
     }
 
-    pub(crate) fn closed() -> Self {
+    #[doc(hidden)]
+    pub fn closed() -> Self {
         Self::new(ErrorKind::AlreadyClosed, "the client is closed")
     }
 
     /// The broker's error code, when the broker refused the operation, or refused the connection with an error the
     /// client doesn't retry, such as credentials it rejects. A refusal the client retries, as a lookup does, counts as
     /// a failure to connect.
-    pub(crate) fn server_error(&self) -> Option<(ServerError, String)> {
+    #[doc(hidden)]
+    pub fn server_error(&self) -> Option<(ServerError, String)> {
         let source = self.source.as_deref()?;
         let (error, message) = if let Some(RequestError::Server { error, message }) = source.downcast_ref() {
             (*error, message)
@@ -201,7 +206,7 @@ impl std::error::Error for Error {
 }
 
 /// The category of a broker error code, as Java V5 maps its v4 exception (`V5ExceptionMappings`) where it has one.
-pub(crate) fn server_error_kind(error: EnumValue<ServerError>) -> ErrorKind {
+pub fn server_error_kind(error: EnumValue<ServerError>) -> ErrorKind {
     use ServerError::*;
     match error {
         EnumValue::Known(TopicNotFound | SubscriptionNotFound | ConsumerNotFound) => ErrorKind::NotFound,
@@ -263,5 +268,20 @@ impl From<LookupError> for Error {
 impl From<UrlError> for Error {
     fn from(error: UrlError) -> Self {
         Self::with_source(ErrorKind::InvalidServiceUrl, error.to_string(), error)
+    }
+}
+
+/// Why a producer or a consumer couldn't register: the broker's refusal, or no broker to ask. Credentials the broker
+/// refused, or the provider couldn't supply, count as the broker's `AuthenticationError`, which isn't retried, as a
+/// lookup doesn't retry them.
+impl From<Error> for RegisterError {
+    fn from(error: Error) -> Self {
+        match error.server_error() {
+            Some((error, message)) => RegisterError::Server { error, message },
+            None if error.kind() == ErrorKind::Authentication => {
+                RegisterError::Server { error: ServerError::AuthenticationError, message: error.message().to_string() }
+            }
+            None => RegisterError::Unavailable(error.to_string()),
+        }
     }
 }

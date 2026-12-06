@@ -35,7 +35,7 @@ use compio::tls::{TlsConnector, TlsStream};
 use futures_util::io::{AsyncRead, AsyncWrite};
 
 /// A connected stream, plain or TLS.
-pub(crate) enum Stream {
+pub enum Stream {
     Plain(Pin<Box<AsyncStream<TcpStream>>>),
     Tls(Pin<Box<TlsStream<TcpStream>>>),
 }
@@ -50,7 +50,7 @@ impl std::fmt::Debug for Stream {
 }
 
 /// Connects to `address`, with TLS if `tls` is given. Host names are resolved on compio's blocking pool.
-pub(crate) async fn connect(address: &HostPort, tls: Option<&Arc<rustls::ClientConfig>>) -> io::Result<Stream> {
+pub async fn connect(address: &HostPort, tls: Option<&Arc<rustls::ClientConfig>>) -> io::Result<Stream> {
     let tcp = TcpStream::connect((address.host.as_str(), address.port)).await?;
     tcp.set_nodelay(true)?;
     match tls {

@@ -32,13 +32,13 @@ A release is made of:
 | What | Where |
 |---|---|
 | The source release: `apache-pulsar-client-rust-X.Y.Z-src.tar.gz`, its signature `.asc` and its checksum `.sha512` | `pulsar-client-rust-X.Y.Z-candidate-N/` in [dist dev](https://dist.apache.org/repos/dist/dev/pulsar/) during the vote, then `pulsar-client-rust-X.Y.Z/` in [dist release](https://dist.apache.org/repos/dist/release/pulsar/) |
-| The crates `apache-pulsar-protocol` and `apache-pulsar`, published in that order. `apache-pulsar-testkit` isn't published. | [crates.io](https://crates.io/crates/apache-pulsar) |
+| The crates `apache-pulsar-protocol`, `apache-pulsar-core` and `apache-pulsar`, published in that order. `apache-pulsar-testkit` isn't published. | [crates.io](https://crates.io/crates/apache-pulsar) |
 | The tags `vX.Y.Z-candidate-N`, then `vX.Y.Z`, on one commit of the branch `branch-X.Y` | This repository |
 | The release notes: what changed, the version of the Scalable Topics client specification the release conforms to, and the optional capabilities it implements ([docs/8-quality.md](docs/8-quality.md) §3) | The [GitHub release](https://github.com/apache/pulsar-client-rust/releases), and the Pulsar website |
 
 Versions follow Cargo's semver: while the major version is 0, a new minor version may break the API and a patch
-version doesn't. The two published crates share the workspace's version, and `apache-pulsar` depends on that exact
-version of `apache-pulsar-protocol`.
+version doesn't. The three published crates share the workspace's version, and each requires that exact version of
+the ones it builds on.
 
 ## Before you start
 
@@ -72,9 +72,9 @@ git checkout -b $BRANCH origin/main    # a patch release: git checkout $BRANCH
 
 On the branch, commit:
 
-- **The version, in two places in `Cargo.toml`:** `version` in `[workspace.package]`, and the exact requirement
-  `version = "=X.Y.Z"` on `apache-pulsar-protocol` in `[workspace.dependencies]`. Then `cargo update --workspace`
-  updates `Cargo.lock`. 0.1.0 needs no change.
+- **The version, in three places in `Cargo.toml`:** `version` in `[workspace.package]`, and the exact requirements
+  `version = "=X.Y.Z"` on `apache-pulsar-protocol` and `apache-pulsar-core` in `[workspace.dependencies]`. Then
+  `cargo update --workspace` updates `Cargo.lock`. 0.1.0 needs no change.
 - **The README's Conformance section**, if it isn't right for the release: the version of the specification the
   release conforms to, and the optional capabilities it implements. The vote links it, and the release notes copy it.
 
@@ -102,8 +102,8 @@ $REPO/build-support/generate-source-archive.sh $VERSION v$VERSION-candidate-$CAN
 ```
 
 The script writes `apache-pulsar-client-rust-$VERSION-src.tar.gz` from the tag, every file under
-`apache-pulsar-client-rust-$VERSION-src/`, and stops if the version in the tag's `Cargo.toml` isn't `$VERSION` in both
-places. Check the archive as the voters will, from "Unpack it" in
+`apache-pulsar-client-rust-$VERSION-src/`, and stops if the version in the tag's `Cargo.toml` isn't `$VERSION` in all
+three places. Check the archive as the voters will, from "Unpack it" in
 [Verifying a release candidate](#verifying-a-release-candidate). Then sign it and stage it:
 
 ```bash
@@ -123,7 +123,8 @@ Subject: [VOTE] Pulsar Client Rust Release X.Y.Z Candidate N
 Hi everyone,
 
 This is the Nth release candidate for Apache Pulsar Client Rust, version X.Y.Z:
-the apache-pulsar crate and its protocol core, apache-pulsar-protocol.
+the apache-pulsar crate, and the two crates it builds on, apache-pulsar-core and
+apache-pulsar-protocol.
 
 It conforms to version 1.0 of the Scalable Topics client specification. Its
 README lists the optional capabilities it implements:
@@ -232,11 +233,10 @@ It builds and its tests pass. The integration tests, `cargo test -p apache-pulsa
 cargo test --locked
 ```
 
-The crates package and build as they will be published, `apache-pulsar` against the `apache-pulsar-protocol` packaged
-with it:
+The crates package and build as they will be published, each against the ones packaged with it:
 
 ```bash
-cargo publish --dry-run --locked -p apache-pulsar-protocol -p apache-pulsar
+cargo publish --dry-run --locked -p apache-pulsar-protocol -p apache-pulsar-core -p apache-pulsar
 ```
 
 ## 5. Release the source
@@ -277,13 +277,13 @@ shasum -a 512 -c apache-pulsar-client-rust-$VERSION-src.tar.gz.sha512
 tar -xzf apache-pulsar-client-rust-$VERSION-src.tar.gz
 cd apache-pulsar-client-rust-$VERSION-src
 cargo login
-cargo publish --locked -p apache-pulsar-protocol -p apache-pulsar
+cargo publish --locked -p apache-pulsar-protocol -p apache-pulsar-core -p apache-pulsar
 ```
 
-This is the command the voters ran with `--dry-run`. cargo publishes in dependency order: `apache-pulsar-protocol`
-first, since `apache-pulsar` requires its exact version, and then `apache-pulsar` once crates.io serves the first. If
-it stops in between, `cargo publish --locked -p apache-pulsar` publishes the second. docs.rs then builds the
-documentation of both.
+This is the command the voters ran with `--dry-run`. cargo publishes in dependency order, each crate once crates.io
+serves the ones it requires: `apache-pulsar-protocol`, then `apache-pulsar-core`, then `apache-pulsar`. If it stops in
+between, `cargo publish --locked` with the `-p` of each crate left publishes them. docs.rs then builds the
+documentation of all three.
 
 ## 7. After the first release: crate owners
 
@@ -292,6 +292,7 @@ crates.io:
 
 ```bash
 cargo owner --add <crates.io login> apache-pulsar-protocol
+cargo owner --add <crates.io login> apache-pulsar-core
 cargo owner --add <crates.io login> apache-pulsar
 ```
 
@@ -341,4 +342,4 @@ The Pulsar Team
 
 ## 9. Move main on
 
-On main, through a pull request: the next version in both places in `Cargo.toml`.
+On main, through a pull request: the next version in all three places in `Cargo.toml`.

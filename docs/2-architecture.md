@@ -77,13 +77,14 @@ This gives three things:
 
 | Crate | Contents | Stability |
 |---|---|---|
-| `apache-pulsar` | Driver, connections, segment engine, scalable layer, and the public thread-safe, local and blocking APIs. | The only crate with semver promises. |
+| `apache-pulsar` | The loops and their local clients, lookups, the segment engine, the scalable layer, and the public thread-safe, local and blocking APIs. | The only crate with semver promises. |
+| `apache-pulsar-core` | Sockets and TLS streams, the connections and their pool, authentication, schemas, errors, and the client's options and memory limit. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
 | `apache-pulsar-protocol` | Generated protobuf types, framing, and the sans-IO connection and producer/consumer protocol state machines. No I/O, no runtime. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
 | `apache-pulsar-testkit` | The simulated broker and test helpers. | Not published at first. |
 
-Few published crates mean few semver commitments. The segment engine stays a module of `apache-pulsar` for now.
-A classic-API crate is planned, in a crate of its own: [9](9-classic-api.md) §3 proposes moving the engine, the
-connections and the loops into a crate that both build on.
+Few published crates mean few semver commitments. A classic-API crate is planned, in a crate of its own, and both
+build on `apache-pulsar-core` ([9](9-classic-api.md) §3). Core holds the connections so far; the loops and the
+segment engine, still modules of `apache-pulsar`, are to follow them ([9](9-classic-api.md) §7).
 
 ## 4. Event loops
 
