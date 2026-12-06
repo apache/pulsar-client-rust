@@ -17,7 +17,6 @@
 
 //! Producers (docs/7-api.md §3).
 
-mod links;
 mod task;
 
 pub(crate) use task::Request;

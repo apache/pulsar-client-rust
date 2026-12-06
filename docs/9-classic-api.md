@@ -79,8 +79,9 @@ classic users would compile the scalable layer.
 
 An application or a binding that uses both kinds of topics should run one set of loops and one connection pool:
 two clients would double the threads, and the connections to each broker. So the loops, the pools and the client's
-configuration live in core, and each API crate's client is a handle on a core client. How an application gets both
-handles on one core client is settled with the API (§12, question 6).
+configuration live in core, and each API crate's client is a handle on a core client. What an API keeps on a loop, as
+`apache-pulsar` does its layout watches, it keeps in the loop's local client under a type of its own, so one set of
+loops serves both. How an application gets both handles on one core client is settled with the API (§12, question 6).
 
 ## 5. API
 
@@ -170,8 +171,8 @@ code is cut that way:
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
   controller's assignments, and the application's requests.
-- `apache-pulsar-core` (§3) holds the connections and their pool, authentication and TLS, schemas, errors, and the
-  client's options and memory limit. The loops, the local client and the `Links` are to follow them there.
+- `apache-pulsar-core` (§3) holds the loops and their local clients, the `Links`, the connections and their pool,
+  authentication and TLS, schemas, errors, and the client's options and memory limit.
 
 The protocol crate also needs what the scalable layer never used:
 

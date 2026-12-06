@@ -17,7 +17,7 @@
 
 [package]
 name = "apache-pulsar-core"
-description = "Internal engine of the apache-pulsar crate: connections, authentication, schemas and errors. Not a stable API."
+description = "Internal engine of the apache-pulsar crate: event loops, connections, authentication, schemas and errors. Not a stable API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -42,8 +42,9 @@ buffa.workspace = true
 # The Protobuf schema's descriptors, and messages read with them; buffa's types bring theirs.
 buffa-descriptor = { workspace = true, optional = true, features = ["reflect"] }
 bytes.workspace = true
-# `ring` is the rustls crypto provider (Leaning, docs/4-connections.md §7).
-compio = { workspace = true, features = ["runtime", "net", "io", "io-compat", "time", "rustls", "ring"] }
+# `polling` gives Linux a fallback when io_uring is blocked (docs/2-architecture.md §4.4, rule 7). `ring` is the
+# rustls crypto provider (Leaning, docs/4-connections.md §7).
+compio = { workspace = true, features = ["runtime", "net", "io", "io-compat", "time", "polling", "rustls", "ring"] }
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
 # The Protobuf schema of prost's types.

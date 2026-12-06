@@ -34,6 +34,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use apache_pulsar_core::links::consumer::{Link, Links};
 use apache_pulsar_protocol::assignment::AssignmentSession;
 use apache_pulsar_protocol::checkpoint::Checkpoint;
 use apache_pulsar_protocol::checkpoint_consumer::{self, CheckpointConsumer};
@@ -50,7 +51,6 @@ use futures_channel::{mpsc, oneshot};
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
-use super::links::{Link, Links};
 use super::stream_task::{Session, register};
 use super::writers::{Delivered, Writers};
 use crate::conn::Push;
@@ -678,7 +678,7 @@ impl Task {
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.machine.subscribe_command(segment) else { return };
         self.writers.connect(segment, &topic);
-        self.links.subscribe(&self.client, segment, generation, topic, command);
+        self.links.subscribe(self.client.core(), segment, generation, topic, command);
     }
 
     /// Closes the segment's consumer on the broker: the one of `generation`, if it is linked.

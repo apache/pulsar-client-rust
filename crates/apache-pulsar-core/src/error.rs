@@ -147,14 +147,12 @@ impl Error {
     }
 
     /// The message, without the kind.
-    #[doc(hidden)]
-    pub fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         &self.message
     }
 
     /// Whether trying again may succeed: connection and timeout failures, not configuration or permission ones.
-    #[doc(hidden)]
-    pub fn is_retryable(&self) -> bool {
+    pub(crate) fn is_retryable(&self) -> bool {
         matches!(self.kind, ErrorKind::Connect | ErrorKind::NotConnected | ErrorKind::Timeout)
     }
 

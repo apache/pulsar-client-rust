@@ -34,6 +34,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use apache_pulsar_core::links::consumer::{Link, Links};
 use apache_pulsar_protocol::assignment::AssignmentSession;
 use apache_pulsar_protocol::connection::IdKind;
 use apache_pulsar_protocol::entry::ReceivedMessage;
@@ -49,7 +50,6 @@ use futures_channel::{mpsc, oneshot};
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
-use super::links::{Link, Links};
 use super::task::subscribe_error;
 use super::writers::{Delivered, Writers};
 use crate::conn::Push;
@@ -437,7 +437,7 @@ impl Task {
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.stream.subscribe_command(segment, 0) else { return };
         self.writers.connect(segment, &topic);
-        self.links.subscribe(&self.client, segment, generation, topic, command);
+        self.links.subscribe(self.client.core(), segment, generation, topic, command);
     }
 }
 

@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use apache_pulsar_core::local::jitter;
 use apache_pulsar_protocol::backoff::Backoff;
 use apache_pulsar_protocol::connection::IdKind;
 use apache_pulsar_protocol::frame::Frame;
@@ -45,7 +46,7 @@ use futures_util::StreamExt;
 
 use crate::conn::{ConnHandle, Push};
 use crate::error::{Error, ErrorKind, Result, server_error_kind};
-use crate::local::{self, jitter};
+use crate::local;
 
 /// Java's `DagWatchClient` reconnects from 100 ms up to 30 s.
 const RECONNECT_BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(30));

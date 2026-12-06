@@ -20,27 +20,21 @@
 //!
 //! Create it inside a compio runtime. It spawns its tasks on that runtime only.
 
-use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
-use compio::runtime::JoinHandle;
-
-use apache_pulsar_protocol::backoff::Backoff;
-use apache_pulsar_protocol::connection::RequestError;
-use apache_pulsar_protocol::frame::Frame;
-use apache_pulsar_protocol::lookup::{BrokerAddress, HostPort, Lookup, LookupStep, ServiceUrl};
-use apache_pulsar_protocol::proto::{
-    self, BaseCommand, CommandGetSchema, ServerError, base_command::Type as CommandType,
-};
-use buffa::{EnumValue, MessageView};
+use apache_pulsar_core::local::LocalClient;
+use apache_pulsar_protocol::lookup::{BrokerAddress, ServiceUrl};
+use apache_pulsar_protocol::proto;
 
 use crate::config::{ClientBuilder, Local};
 use crate::conn::ConnHandle;
-use crate::error::{Error, ErrorKind, Result};
+#[cfg(doc)]
+use crate::error::ErrorKind;
+use crate::error::Result;
 use crate::memory::MemoryLimit;
+#[cfg(test)]
 use crate::pool::Pool;
 use crate::schema::Schema;
 use crate::watch::Watches;
@@ -64,28 +58,15 @@ pub type CheckpointConsumer<T> = crate::CheckpointConsumer<T, Local>;
 /// Builds a Checkpoint consumer on this loop: [`PulsarClient::new_checkpoint_consumer`].
 pub type CheckpointConsumerBuilder<T> = crate::CheckpointConsumerBuilder<T, Local>;
 
-/// Asks a producer's or consumer's task to close.
-type Close = Box<dyn Fn()>;
-
 /// The client of one event loop. Cheap to clone; clones are the same client.
 #[derive(Clone)]
 pub struct PulsarClient {
-    inner: Rc<Inner>,
-}
-
-struct Inner {
-    pool: Pool,
-    watches: Watches,
-    /// The producers' and consumers' tasks, with the way to ask each to close.
-    tasks: RefCell<Vec<(Close, JoinHandle<()>)>>,
-    closed: Cell<bool>,
-    /// The next service URL host to try first.
-    next_host: Cell<usize>,
+    core: LocalClient,
 }
 
 impl std::fmt::Debug for PulsarClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("local::PulsarClient").field("pool", &self.inner.pool).finish()
+        f.debug_tuple("local::PulsarClient").field(&self.core).finish()
     }
 }
 
@@ -94,16 +75,14 @@ impl PulsarClient {
         ClientBuilder::default()
     }
 
-    pub(crate) fn from_config(config: crate::config::ClientConfig) -> Self {
-        Self {
-            inner: Rc::new(Inner {
-                pool: Pool::new(Rc::new(config)),
-                watches: Watches::default(),
-                tasks: RefCell::new(Vec::new()),
-                closed: Cell::new(false),
-                next_host: Cell::new(0),
-            }),
-        }
+    /// A handle on `core`, the loop's client in `apache-pulsar-core`.
+    pub(crate) fn from_core(core: LocalClient) -> Self {
+        Self { core }
+    }
+
+    /// The loop's client in `apache-pulsar-core`, which this one is a handle on.
+    pub(crate) fn core(&self) -> &LocalClient {
+        &self.core
     }
 
     /// A producer, in the topic's layout, that publishes values with `schema`, on this loop. See
@@ -133,131 +112,57 @@ impl PulsarClient {
     /// Closes the producers and consumers, then every connection. Later operations fail with
     /// [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
-        if self.inner.closed.replace(true) {
-            return Ok(());
-        }
-        let tasks = std::mem::take(&mut *self.inner.tasks.borrow_mut());
-        for (close, _) in &tasks {
-            close();
-        }
-        for (_, task) in tasks {
-            let _ = task.await;
-        }
-        self.inner.pool.close().await;
-        Ok(())
+        self.core.close().await
     }
 
     /// Runs a producer's or consumer's task on this loop, owned by the client, which calls `close` to close it on
     /// close.
     pub(crate) fn adopt(&self, close: impl Fn() + 'static, task: impl Future<Output = ()> + 'static) -> Result<()> {
-        self.check_open()?;
-        let mut tasks = self.inner.tasks.borrow_mut();
-        tasks.retain(|(_, task)| !task.is_finished());
-        tasks.push((Box::new(close), compio::runtime::spawn(task)));
-        Ok(())
+        self.core.adopt(close, task)
     }
 
     pub(crate) fn memory(&self) -> &Arc<MemoryLimit> {
-        &self.inner.pool.config().memory
+        self.core.memory()
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.get()
-    }
-
-    fn check_open(&self) -> Result<()> {
-        if self.is_closed() { Err(Error::closed()) } else { Ok(()) }
+        self.core.is_closed()
     }
 
     /// Finds the broker that serves `topic`, retrying connection failures with backoff, across the service URL's
     /// hosts, until the operation timeout.
     pub(crate) async fn lookup(&self, topic: &str) -> Result<BrokerAddress> {
-        let tls = self.inner.pool.config().service.tls;
-        self.on_service(&format!("lookup of {topic}"), |host| self.lookup_from(topic, Lookup::new(topic, host, tls)))
-            .await
+        self.core.lookup(topic).await
     }
 
-    /// The schema of `topic` at `version`, from a broker of the service URL, as Java asks for it: `None` if the topic
-    /// has no schema of that version, as Java reads the broker's `TopicNotFound`. Retries connection failures as a
-    /// lookup does.
+    /// The schema of `topic` at `version`, from a broker of the service URL: `None` if the topic has no schema of
+    /// that version.
     pub(crate) async fn schema(&self, topic: &str, version: &[u8]) -> Result<Option<proto::Schema>> {
-        self.on_service(&format!("the schema of {topic}"), |host| async move {
-            let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
-            let (topic, version) = (topic.to_string(), version.to_vec());
-            let frame = connection.request(move |request_id| get_schema_command(topic, version, request_id)).await?;
-            schema_response(&frame)
-        })
-        .await
+        self.core.schema(topic, version).await
     }
 
-    /// Runs `attempt` on a host of the service URL, retrying connection failures with backoff, across the hosts, until
-    /// the operation timeout. `what` names the attempt for the timeout's error.
-    async fn on_service<T, F: Future<Output = Result<T>>>(
-        &self,
-        what: &str,
-        attempt: impl Fn(HostPort) -> F,
-    ) -> Result<T> {
-        self.check_open()?;
-        let config = self.inner.pool.config();
-        let deadline = Instant::now() + config.operation_timeout;
-        let hosts = &config.service.hosts;
-        let mut backoff = Backoff::default();
-        loop {
-            let index = self.inner.next_host.get() % hosts.len();
-            let host = hosts[index].clone();
-            match attempt(host.clone()).await {
-                Ok(found) => return Ok(found),
-                Err(error) if error.is_retryable() => {
-                    // Start the next attempt, and the next lookup, at another host.
-                    self.inner.next_host.set(index + 1);
-                    let delay = backoff.next_delay(jitter());
-                    if Instant::now() + delay >= deadline {
-                        return Err(Error::new(ErrorKind::Timeout, format!("{what} timed out: {error}")));
-                    }
-                    tracing::debug!(%host, %error, ?delay, "{what} failed, retrying");
-                    compio::time::sleep(delay).await;
-                    self.check_open()?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    async fn lookup_from(&self, topic: &str, mut lookup: Lookup) -> Result<BrokerAddress> {
-        loop {
-            let connection = self.inner.pool.get(lookup.target()).await?;
-            let request = lookup.clone();
-            let frame = connection.request(move |id| request.command(id)).await?;
-            match lookup.on_response(&frame)? {
-                LookupStep::Ask(next) => tracing::debug!(%topic, broker = %next.physical, "lookup redirected"),
-                LookupStep::Found(address) => return Ok(address),
-            }
-        }
-    }
-
-    /// The loop's layout watches.
-    pub(crate) fn watches(&self) -> &Watches {
-        &self.inner.watches
+    /// The loop's layout watches, which this API keeps in the loop's client (docs/9-classic-api.md §4).
+    pub(crate) fn watches(&self) -> Rc<Watches> {
+        self.core.extension()
     }
 
     pub(crate) fn operation_timeout(&self) -> std::time::Duration {
-        self.inner.pool.config().operation_timeout
+        self.core.operation_timeout()
     }
 
     /// The service URL the client was built with.
     pub(crate) fn service(&self) -> &ServiceUrl {
-        &self.inner.pool.config().service
+        self.core.service()
     }
 
     /// A ready connection to `address`, from the pool.
     pub(crate) async fn connection(&self, address: &BrokerAddress) -> Result<ConnHandle> {
-        self.check_open()?;
-        self.inner.pool.get(address).await
+        self.core.connection(address).await
     }
 
     #[cfg(test)]
     pub(crate) fn pool(&self) -> &Pool {
-        &self.inner.pool
+        self.core.pool()
     }
 }
 
@@ -271,76 +176,6 @@ impl ClientBuilder<Local> {
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the service URL is missing, a TLS file can't be
     ///   read or holds no valid certificate or key, or TLS authentication is set without a `pulsar+ssl://` URL.
     pub async fn build(self) -> Result<PulsarClient> {
-        Ok(PulsarClient::from_config(self.into_config()?))
-    }
-}
-
-/// A random number in `[0, 1)` for backoff jitter. Quality doesn't matter, only spread.
-pub(crate) fn jitter() -> f64 {
-    use std::hash::{BuildHasher, RandomState};
-    (RandomState::new().hash_one(Instant::now()) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Asks for the schema of `topic` at `version`.
-fn get_schema_command(topic: String, version: Vec<u8>, request_id: u64) -> BaseCommand {
-    let get = CommandGetSchema { request_id, topic, schema_version: Some(version), ..Default::default() };
-    BaseCommand { r#type: CommandType::GET_SCHEMA.into(), getSchema: get.into(), ..Default::default() }
-}
-
-/// The schema in a `CommandGetSchemaResponse`: `None` for the broker's `TopicNotFound`, which it answers for a topic
-/// without a schema of the version asked. An answer with neither a schema nor an error fails.
-fn schema_response(frame: &Frame) -> Result<Option<proto::Schema>> {
-    let command = frame.command_view().ok().and_then(|view| view.to_owned_message().ok()).unwrap_or_default();
-    let response = command.getSchemaResponse.as_option().cloned().unwrap_or_default();
-    match (response.error_code, response.schema.as_option()) {
-        (Some(ServerError::TopicNotFound), _) => Ok(None),
-        (Some(error), _) => {
-            let message = response.error_message.unwrap_or_default();
-            Err(RequestError::Server { error: EnumValue::Known(error), message }.into())
-        }
-        (None, Some(schema)) => Ok(Some(schema.clone())),
-        (None, None) => Err(Error::new(ErrorKind::Other, "the broker's answer has no schema")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use apache_pulsar_protocol::frame::{FrameDecoder, encode_command};
-    use apache_pulsar_protocol::proto::CommandGetSchemaResponse;
-    use bytes::BytesMut;
-
-    use super::*;
-
-    fn frame(command: BaseCommand) -> Frame {
-        let mut bytes = BytesMut::new();
-        encode_command(&command, &mut bytes).unwrap();
-        FrameDecoder::default().decode(&mut bytes).unwrap().unwrap()
-    }
-
-    fn response(response: CommandGetSchemaResponse) -> Frame {
-        let kind = CommandType::GET_SCHEMA_RESPONSE.into();
-        frame(BaseCommand { r#type: kind, getSchemaResponse: response.into(), ..Default::default() })
-    }
-
-    /// The broker's answers to `CommandGetSchema`, as Java reads them.
-    #[test]
-    fn schema_responses() {
-        let schema = proto::Schema { name: "acme/orders/events".into(), ..Default::default() };
-        let found = CommandGetSchemaResponse { schema: schema.clone().into(), ..Default::default() };
-        assert_eq!(schema_response(&response(found)).unwrap(), Some(schema));
-        let missing = CommandGetSchemaResponse { error_code: Some(ServerError::TopicNotFound), ..Default::default() };
-        assert_eq!(schema_response(&response(missing)).unwrap(), None);
-        let failed = CommandGetSchemaResponse {
-            error_code: Some(ServerError::MetadataError),
-            error_message: Some("no metadata".into()),
-            ..Default::default()
-        };
-        let error = schema_response(&response(failed)).unwrap_err();
-        assert!(error.to_string().contains("no metadata"), "{error}");
-        // Neither a schema nor an error: nothing to keep for the version.
-        let empty = schema_response(&response(CommandGetSchemaResponse::default())).unwrap_err();
-        assert_eq!(empty.kind(), ErrorKind::Other);
-        let success = frame(BaseCommand { r#type: CommandType::SUCCESS.into(), ..Default::default() });
-        assert_eq!(schema_response(&success).unwrap_err().kind(), ErrorKind::Other);
+        Ok(PulsarClient::from_core(LocalClient::new(self.into_config()?)))
     }
 }

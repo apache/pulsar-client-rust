@@ -41,7 +41,7 @@ use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
 use crate::conn::{ConnHandle, Push};
-use crate::local;
+use crate::local::LocalClient;
 
 /// A subscribe under way.
 type Attempt = Pin<Box<dyn Future<Output = Subscribed>>>;
@@ -56,7 +56,7 @@ type Registering = Rc<RefCell<Option<(ConnHandle, u64)>>>;
 type Linked = (Link, mpsc::UnboundedReceiver<Push>);
 
 /// How a subscribe went: its segment and generation, and the consumer's id on its connection or why it failed.
-pub(crate) type Outcome = (u64, u64, std::result::Result<u64, RegisterError>);
+pub type Outcome = (u64, u64, std::result::Result<u64, RegisterError>);
 
 /// The outcome of subscribing a segment's consumer.
 struct Subscribed {
@@ -67,10 +67,11 @@ struct Subscribed {
 
 /// A consumer as registered on a connection: a segment's, or a registration with the topic's controller. Dropping it
 /// unregisters the consumer id there.
-pub(super) struct Link {
-    pub(super) generation: u64,
-    pub(super) connection: ConnHandle,
-    pub(super) consumer_id: u64,
+#[derive(Debug)]
+pub struct Link {
+    pub generation: u64,
+    pub connection: ConnHandle,
+    pub consumer_id: u64,
 }
 
 impl Drop for Link {
@@ -80,8 +81,9 @@ impl Drop for Link {
 }
 
 /// See the module documentation.
+#[allow(missing_debug_implementations, reason = "its futures and streams have no `Debug`, and nothing prints it")]
 #[derive(Default)]
-pub(crate) struct Links {
+pub struct Links {
     links: HashMap<u64, Link>,
     subscriptions: FuturesUnordered<Attempt>,
     /// Subscribes in flight, and where they registered, once they did: to close them if the task goes before they
@@ -95,9 +97,9 @@ pub(crate) struct Links {
 impl Links {
     /// Looks up `topic`, connects, and subscribes the segment's consumer there with `command`, a `CommandSubscribe`
     /// whose ids are set here. [`Links::poll_subscribed`] tells how it went.
-    pub(crate) fn subscribe(
+    pub fn subscribe(
         &mut self,
-        client: &local::PulsarClient,
+        client: &LocalClient,
         segment: u64,
         generation: u64,
         topic: String,
@@ -114,7 +116,7 @@ impl Links {
 
     /// A subscribe that completed. A subscribed consumer is linked: its commands go out on its connection, and the
     /// commands pushed for it come from [`Links::poll_push`].
-    pub(crate) fn poll_subscribed(&mut self, cx: &mut Context<'_>) -> Poll<Option<Outcome>> {
+    pub fn poll_subscribed(&mut self, cx: &mut Context<'_>) -> Poll<Option<Outcome>> {
         let Poll::Ready(subscribed) = self.subscriptions.poll_next_unpin(cx) else { return Poll::Pending };
         let Some(Subscribed { segment, generation, outcome }) = subscribed else { return Poll::Ready(None) };
         self.registering.remove(&(segment, generation));
@@ -132,47 +134,47 @@ impl Links {
 
     /// A command a broker pushed for a segment's consumer, or the end of its connection, with its segment and
     /// generation.
-    pub(crate) fn poll_push(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64, Push)>> {
+    pub fn poll_push(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64, Push)>> {
         self.pushes.poll_next_unpin(cx)
     }
 
     /// A close that the broker answered, or whose connection went, with its segment and generation.
-    pub(crate) fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64)>> {
+    pub fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64)>> {
         self.closes.poll_next_unpin(cx)
     }
 
     /// A last message id asked for, with its segment and generation: the id, or `None` if the broker didn't give it.
-    pub(crate) fn poll_last_message_id(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64, Option<EntryId>)>> {
+    pub fn poll_last_message_id(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64, Option<EntryId>)>> {
         self.asks.poll_next_unpin(cx)
     }
 
     /// Whether a close is still under way.
-    pub(crate) fn is_closing(&self) -> bool {
+    pub fn is_closing(&self) -> bool {
         !self.closes.is_empty()
     }
 
     /// The generation of the segment consumer's link, if it has one.
-    pub(crate) fn generation(&self, segment: u64) -> Option<u64> {
+    pub fn generation(&self, segment: u64) -> Option<u64> {
         self.links.get(&segment).map(|link| link.generation)
     }
 
     /// The segment's consumer of `generation` is gone from its connection: forgets its link, if it is still the
     /// current one.
-    pub(crate) fn unlink(&mut self, segment: u64, generation: u64) {
+    pub fn unlink(&mut self, segment: u64, generation: u64) {
         self.links.retain(|&s, link| (s, link.generation) != (segment, generation));
     }
 
     /// Sends a flow, an ack or a redelivery request on the segment consumer's connection. Without a link, the
     /// connection just went: the task heard it from the pushes. A connection that is going is noticed from the pushes
     /// too.
-    pub(crate) fn send(&self, segment: u64, command: BaseCommand) {
+    pub fn send(&self, segment: u64, command: BaseCommand) {
         let Some(link) = self.links.get(&segment) else { return };
         let _ = link.connection.send(command);
     }
 
     /// Asks for the segment's last message id on its consumer's connection. Without a link, the connection just went:
     /// the task heard it from the pushes, and its consumer forgot what it asked.
-    pub(crate) fn get_last_message_id(&mut self, segment: u64, generation: u64) {
+    pub fn get_last_message_id(&mut self, segment: u64, generation: u64) {
         let Some(link) = self.links.get(&segment) else { return };
         let (connection, consumer_id) = (link.connection.clone(), link.consumer_id);
         self.asks.push(Box::pin(async move {
@@ -183,7 +185,7 @@ impl Links {
 
     /// Closes the segment's consumer on the broker. Without a link, the connection just went: the task heard it from
     /// the pushes.
-    pub(crate) fn close(&mut self, segment: u64, generation: u64) {
+    pub fn close(&mut self, segment: u64, generation: u64) {
         let Some(link) = self.links.remove(&segment) else { return };
         self.closes.push(Box::pin(async move {
             let consumer_id = link.consumer_id;
@@ -194,7 +196,7 @@ impl Links {
 
     /// Closes the subscribes that never completed, so that the broker doesn't keep a consumer nobody reads. Dropping
     /// them unregisters their consumer ids.
-    pub(crate) async fn close_unfinished(&mut self) {
+    pub async fn close_unfinished(&mut self) {
         let pending: Vec<(ConnHandle, u64)> =
             self.registering.values().filter_map(|registered| registered.borrow().clone()).collect();
         self.subscriptions = FuturesUnordered::new();
@@ -206,7 +208,7 @@ impl Links {
 
 /// Looks up a segment's topic, connects, and subscribes a consumer there.
 async fn subscribe(
-    client: &local::PulsarClient,
+    client: &LocalClient,
     topic: &str,
     generation: u64,
     mut command: BaseCommand,
