@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use apache_pulsar_core::links::producer::{Links, Registration};
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::producer::{Action, OutgoingMessage, Producer, SendError, SendId};
 use apache_pulsar_protocol::proto::base_command::Type;
@@ -37,7 +38,6 @@ use buffa::{EnumValue, MessageView};
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 
-use super::links::{Links, Registration};
 use crate::conn::Push;
 use crate::error::{Error, ErrorKind, Result, server_error_kind};
 use crate::local;
@@ -311,7 +311,7 @@ impl Task {
 
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.producer.register_command(segment, 0) else { return };
-        self.links.connect(&self.client, segment, generation, topic, command);
+        self.links.connect(self.client.core(), segment, generation, topic, command);
     }
 
     fn done(

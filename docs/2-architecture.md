@@ -77,14 +77,15 @@ This gives three things:
 
 | Crate | Contents | Stability |
 |---|---|---|
-| `apache-pulsar` | The loops and their local clients, lookups, the segment engine, the scalable layer, and the public thread-safe, local and blocking APIs. | The only crate with semver promises. |
-| `apache-pulsar-core` | Sockets and TLS streams, the connections and their pool, authentication, schemas, errors, and the client's options and memory limit. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
+| `apache-pulsar` | The producers' and consumers' tasks, the scalable layer, and the public thread-safe, local and blocking APIs. | The only crate with semver promises. |
+| `apache-pulsar-core` | The loops and their local clients, lookups, the tasks' links to their brokers, sockets and TLS streams, the connections and their pool, authentication, schemas, errors, and the client's options and memory limit. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
 | `apache-pulsar-protocol` | Generated protobuf types, framing, and the sans-IO connection and producer/consumer protocol state machines. No I/O, no runtime. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
 | `apache-pulsar-testkit` | The simulated broker and test helpers. | Not published at first. |
 
 Few published crates mean few semver commitments. A classic-API crate is planned, in a crate of its own, and both
-build on `apache-pulsar-core` ([9](9-classic-api.md) §3). Core holds the connections so far; the loops and the
-segment engine, still modules of `apache-pulsar`, are to follow them ([9](9-classic-api.md) §7).
+build on `apache-pulsar-core` ([9](9-classic-api.md) §3). Each API's clients are handles on core's, and each keeps
+what it needs on a loop, as `apache-pulsar` does its layout watches, in the loop's local client
+([9](9-classic-api.md) §4).
 
 ## 4. Event loops
 

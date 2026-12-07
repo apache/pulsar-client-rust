@@ -65,7 +65,7 @@ documents in `spec/scalable-topics/` of `apache/pulsar`. The design cites the sp
 | Port the scenarios of the Java V5 tests | Decided | [8](docs/8-quality.md) |
 | A base for other language SDKs | Later phase | [1](docs/1-scope.md) |
 | A classic (v4) API, in a crate of its own, for other languages to wrap | Decided | [9](docs/9-classic-api.md) |
-| The engine, connections and loops in `apache-pulsar-core`, under `apache-pulsar` and `apache-pulsar-classic` | Proposed | [9](docs/9-classic-api.md) |
+| The engine, connections and loops in `apache-pulsar-core`, under `apache-pulsar` and `apache-pulsar-classic` | Decided | [9](docs/9-classic-api.md) |
 | The classic crate supports every Pulsar release line still maintained | Proposed | [9](docs/9-classic-api.md) |
 | The classic crate comes after the first release | Proposed | [9](docs/9-classic-api.md) |
 | Protobuf library: `buffa`, with proto2-default accessors and open enums for `BaseCommand.type` | Decided | [3](docs/3-protocol.md) |

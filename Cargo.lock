@@ -169,7 +169,6 @@ dependencies = [
  "serde",
  "serde_json",
  "testcontainers",
- "thiserror",
  "tokio",
  "tracing",
 ]

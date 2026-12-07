@@ -44,7 +44,6 @@ compio = { workspace = true, features = ["runtime", "net", "io", "io-compat", "t
 futures-channel = "0.3"
 futures-executor = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
-thiserror.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]
