@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The local client's lookups, its pool closing under a connection attempt, and how the clients print.
+//! The local client's lookups and partition counts, its pool closing under a connection attempt, and how the clients
+//! print.
 
 use apache_pulsar_protocol::proto::ServerError;
 
@@ -54,6 +55,26 @@ fn lookups_follow_redirects() {
         assert_eq!(found, BrokerAddress::direct(owner.address.clone()));
         let asked = owner.received(Type::LOOKUP)[0].lookupTopic.as_option().unwrap().clone();
         assert_eq!(asked.authoritative, Some(true));
+        client.close().await.unwrap();
+    });
+}
+
+/// A topic's partition count comes from a broker of the service URL, which the classic API asks before it creates a
+/// producer or consumer: 0 for a topic that isn't partitioned.
+#[test]
+fn partition_counts_come_from_the_service() {
+    run(async {
+        let server = SimServer::start(None, |_| {
+            let mut broker = SimBroker::new();
+            broker.partitions.insert(TOPIC.into(), 4);
+            Behavior { broker, close_after: None, push_after_connect: vec![] }
+        })
+        .await;
+        let client = local::PulsarClient::builder().service_url(server.service_url("pulsar")).build().await.unwrap();
+        assert_eq!(client.core().partitions(TOPIC).await.unwrap(), 4);
+        assert_eq!(client.core().partitions("persistent://public/default/other").await.unwrap(), 0);
+        let asked = server.received(Type::PARTITIONED_METADATA)[0].partitionMetadata.as_option().unwrap().clone();
+        assert_eq!(asked.topic, TOPIC);
         client.close().await.unwrap();
     });
 }

@@ -68,6 +68,8 @@ documents in `spec/scalable-topics/` of `apache/pulsar`. The design cites the sp
 | The engine, connections and loops in `apache-pulsar-core`, under `apache-pulsar` and `apache-pulsar-classic` | Decided | [9](docs/9-classic-api.md) |
 | The classic crate supports every Pulsar release line still maintained | Proposed | [9](docs/9-classic-api.md) |
 | The classic crate comes after the first release | Proposed | [9](docs/9-classic-api.md) |
+| The classic producer hashes keys with `JavaStringHash` by default, as Java v4 does, and offers `Murmur3_32Hash` | Decided | [9](docs/9-classic-api.md) |
+| The classic producer writes a lone message as a plain entry, as Java v4 does | Decided | [9](docs/9-classic-api.md) |
 | Protobuf library: `buffa`, with proto2-default accessors and open enums for `BaseCommand.type` | Decided | [3](docs/3-protocol.md) |
 | `send` shape: a plain lazy future, with ordering covered in rustdoc and examples | Leaning | [7](docs/7-api.md) |
 | Crate split and which crates carry semver guarantees | Proposed | [2](docs/2-architecture.md), [9](docs/9-classic-api.md) |

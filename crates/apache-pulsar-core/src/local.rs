@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The client of one event loop, `!Send`: its connections, lookups and schemas, and the tasks of its producers and
-//! consumers (docs/2-architecture.md §4.2). Each API's local client is a handle on one (docs/9-classic-api.md §4).
+//! The client of one event loop, `!Send`: its connections, lookups, partition counts and schemas, and the tasks of
+//! its producers and consumers (docs/2-architecture.md §4.2). Each API's local client is a handle on one
+//! (docs/9-classic-api.md §4).
 //!
 //! Create it inside a compio runtime. It spawns its tasks on that runtime only.
 
@@ -35,7 +36,8 @@ use apache_pulsar_protocol::connection::RequestError;
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::lookup::{BrokerAddress, HostPort, Lookup, LookupStep, ServiceUrl};
 use apache_pulsar_protocol::proto::{
-    self, BaseCommand, CommandGetSchema, ServerError, base_command::Type as CommandType,
+    self, BaseCommand, CommandGetSchema, CommandPartitionedTopicMetadata, ServerError,
+    base_command::Type as CommandType, command_partitioned_topic_metadata_response::LookupType,
 };
 use buffa::{EnumValue, MessageView};
 
@@ -144,6 +146,18 @@ impl LocalClient {
         .await
     }
 
+    /// How many partitions `topic` has, from a broker of the service URL: 0 for a topic that isn't partitioned.
+    /// Retries connection failures as a lookup does.
+    pub async fn partitions(&self, topic: &str) -> Result<u32> {
+        self.on_service(&format!("the partitions of {topic}"), |host| async move {
+            let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
+            let topic = topic.to_string();
+            let frame = connection.request(move |request_id| partitions_command(topic, request_id)).await?;
+            partitions_response(&frame)
+        })
+        .await
+    }
+
     /// Runs `attempt` on a host of the service URL, retrying connection failures with backoff, across the hosts, until
     /// the operation timeout. `what` names the attempt for the timeout's error.
     async fn on_service<T, F: Future<Output = Result<T>>>(
@@ -246,10 +260,40 @@ fn schema_response(frame: &Frame) -> Result<Option<proto::Schema>> {
     }
 }
 
+/// Asks for the partitioned metadata of `topic`, letting the broker create it as its namespace's policies say, as
+/// Java's producers and consumers do.
+fn partitions_command(topic: String, request_id: u64) -> BaseCommand {
+    let ask = CommandPartitionedTopicMetadata { topic, request_id, ..Default::default() };
+    BaseCommand {
+        r#type: CommandType::PARTITIONED_METADATA.into(),
+        partitionMetadata: ask.into(),
+        ..Default::default()
+    }
+}
+
+/// The partition count in a `CommandPartitionedTopicMetadataResponse`, as Java reads it: 0 for a topic that isn't
+/// partitioned. A failed answer fails with its error.
+fn partitions_response(frame: &Frame) -> Result<u32> {
+    let command = frame.command_view().ok().and_then(|view| view.to_owned_message().ok()).unwrap_or_default();
+    let Some(response) = command.partitionMetadataResponse.as_option() else {
+        return Err(Error::new(ErrorKind::Other, "the broker's answer has no partitioned metadata"));
+    };
+    match (response.response, response.error) {
+        (Some(LookupType::Failed), Some(error)) => {
+            let message = response.message.clone().unwrap_or_default();
+            Err(RequestError::Server { error: EnumValue::Known(error), message }.into())
+        }
+        (Some(LookupType::Failed), None) => {
+            Err(Error::new(ErrorKind::Other, "the broker's answer is an empty failure"))
+        }
+        _ => Ok(response.partitions.unwrap_or(0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use apache_pulsar_protocol::frame::{FrameDecoder, encode_command};
-    use apache_pulsar_protocol::proto::CommandGetSchemaResponse;
+    use apache_pulsar_protocol::proto::{CommandGetSchemaResponse, CommandPartitionedTopicMetadataResponse};
     use bytes::BytesMut;
 
     use super::*;
@@ -285,6 +329,37 @@ mod tests {
         assert_eq!(empty.kind(), ErrorKind::Other);
         let success = frame(BaseCommand { r#type: CommandType::SUCCESS.into(), ..Default::default() });
         assert_eq!(schema_response(&success).unwrap_err().kind(), ErrorKind::Other);
+    }
+
+    /// The broker's answers to `CommandPartitionedTopicMetadata`, as Java reads them.
+    #[test]
+    fn partitions_responses() {
+        let answer = |response: CommandPartitionedTopicMetadataResponse| {
+            let kind = CommandType::PARTITIONED_METADATA_RESPONSE.into();
+            frame(BaseCommand { r#type: kind, partitionMetadataResponse: response.into(), ..Default::default() })
+        };
+        let partitioned = CommandPartitionedTopicMetadataResponse {
+            partitions: Some(4),
+            response: Some(LookupType::Success),
+            ..Default::default()
+        };
+        assert_eq!(partitions_response(&answer(partitioned)).unwrap(), 4);
+        // Without a count, as for a topic that isn't partitioned.
+        assert_eq!(partitions_response(&answer(CommandPartitionedTopicMetadataResponse::default())).unwrap(), 0);
+        let failed = CommandPartitionedTopicMetadataResponse {
+            response: Some(LookupType::Failed),
+            error: Some(ServerError::AuthorizationError),
+            message: Some("not allowed".into()),
+            ..Default::default()
+        };
+        let error = partitions_response(&answer(failed)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Authorization);
+        assert!(error.to_string().contains("not allowed"), "{error}");
+        let empty =
+            CommandPartitionedTopicMetadataResponse { response: Some(LookupType::Failed), ..Default::default() };
+        assert_eq!(partitions_response(&answer(empty)).unwrap_err().kind(), ErrorKind::Other);
+        let success = frame(BaseCommand { r#type: CommandType::SUCCESS.into(), ..Default::default() });
+        assert_eq!(partitions_response(&success).unwrap_err().kind(), ErrorKind::Other);
     }
 
     /// One value of each type per client, made when first asked for, and shared by the client's clones.

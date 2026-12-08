@@ -64,6 +64,7 @@ fn registered(batching: Option<Batching>) -> (Producer, (u64, u64)) {
         operation_timeout: Duration::from_secs(30),
         batching,
         compression: CompressionType::NONE,
+        classic_entries: false,
     };
     let now = Instant::now();
     let mut producer = Producer::new(options, layout(), now);

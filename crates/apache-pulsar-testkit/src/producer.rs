@@ -79,6 +79,7 @@ pub fn options() -> ProducerOptions {
         operation_timeout: Duration::from_secs(30),
         batching: None,
         compression: CompressionType::NONE,
+        classic_entries: false,
     }
 }
 

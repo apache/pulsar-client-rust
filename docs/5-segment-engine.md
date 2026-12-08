@@ -84,7 +84,8 @@ confirmed, over its segments' producers ([spec gap 14](../DESIGN.md#spec-gaps-to
 - A message larger than the broker's `max_message_size` fails alone.
 - **Batch format, always.** Every entry is a batch: `num_messages_in_batch` in the metadata, and a
   `SingleMessageMetadata` before each message. There is one encoding path, whatever the batch size; Java sends a
-  lone message as a plain entry.
+  lone message as a plain entry. The classic producer's entries are Java v4's instead: a lone message is a plain
+  entry, and no entry is stamped with its bucket range ([9](9-classic-api.md) §6.1).
 - **One batch per entry bucket.** A segment's producer keeps one open batch per entry bucket of the segment
   (*key-shared* §3), so that an entry holds keys of one bucket only, and stamps each entry with the smallest and
   largest bucket hash in it. A keyless message has bucket hash 0, as in Java (`EntryBucketBatchContainer`). A

@@ -63,7 +63,7 @@ can reach. Decided (§12, question 1): a crate of its own for the engine.
 | Crate | Contents | Stability |
 |---|---|---|
 | `apache-pulsar-protocol` | As today, plus the classic state machines (§7). | Internal: 0.x, pinned by an exact version. |
-| `apache-pulsar-core` (new) | Moved out of `apache-pulsar`: the driver, the connections, the loops and the single-topic engine, and what both APIs share: the client, authentication, schemas and errors. | Internal, like the protocol crate. |
+| `apache-pulsar-core` (new) | Moved out of `apache-pulsar`: the driver, the connections, the loops and the single-topic engine, and what both APIs share: the client and its options, authentication, schemas, errors, and the producers' access modes and codecs. | Internal, like the protocol crate. |
 | `apache-pulsar` | The scalable layer and the V5 API. | Semver, as today. |
 | `apache-pulsar-classic` (new) | The classic API. | Semver. |
 
@@ -119,18 +119,20 @@ Java's v4 client is the reference wherever this document says nothing else, as J
     ([6](6-scalable-topics.md) §8).
 
   `Murmur3_32Hash` is the one scheme that Java, C++ and Go compute alike for every key. The classic producer offers
-  it and `JavaStringHash`, Java's two. Its default, and whether a binding that replaces the C++ or Go client
-  reproduces that client's scheme, are open (§12, question 7).
+  it and `JavaStringHash`, Java's two, and defaults to `JavaStringHash`, as Java does, so that its keys go to the
+  partitions a Java v4 producer picks. Whether a binding that replaces the C++ or Go client reproduces that client's
+  scheme waits for the first languages (§12, questions 4 and 7).
 - **Batching** with Java v4's defaults, which are V5's: on, 1 ms, 1000 messages, 128 KiB. A partition has one open
   batch: the engine's one-bucket case ([5](5-segment-engine.md) §2).
 - **Compression** as in `apache-pulsar`, with the v4 setting V5 doesn't expose: Java v4 leaves a payload of 4 KiB or
   less uncompressed (`compressMinMsgBodySize`).
 - **Access modes, sequence ids, send timeout, delivery time:** the engine's, per partition, as Java's v4
   `ProducerImpl` has them.
-- **What a v4 client would see differently.** The engine writes every entry in the batch format, so a lone message
-  is a batch of one, with batch index 0 in its id. Java writes a lone message as a plain entry, with batch index -1,
-  whether batching is on or off (§12, question 8). The migration bridge marks its producers and consumers with
-  `__pulsar.v5.managed=true` ([6](6-scalable-topics.md) §8); classic ones don't carry it.
+- **Entries as Java v4 writes them** (§12, question 8). A lone message is a plain entry, with batch index -1 in its
+  id, whether batching is on or off, where `apache-pulsar` writes every entry in the batch format
+  ([5](5-segment-engine.md) §2). No entry carries the range of its entry buckets, which v4 producers don't write. The
+  migration bridge marks its producers and consumers with `__pulsar.v5.managed=true` ([6](6-scalable-topics.md) §8);
+  classic ones don't carry it.
 
 ### 6.2 Consumer
 
@@ -166,17 +168,18 @@ an inclusive start, seek, and `has_message_available`, which asks for the topic'
 code is cut that way:
 
 - In the protocol crate, `SegmentConsumer` is one topic's consumer and `SegmentProducer` one topic's producer, which
-  the scalable layer runs on each segment and the classic crate would run on each partition.
+  the scalable layer runs on each segment and the classic crate would run on each partition, writing Java v4's
+  entries there (§6.1).
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
   controller's assignments, and the application's requests.
-- `apache-pulsar-core` (§3) holds the loops and their local clients, the `Links`, the connections and their pool,
-  authentication and TLS, schemas, errors, and the client's options and memory limit.
+- `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition
+  counts, the `Links`, the connections and their pool, authentication and TLS, schemas, errors, the client's options
+  and memory limit, and the producers' access modes and codecs.
 
 The protocol crate also needs what the scalable layer never used:
 
-- `CommandPartitionedTopicMetadata`, whose generated types are there, unused.
 - `CommandGetTopicsOfNamespace` and the topic-list watch.
 - Failover subscriptions and `CommandActiveConsumerChange`.
 - `CommandSeek`.
@@ -227,9 +230,9 @@ bindings share one C ABI or use native bindings such as PyO3 and napi-rs is deci
 5. **Names.** Decided: `apache-pulsar-classic` and `apache-pulsar-core`. The docs already say "classic"; "v4" would
    tie the name to a version, and "legacy" sounds deprecated.
 6. **One client for both.** How does an application get a V5 and a classic handle on one core client (§4)?
-7. **Hashing.** Which scheme does the classic producer use by default: `JavaStringHash`, which matches Java v4
-   producers, or `Murmur3_32Hash`, which matches the migration bridge and which every client that offers it computes
-   alike? And does a binding that replaces the C++ or Go client reproduce that client's scheme, `BoostHash` or Go's
-   `JavaStringHash`, so that its users' keys keep their partitions (§6.1)?
-8. **Lone messages.** Keep one encoding path, the batch format, as the engine decided, or write a lone message as a
-   plain entry on classic topics, as Java does (§6.1)?
+7. **Hashing.** Decided: `JavaStringHash` by default, which matches Java v4 producers, with `Murmur3_32Hash`, which
+   matches the migration bridge, offered too (§6.1). Open: does a binding that replaces the C++ or Go client reproduce
+   that client's scheme, `BoostHash` or Go's `JavaStringHash`, so that its users' keys keep their partitions? It
+   waits for the first languages (question 4).
+8. **Lone messages.** Decided: a plain entry, as Java writes it (§6.1). `apache-pulsar` keeps the batch format for
+   every entry ([5](5-segment-engine.md) §2).

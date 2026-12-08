@@ -139,7 +139,7 @@ impl ClientBuilder<ThreadSafe> {
 
     /// [`ClientBuilder::build`], starting the event loops with `starter`.
     pub(crate) async fn build_with(self, starter: LoopStarter) -> Result<PulsarClient> {
-        let loops = self.event_loops;
+        let loops = self.options.event_loops;
         let config = self.into_config()?;
         Ok(PulsarClient { core: Client::start(config, loops, starter).await? })
     }
