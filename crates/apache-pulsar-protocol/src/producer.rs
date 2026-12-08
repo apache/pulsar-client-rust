@@ -62,25 +62,97 @@ pub const MAX_SEND_ATTEMPTS: u32 = 10;
 /// The property that marks a producer on a legacy segment as managed by a V5 client (PIP-475).
 pub const V5_MANAGED_PROPERTY: (&str, &str) = ("__pulsar.v5.managed", "true");
 
-/// What the driver must do.
+/// What the driver of a [`Machine`] must do. `Id` is what a stored message's send completes with: the scalable
+/// producer's [`MessageId`], or the classic producer's [`EntryId`](crate::message_id::EntryId).
 #[derive(Debug, Clone, PartialEq)]
-pub enum Action {
+pub enum Action<Id = MessageId> {
     /// Register a producer for `segment`: look up `topic`, connect, allocate a producer id, then send
-    /// [`Producer::register_command`]. Answer with [`Producer::on_registered`] or [`Producer::on_register_failed`].
+    /// [`Machine::register_command`]. Answer with [`Machine::on_registered`] or [`Machine::on_register_failed`].
     Connect { segment: u64, generation: u64, topic: String },
     /// Write a `CommandSend` on the segment's connection. Boxed: a `BaseCommand` holds every command inline.
     Send { segment: u64, command: Box<BaseCommand>, metadata: Box<MessageMetadata>, payload: Bytes },
-    /// Close the segment's producer with `CommandCloseProducer`, then call [`Producer::on_producer_closed`].
+    /// Close the segment's producer with `CommandCloseProducer`, then call [`Machine::on_producer_closed`].
     CloseProducer { segment: u64, generation: u64 },
     /// The broker and the segment's producer disagree on what was sent: close the connection, so that the
     /// producer registers again and writes its messages again.
     Disconnect { segment: u64, generation: u64 },
     /// A send is over.
-    Done { send: SendId, result: Result<MessageId, SendError> },
-    /// The producer is created, or failed to be. Under an exclusive access mode this waits for every active segment.
+    Done { send: SendId, result: Result<Id, SendError> },
+    /// The producer is created, or failed to be. A scalable producer under an exclusive access mode, and a classic
+    /// producer, wait for their registrations.
     Created(Result<(), SendError>),
-    /// [`Producer::close`] is complete.
+    /// [`Machine::close`] is complete.
     Closed,
+}
+
+/// A sans-IO producer as its driver runs it: the scalable [`Producer`], or the
+/// [`ClassicProducer`](crate::classic_producer::ClassicProducer). The driver feeds it the application's sends, what
+/// happens to the producers of its topics, each known by its `segment` (a segment's, or a partition's), its updates,
+/// and the passing of time; and does what it asks ([`Action`]).
+pub trait Machine {
+    /// What a stored message's send completes with.
+    type Id;
+    /// What changes where it produces: a scalable producer's layouts.
+    type Update;
+
+    /// The producer's name: the one it was given, or, for a classic producer, the one the broker confirmed.
+    fn producer_name(&self) -> Option<&str>;
+
+    /// The highest sequence id the brokers confirmed, or the initial one.
+    fn last_sequence_id(&self) -> i64;
+
+    /// The oldest send not finished yet.
+    fn oldest_outstanding(&self) -> Option<SendId>;
+
+    /// Queues a message. `publish_time` is the wall clock, in milliseconds since the epoch.
+    fn send(&mut self, message: OutgoingMessage, publish_time: u64, now: Instant) -> Result<SendId, SendError>;
+
+    /// Lets no message sent so far wait out the batching delay.
+    fn flush(&mut self);
+
+    /// Starts closing: new sends fail, and so do waiting ones. [`Action::Closed`] follows once the brokers have
+    /// answered what they were sent.
+    fn close(&mut self, now: Instant);
+
+    /// Applies an update.
+    fn on_update(&mut self, update: Self::Update, now: Instant);
+
+    /// The `CommandProducer` registering `segment`'s producer as `producer_id`; the driver sets the request id.
+    fn register_command(&self, segment: u64, producer_id: u64) -> Option<BaseCommand>;
+
+    /// The broker registered `segment`'s producer. `max_message_size` is the connection's.
+    fn on_registered(
+        &mut self,
+        segment: u64,
+        generation: u64,
+        producer_id: u64,
+        success: &CommandProducerSuccess,
+        max_message_size: usize,
+        now: Instant,
+    );
+
+    /// Registering `segment`'s producer failed.
+    fn on_register_failed(&mut self, segment: u64, generation: u64, error: RegisterError, now: Instant);
+
+    /// A `CommandSendReceipt` for `segment`'s producer.
+    fn on_receipt(&mut self, segment: u64, generation: u64, receipt: &CommandSendReceipt, now: Instant);
+
+    /// A `CommandSendError` for `segment`'s producer.
+    fn on_send_error(&mut self, segment: u64, generation: u64, error: &CommandSendError, now: Instant);
+
+    /// `segment`'s producer lost its connection, or the broker closed it (`CommandCloseProducer`).
+    fn on_disconnected(&mut self, segment: u64, generation: u64, now: Instant);
+
+    /// Our `CommandCloseProducer` for `segment` was answered, or its connection closed.
+    fn on_producer_closed(&mut self, segment: u64, generation: u64, now: Instant);
+
+    /// When [`Machine::handle_timeout`] must be called next.
+    fn poll_timeout(&self) -> Option<Instant>;
+
+    /// Lets time pass.
+    fn handle_timeout(&mut self, now: Instant);
+
+    fn poll_action(&mut self) -> Option<Action<Self::Id>>;
 }
 
 /// A segment's producer, and what the scalable layer keeps of the segment.
@@ -145,7 +217,7 @@ pub struct Producer {
 }
 
 impl Producer {
-    /// A producer on the topic's first layout. Poll [`Producer::poll_action`] for [`Action::Created`].
+    /// A producer on the topic's first layout. Poll [`Machine::poll_action`] for [`Action::Created`].
     pub fn new(options: ProducerOptions, layout: Rc<Layout>, now: Instant) -> Producer {
         let mut producer = Producer {
             options,
@@ -181,12 +253,6 @@ impl Producer {
         self.layout.topic()
     }
 
-    /// The highest sequence id the brokers confirmed, over the segments' producers, or the initial one.
-    pub fn last_sequence_id(&self) -> i64 {
-        let initial = self.options.initial_sequence_id.unwrap_or(-1);
-        self.segments.values().map(|s| s.producer.last_sequence_id()).fold(initial, i64::max)
-    }
-
     /// Sends not finished yet.
     pub fn outstanding(&self) -> usize {
         self.sends.len()
@@ -195,24 +261,6 @@ impl Producer {
     /// How many times a send had to wait behind a segment that went away: parked or held.
     pub fn sends_parked_or_held(&self) -> u64 {
         self.waited
-    }
-
-    /// The oldest send not finished yet.
-    pub fn oldest_outstanding(&self) -> Option<SendId> {
-        self.sends.keys().next().copied()
-    }
-
-    /// Queues a message. `publish_time` is the wall clock, in milliseconds since the epoch.
-    pub fn send(&mut self, message: OutgoingMessage, publish_time: u64, now: Instant) -> Result<SendId, SendError> {
-        if matches!(self.state, State::Closing | State::Closed) {
-            return Err(SendError::AlreadyClosed);
-        }
-        let send = self.next_send;
-        self.next_send += 1;
-        self.sends.insert(send, Pending { place: Place::Nowhere, attempts: 0, last_error: None });
-        self.dispatch(Queued { send, message, publish_time }, false, now);
-        self.release(now);
-        Ok(send)
     }
 
     /// Applies a newer layout.
@@ -241,14 +289,50 @@ impl Producer {
         }
         self.release(now);
     }
+}
 
-    /// The `CommandProducer` registering `segment`'s producer as `producer_id`; the driver sets the request id.
-    pub fn register_command(&self, segment: u64, producer_id: u64) -> Option<BaseCommand> {
+impl Machine for Producer {
+    type Id = MessageId;
+    type Update = Rc<Layout>;
+
+    /// The name the application gave the producer, after which each segment's producer is named.
+    fn producer_name(&self) -> Option<&str> {
+        self.options.name.as_deref()
+    }
+
+    /// The highest sequence id the brokers confirmed, over the segments' producers, or the initial one.
+    fn last_sequence_id(&self) -> i64 {
+        let initial = self.options.initial_sequence_id.unwrap_or(-1);
+        self.segments.values().map(|s| s.producer.last_sequence_id()).fold(initial, i64::max)
+    }
+
+    fn oldest_outstanding(&self) -> Option<SendId> {
+        self.sends.keys().next().copied()
+    }
+
+    fn send(&mut self, message: OutgoingMessage, publish_time: u64, now: Instant) -> Result<SendId, SendError> {
+        if matches!(self.state, State::Closing | State::Closed) {
+            return Err(SendError::AlreadyClosed);
+        }
+        let send = self.next_send;
+        self.next_send += 1;
+        self.sends.insert(send, Pending { place: Place::Nowhere, attempts: 0, last_error: None });
+        self.dispatch(Queued { send, message, publish_time }, false, now);
+        self.release(now);
+        Ok(send)
+    }
+
+    /// Applies a newer layout ([`Producer::on_layout`]).
+    fn on_update(&mut self, layout: Rc<Layout>, now: Instant) {
+        self.on_layout(layout, now);
+    }
+
+    fn register_command(&self, segment: u64, producer_id: u64) -> Option<BaseCommand> {
         Some(self.segments.get(&segment)?.producer.register_command(producer_id))
     }
 
     /// The broker registered `segment`'s producer. `max_message_size` is the connection's.
-    pub fn on_registered(
+    fn on_registered(
         &mut self,
         segment: u64,
         generation: u64,
@@ -271,7 +355,7 @@ impl Producer {
     }
 
     /// Registering `segment`'s producer failed.
-    pub fn on_register_failed(&mut self, segment: u64, generation: u64, error: RegisterError, now: Instant) {
+    fn on_register_failed(&mut self, segment: u64, generation: u64, error: RegisterError, now: Instant) {
         let Some(slot) = self.segments.get_mut(&segment) else { return };
         let outcome = slot.producer.on_register_failed(generation, error, now);
         self.sync(segment);
@@ -290,7 +374,7 @@ impl Producer {
     }
 
     /// A `CommandSendReceipt` for `segment`'s producer.
-    pub fn on_receipt(&mut self, segment: u64, generation: u64, receipt: &CommandSendReceipt, now: Instant) {
+    fn on_receipt(&mut self, segment: u64, generation: u64, receipt: &CommandSendReceipt, now: Instant) {
         let Some(slot) = self.segments.get_mut(&segment) else { return };
         let outcome = slot.producer.on_receipt(generation, receipt);
         self.sync(segment);
@@ -300,7 +384,7 @@ impl Producer {
     }
 
     /// A `CommandSendError` for `segment`'s producer.
-    pub fn on_send_error(&mut self, segment: u64, generation: u64, error: &CommandSendError, now: Instant) {
+    fn on_send_error(&mut self, segment: u64, generation: u64, error: &CommandSendError, now: Instant) {
         let Some(slot) = self.segments.get_mut(&segment) else { return };
         let outcome = slot.producer.on_send_error(generation, error);
         self.sync(segment);
@@ -312,7 +396,7 @@ impl Producer {
     }
 
     /// `segment`'s producer lost its connection, or the broker closed it (`CommandCloseProducer`).
-    pub fn on_disconnected(&mut self, segment: u64, generation: u64, now: Instant) {
+    fn on_disconnected(&mut self, segment: u64, generation: u64, now: Instant) {
         let Some(slot) = self.segments.get_mut(&segment) else { return };
         let outcome = slot.producer.on_disconnected(generation, now);
         self.sync(segment);
@@ -322,7 +406,7 @@ impl Producer {
     }
 
     /// Our `CommandCloseProducer` for `segment` was answered, or its connection closed.
-    pub fn on_producer_closed(&mut self, segment: u64, generation: u64, now: Instant) {
+    fn on_producer_closed(&mut self, segment: u64, generation: u64, now: Instant) {
         let Some(slot) = self.segments.get_mut(&segment) else { return };
         let outcome = slot.producer.on_closed(generation);
         self.sync(segment);
@@ -333,7 +417,7 @@ impl Producer {
 
     /// Starts closing: new sends fail, waiting ones fail, and each segment's producer closes once the broker has
     /// answered what it was sent.
-    pub fn close(&mut self, now: Instant) {
+    fn close(&mut self, now: Instant) {
         if matches!(self.state, State::Closing | State::Closed) {
             return;
         }
@@ -367,7 +451,7 @@ impl Producer {
     }
 
     /// When [`Producer::handle_timeout`] must be called next.
-    pub fn poll_timeout(&self) -> Option<Instant> {
+    fn poll_timeout(&self) -> Option<Instant> {
         self.segments
             .values()
             .flat_map(|s| [s.producer.poll_timeout(), s.retirement_check.map(|(_, at)| at)])
@@ -377,7 +461,7 @@ impl Producer {
 
     /// Lets time pass: reconnects segments whose backoff is over, closes open batches whose delay is over, fails
     /// messages past their send timeout, and runs the retirement checks.
-    pub fn handle_timeout(&mut self, now: Instant) {
+    fn handle_timeout(&mut self, now: Instant) {
         let ids: Vec<u64> = self.segments.keys().copied().collect();
         for id in ids {
             let Some(slot) = self.segments.get_mut(&id) else { continue };
@@ -390,13 +474,13 @@ impl Producer {
         self.release(now);
     }
 
-    pub fn poll_action(&mut self) -> Option<Action> {
+    fn poll_action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }
 
     /// Lets no message sent so far wait out the batching delay: the open batches close and are written, and the
     /// messages not in a batch yet, waiting for a registration or a layout, close theirs once they are in them.
-    pub fn flush(&mut self) {
+    fn flush(&mut self) {
         self.flushed = self.next_send.checked_sub(1);
         let ids: Vec<u64> = self.segments.keys().copied().collect();
         for id in ids {
@@ -404,7 +488,9 @@ impl Producer {
             self.sync(id);
         }
     }
+}
 
+impl Producer {
     // --- Routing and dispatch ---
 
     fn exclusive(&self) -> bool {

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use apache_pulsar_protocol::hash::KeyHash;
-use apache_pulsar_protocol::producer::{OutgoingMessage, SendError};
+use apache_pulsar_protocol::producer::{Machine, OutgoingMessage, SendError};
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::{ProducerAccessMode, ServerError};
 use apache_pulsar_testkit::producer::{Harness, options};

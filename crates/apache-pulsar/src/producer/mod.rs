@@ -17,15 +17,12 @@
 
 //! Producers (docs/7-api.md §3).
 
-mod task;
-
-pub(crate) use task::Request;
-
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use apache_pulsar_core::producer::task::{Request, Task};
 pub use apache_pulsar_core::producer::{CompressionType, ProducerAccessMode};
 use apache_pulsar_protocol::producer::{Batching, OutgoingMessage, Producer as Machine, ProducerOptions};
 use futures_channel::{mpsc, oneshot};
@@ -37,7 +34,6 @@ use crate::local;
 use crate::memory::{MemoryLimit, PER_MESSAGE_OVERHEAD};
 use crate::message_id::MessageId;
 use crate::schema::Schema;
-use task::Task;
 
 /// How a producer groups messages into entries, which the broker stores and dispatches whole (Java's
 /// `BatchingPolicy`). On by default, as in Java: a message waits up to `max_publish_delay` for others to join it.
@@ -244,7 +240,9 @@ impl<T: 'static, Api> ProducerBuilder<T, Api> {
             properties: self.settings.properties.clone(),
             schema: self.schema.info().to_proto(),
             operation_timeout,
+            compression_min_size: 0,
             classic_entries: false,
+            classic_reconnects: false,
         })
     }
 }
@@ -324,7 +322,7 @@ impl<T: 'static> ProducerBuilder<T, Local> {
 
 /// What a created producer's handle holds of its task.
 pub(crate) struct Link {
-    requests: mpsc::UnboundedSender<Request>,
+    requests: mpsc::UnboundedSender<Request<apache_pulsar_protocol::message_id::MessageId>>,
     topic: String,
     last_sequence: Arc<AtomicI64>,
 }
@@ -338,7 +336,7 @@ async fn create_on(client: local::PulsarClient, topic: String, options: Producer
     let (requests, receiver) = mpsc::unbounded();
     let (created, is_created) = oneshot::channel();
     let last_sequence = Arc::new(AtomicI64::new(-1));
-    let task = Task::new(machine, client.clone(), watch, receiver, last_sequence.clone(), created);
+    let task = Task::new(machine, client.core().clone(), Box::pin(watch), receiver, last_sequence.clone(), created);
     let closer = requests.clone();
     let close = move || {
         let _ = closer.unbounded_send(Request::Close { reply: None });
@@ -383,7 +381,7 @@ impl Shared {
         // A request the task never takes gives its room back as it drops.
         let request = Request::Send { message, publish_time: now_millis(), room, flush, reply };
         self.link.requests.unbounded_send(request).map_err(producer_closed)?;
-        done.await.map_err(producer_closed)?
+        done.await.map_err(producer_closed)?.map(MessageId)
     }
 }
 

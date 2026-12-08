@@ -27,12 +27,13 @@ use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::{FeatureFlags, KeyValue, MessageMetadata, ServerError};
 use apache_pulsar_testkit::LookupAnswer;
 use apache_pulsar_testkit::scalable::World;
+use apache_pulsar_testkit::server::WorldServer;
 use bytes::Bytes;
 use futures_util::future::Either;
 use futures_util::{FutureExt, StreamExt};
 
 use crate::error::ErrorKind;
-use crate::producer_tests::{TOPIC, WorldServer, local_client, run, wait_until, world};
+use crate::producer_tests::{TOPIC, local_client, run, wait_until, world};
 use crate::{Message, PulsarClient, Schema, SubscriptionInitialPosition, local};
 
 const SUB: &str = "workers";

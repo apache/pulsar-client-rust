@@ -27,7 +27,7 @@ use apache_pulsar_protocol::compression::compress;
 use apache_pulsar_protocol::entry::decode;
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::layout::Layout;
-use apache_pulsar_protocol::producer::{Action, Batching, OutgoingMessage, Producer, ProducerOptions};
+use apache_pulsar_protocol::producer::{Action, Batching, Machine, OutgoingMessage, Producer, ProducerOptions};
 use apache_pulsar_protocol::proto::{
     CommandMessage, CommandProducerSuccess, CommandSendReceipt, CompressionType, MessageIdData, MessageMetadata,
     ProducerAccessMode, ScalableTopicDAG, SegmentInfoProto, SegmentState, SingleMessageMetadata,
@@ -64,7 +64,9 @@ fn registered(batching: Option<Batching>) -> (Producer, (u64, u64)) {
         operation_timeout: Duration::from_secs(30),
         batching,
         compression: CompressionType::NONE,
+        compression_min_size: 0,
         classic_entries: false,
+        classic_reconnects: false,
     };
     let now = Instant::now();
     let mut producer = Producer::new(options, layout(), now);

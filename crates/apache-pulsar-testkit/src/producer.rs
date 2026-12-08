@@ -26,7 +26,7 @@ use apache_pulsar_protocol::frame::{FrameDecoder, encode_command, encode_payload
 use apache_pulsar_protocol::layout::Layout;
 use apache_pulsar_protocol::message_id::MessageId;
 use apache_pulsar_protocol::producer::{
-    Action, OutgoingMessage, Producer, ProducerOptions, RegisterError, SendError, SendId,
+    Action, Machine, OutgoingMessage, Producer, ProducerOptions, RegisterError, SendError, SendId,
 };
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::{
@@ -79,7 +79,9 @@ pub fn options() -> ProducerOptions {
         operation_timeout: Duration::from_secs(30),
         batching: None,
         compression: CompressionType::NONE,
+        compression_min_size: 0,
         classic_entries: false,
+        classic_reconnects: false,
     }
 }
 

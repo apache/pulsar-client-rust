@@ -25,7 +25,7 @@ use apache_pulsar_protocol::hash::KeyHash;
 use apache_pulsar_protocol::layout::{Layout, LayoutError};
 use apache_pulsar_protocol::message_id::{EntryId, MessageId};
 use apache_pulsar_protocol::producer::{
-    Action, Batching, OutgoingMessage, Producer, ProducerOptions, RegisterError, SendError, SendId,
+    Action, Batching, Machine, OutgoingMessage, Producer, ProducerOptions, RegisterError, SendError, SendId,
 };
 use apache_pulsar_protocol::proto::{
     CommandProducerSuccess, CommandSendError, CommandSendReceipt, CompressionType, MessageIdData, ProducerAccessMode,
@@ -61,7 +61,9 @@ fn options(mode: ProducerAccessMode) -> ProducerOptions {
         operation_timeout: Duration::from_secs(30),
         batching: None,
         compression: CompressionType::NONE,
+        compression_min_size: 0,
         classic_entries: false,
+        classic_reconnects: false,
     }
 }
 

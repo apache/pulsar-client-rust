@@ -219,6 +219,8 @@ dependencies = [
  "apache-pulsar-protocol",
  "buffa",
  "bytes",
+ "compio",
+ "futures-util",
  "zstd",
 ]
 

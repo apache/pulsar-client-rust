@@ -19,7 +19,8 @@
 //!
 //! The simulated broker answers the client's protocol state machines over in-memory byte buffers, on a clock the
 //! test moves by hand: no sockets, no sleeps, no threads (docs/8-quality.md §2). Tests script what it answers,
-//! and when it stays silent.
+//! and when it stays silent. The API crates' tests connect their clients to the simulated world over a loopback
+//! socket instead ([`server`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -85,6 +86,7 @@ pub mod consumer;
 pub mod producer;
 pub mod queue;
 pub mod scalable;
+pub mod server;
 pub mod stream;
 
 pub mod reply {

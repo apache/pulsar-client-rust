@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! What the producers of both APIs share: who may write to a topic, and the codecs of their entries
-//! (docs/9-classic-api.md §3).
+//! What the producers of both APIs share: who may write to a topic, the codecs of their entries, and the task that
+//! runs each producer (docs/9-classic-api.md §3, §7).
+
+pub mod task;
 
 use apache_pulsar_protocol::proto;
 
