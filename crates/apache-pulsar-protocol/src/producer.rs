@@ -580,9 +580,16 @@ impl Producer {
 
     // --- Segments that go away ---
 
-    /// The segment's topic is terminated: its messages are parked, and it retires.
+    /// The segment's topic is terminated: its messages are parked, and it retires. While the producer closes, nothing
+    /// is routed again: they fail as the close's others do, and the segment no longer holds the close up.
     fn segment_gone(&mut self, id: u64, error: SendError, now: Instant) {
         let left = self.segments.get_mut(&id).unwrap().producer.take_all();
+        if self.state == State::Closing {
+            for queued in left {
+                self.fail(queued.send, SendError::AlreadyClosed);
+            }
+            return self.check_closed();
+        }
         for queued in left {
             self.park(queued, id, error.clone());
         }
