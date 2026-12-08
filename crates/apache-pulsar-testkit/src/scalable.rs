@@ -816,6 +816,14 @@ impl World {
                 self.push(conn, connected);
             }
             Type::PING => self.push(conn, reply::pong()),
+            Type::PARTITIONED_METADATA => {
+                // A legacy topic created with partitions has them; any other topic has none.
+                let request = &command.partitionMetadata;
+                let prefix = format!("{}-partition-", request.topic);
+                let segments = self.topics.get(&request.topic).map(|t| t.segments.values());
+                let partitions = segments.map_or(0, |s| s.filter(|s| s.name.starts_with(&prefix)).count());
+                self.push(conn, reply::partitions(request.request_id, partitions as u32));
+            }
             Type::LOOKUP if self.lookup != LookupAnswer::Silent => {
                 let answer = reply::lookup(command.lookupTopic.request_id, &self.lookup);
                 self.push(conn, answer);

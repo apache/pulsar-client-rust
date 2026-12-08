@@ -45,7 +45,8 @@ Connecting ──registered──► Ready ──connection lost──► Reconn
 - **Reconnecting:** re-register with backoff. A producer then resends its pending messages, in order.
 - **Fatal errors** are the ones the scalable layer has to act on: the topic was terminated or deleted, the
   producer was fenced, the schema is incompatible, or authorization was denied. The engine reports them up and
-  does not retry them.
+  does not retry them. The classic producer, once registered, retries them as Java v4's does, but for a terminated
+  or deleted topic and a fence ([9](9-classic-api.md) §6.1).
 - `CommandCloseProducer` or `CommandCloseConsumer` from the broker (an unload, for example) means
   reconnect, not a fatal error.
 
@@ -110,8 +111,9 @@ confirmed, over its segments' producers ([spec gap 14](../DESIGN.md#spec-gaps-to
   a close fails what the open batches hold, never written, as Java fails its batch container.
 - End-to-end encryption publishes one message per entry, as in Java.
 - **Compression** applies to each entry's payload, a whole batch, whatever its size: Java leaves payloads of 4 KiB
-  or less as they are, a v4 setting V5 doesn't expose. The metadata records the codec and the uncompressed size, and
-  the broker's limit applies to the entry as compressed ([3](3-protocol.md) §6).
+  or less as they are, a v4 setting V5 doesn't expose. The classic producer leaves them as Java v4 does
+  ([9](9-classic-api.md) §6.1). The metadata records the codec and the uncompressed size, and the broker's limit
+  applies to the entry as compressed ([3](3-protocol.md) §6).
 - **Chunking** is a later capability ([1](1-scope.md) §2).
 
 **Segment gone.** When a send fails because the topic was terminated, or the producer is closed because its

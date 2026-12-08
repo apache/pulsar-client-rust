@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The task that runs one producer on its loop.
+//! The task that runs one producer on its loop: `apache-pulsar`'s scalable producer, or the classic one
+//! (docs/9-classic-api.md §7).
 //!
-//! It owns the sans-IO [`Producer`] and its layout watch, and does what the producer asks: its segments' producers
-//! are looked up, connected, registered, written to and closed through their [`Links`]. It feeds back the outcome,
-//! the commands the brokers push for each segment's producer, the layouts and the passing of time, and answers the
-//! application's sends, flushes and close. Everything is polled from one future.
+//! It owns the sans-IO producer, a [`Machine`], and the stream of its updates (a scalable producer's layouts), and
+//! does what the producer asks: the producers of its topics are looked up, connected, registered, written to and
+//! closed through their [`Links`]. It feeds back the outcome, the commands the brokers push for each, the updates and
+//! the passing of time, and answers the application's sends, flushes and close. Everything is polled from one future.
 
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -30,23 +31,22 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use apache_pulsar_core::links::producer::{Links, Registration};
 use apache_pulsar_protocol::frame::Frame;
-use apache_pulsar_protocol::producer::{Action, OutgoingMessage, Producer, SendError, SendId};
+use apache_pulsar_protocol::producer::{Action, Machine, OutgoingMessage, SendError, SendId};
 use apache_pulsar_protocol::proto::base_command::Type;
 use buffa::{EnumValue, MessageView};
 use futures_channel::{mpsc, oneshot};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 
 use crate::conn::Push;
 use crate::error::{Error, ErrorKind, Result, server_error_kind};
-use crate::local;
+use crate::links::producer::{Links, Registration};
+use crate::local::LocalClient;
 use crate::memory::Reservation;
-use crate::message_id::MessageId;
-use crate::watch::LayoutWatch;
 
-/// What a producer handle asks of its task.
-pub(crate) enum Request {
+/// What a producer handle asks of its task. `Id` is what a send completes with: the producer's [`Machine::Id`].
+#[derive(Debug)]
+pub enum Request<Id> {
     Send {
         message: OutgoingMessage,
         publish_time: u64,
@@ -55,7 +55,7 @@ pub(crate) enum Request {
         room: Reservation,
         /// Whether its batch goes out at once, as for a blocking send.
         flush: bool,
-        reply: oneshot::Sender<Result<MessageId>>,
+        reply: oneshot::Sender<Result<Id>>,
     },
     Flush {
         reply: oneshot::Sender<Result<()>>,
@@ -68,39 +68,53 @@ pub(crate) enum Request {
 
 type Sleep = Pin<Box<dyn Future<Output = ()>>>;
 
-pub(crate) struct Task {
-    producer: Producer,
-    client: local::PulsarClient,
-    watch: LayoutWatch,
+/// Where to answer a send, and the room its message holds.
+type Reply<Id> = (oneshot::Sender<Result<Id>>, Reservation);
+
+/// What a producer's updates come from: a scalable producer's layout watch.
+pub type Updates<M> = Pin<Box<dyn Stream<Item = <M as Machine>::Update>>>;
+
+/// See the module documentation.
+#[allow(missing_debug_implementations, reason = "its futures and streams have no `Debug`, and nothing prints it")]
+pub struct Task<M: Machine> {
+    producer: M,
+    client: LocalClient,
+    updates: Updates<M>,
     /// The client keeps a sender of its own, to close the producer: the channel doesn't end while the task runs.
-    requests: mpsc::UnboundedReceiver<Request>,
+    requests: mpsc::UnboundedReceiver<Request<M::Id>>,
     last_sequence: Arc<AtomicI64>,
     links: Links,
     /// Sends in flight: where to answer each, and the room it holds.
-    replies: HashMap<SendId, (oneshot::Sender<Result<MessageId>>, Reservation)>,
+    replies: HashMap<SendId, Reply<M::Id>>,
     /// Flushes: the last send each waits for, the first failure among them, and where to answer.
     flushes: Vec<(SendId, Option<Error>, oneshot::Sender<Result<()>>)>,
     last_send: Option<SendId>,
-    created: Option<oneshot::Sender<Result<()>>>,
+    /// Answered with the producer's name once it is created.
+    created: Option<oneshot::Sender<Result<Option<String>>>>,
     close_replies: Vec<oneshot::Sender<Result<()>>>,
     closed: bool,
     timer: Option<(Instant, Sleep)>,
 }
 
-impl Task {
-    pub(crate) fn new(
-        producer: Producer,
-        client: local::PulsarClient,
-        watch: LayoutWatch,
-        requests: mpsc::UnboundedReceiver<Request>,
+impl<M: Machine> Task<M>
+where
+    M::Id: Clone,
+{
+    /// A task for `producer` on `client`'s loop. It answers `created` once the producer is created, with its name,
+    /// and keeps `last_sequence` at the highest sequence id the brokers confirmed.
+    pub fn new(
+        producer: M,
+        client: LocalClient,
+        updates: Updates<M>,
+        requests: mpsc::UnboundedReceiver<Request<M::Id>>,
         last_sequence: Arc<AtomicI64>,
-        created: oneshot::Sender<Result<()>>,
+        created: oneshot::Sender<Result<Option<String>>>,
     ) -> Self {
         last_sequence.store(producer.last_sequence_id(), Ordering::Release);
         Self {
             producer,
             client,
-            watch,
+            updates,
             requests,
             last_sequence,
             links: Links::default(),
@@ -114,7 +128,8 @@ impl Task {
         }
     }
 
-    pub(crate) async fn run(mut self) {
+    /// Runs the producer until it is closed.
+    pub async fn run(mut self) {
         poll_fn(|cx| self.poll(cx)).await;
         // Requests that came in as the producer closed fail as they drop: their senders see no answer coming, and
         // their room goes back.
@@ -127,7 +142,7 @@ impl Task {
         loop {
             let mut progressed = false;
             progressed |= self.poll_requests(cx);
-            progressed |= self.poll_layouts(cx);
+            progressed |= self.poll_updates(cx);
             progressed |= self.poll_registrations(cx);
             // Pushes before close answers: a receipt read with the answer to a close came before it on the wire,
             // and must complete its message before the close fails what is left.
@@ -187,11 +202,11 @@ impl Task {
         progressed
     }
 
-    fn poll_layouts(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_updates(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some(layout)) = self.watch.updates.poll_next_unpin(cx) {
+        while let Poll::Ready(Some(update)) = self.updates.poll_next_unpin(cx) {
             progressed = true;
-            self.producer.on_layout(layout, Instant::now());
+            self.producer.on_update(update, Instant::now());
         }
         progressed
     }
@@ -296,7 +311,8 @@ impl Task {
                 Action::Done { send, result } => self.done(send, result),
                 Action::Created(result) => {
                     let created = self.created.take().expect("a producer is created once");
-                    let _ = created.send(result.map_err(send_error));
+                    let name = self.producer.producer_name().map(str::to_string);
+                    let _ = created.send(result.map(|()| name).map_err(send_error));
                 }
                 Action::Closed => {
                     self.closed = true;
@@ -311,15 +327,11 @@ impl Task {
 
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.producer.register_command(segment, 0) else { return };
-        self.links.connect(self.client.core(), segment, generation, topic, command);
+        self.links.connect(&self.client, segment, generation, topic, command);
     }
 
-    fn done(
-        &mut self,
-        send: SendId,
-        result: std::result::Result<apache_pulsar_protocol::message_id::MessageId, SendError>,
-    ) {
-        let result = result.map(MessageId).map_err(send_error);
+    fn done(&mut self, send: SendId, result: std::result::Result<M::Id, SendError>) {
+        let result = result.map_err(send_error);
         let (reply, room) = self.replies.remove(&send).expect("a send in flight");
         // The room goes back first, so a send chained on this one finds it.
         drop(room);
@@ -343,7 +355,7 @@ impl Task {
 }
 
 /// The public error for a send's failure.
-pub(crate) fn send_error(error: SendError) -> Error {
+pub fn send_error(error: SendError) -> Error {
     let kind = match &error {
         SendError::AlreadyClosed => ErrorKind::AlreadyClosed,
         SendError::Timeout | SendError::Unavailable(_) => ErrorKind::Timeout,

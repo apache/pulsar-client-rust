@@ -25,15 +25,18 @@
 //!
 //! - **Registration.** It registers once created, and again, with backoff, after its connection goes. A first
 //!   registration that keeps failing with errors worth retrying gives up after the operation timeout. One that gives
-//!   up, or that the broker refuses for good, fails the messages it holds, and a later message tries again.
+//!   up, or that the broker refuses for good, fails the messages it holds, and a later message tries again. A Shared
+//!   producer with nothing to send registers again with its next message. The classic producer's registers again as
+//!   Java v4's does instead ([`ProducerOptions::classic_reconnects`]).
 //! - **Sequence ids.** A message gets its sequence id when it goes into a batch, once the producer is registered, and
 //!   keeps it, and its entry's bytes, when the entry is written again after a reconnect. They start after the
 //!   configured initial id, or, without one, after the broker's last id for the producer's name.
 //! - **Every entry is a batch**, stamped with the range of its messages' entry-bucket hashes (*key-shared* §3). It
 //!   has one open batch per entry bucket; they close together, on the maximum messages, bytes or delay of
 //!   [`Batching`], as Java's `EntryBucketBatchContainer` does. Without batching, each message is an entry of its own.
-//!   An entry's payload is compressed whole with the producer's codec ([`compression`]). The classic producer's
-//!   entries are Java v4's instead ([`ProducerOptions::classic_entries`]).
+//!   An entry's payload is compressed whole with the producer's codec ([`compression`]), once it is larger than
+//!   [`ProducerOptions::compression_min_size`]. The classic producer's entries are Java v4's instead
+//!   ([`ProducerOptions::classic_entries`]).
 //! - **Receipts** complete the entries in order, matched against the oldest one written: a receipt for an earlier
 //!   sequence id is late, and one for a later id means the two sides disagree, so the connection closes and the
 //!   producer writes everything again.
@@ -80,12 +83,19 @@ pub struct ProducerOptions {
     pub operation_timeout: Duration,
     /// How messages are grouped into entries; `None` puts each message in an entry of its own.
     pub batching: Option<Batching>,
-    /// The codec each entry's payload is compressed with, whatever its size; one this build has
-    /// ([`compression::supports`]).
+    /// The codec an entry's payload is compressed with; one this build has ([`compression::supports`]).
     pub compression: CompressionType,
+    /// The size, in bytes, that an entry's payload must exceed to be compressed: Java v4's
+    /// `compressionMinMsgBodySize`, 4 KiB in the classic producer. `apache-pulsar`'s is 0: every payload is.
+    pub compression_min_size: usize,
     /// Whether the entries are Java v4's, for the classic producer (docs/9-classic-api.md §6.1): an entry of one
     /// message is the message alone, not a batch of one, and no entry is stamped with its entry-bucket range.
     pub classic_entries: bool,
+    /// Whether it registers again as Java v4's producer does, for the classic producer: once its backoff is over,
+    /// whether it has messages to send or not, and, once registered, after the broker refuses it too, but for a fence
+    /// or a deleted topic. Its messages wait for it, within their send timeout, unless the refusal is for a backlog
+    /// quota, which fails them.
+    pub classic_reconnects: bool,
 }
 
 /// How each segment's producer groups messages into entries (docs/5-segment-engine.md §2), as Java's
@@ -389,6 +399,11 @@ impl SegmentProducer {
         &self.topic
     }
 
+    /// The name the broker confirmed, once it registered the producer: the one given, or one it picked.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     /// The highest sequence id the broker confirmed, or the initial one.
     pub fn last_sequence_id(&self) -> i64 {
         self.last_published
@@ -514,6 +529,21 @@ impl SegmentProducer {
             // that its messages wait, within their send timeout, for a provider with fresh ones. A first registration
             // fails with them, as a lookup does.
             RegisterError::Server { error: ServerError::AuthenticationError, .. } if self.registered_once => {
+                self.retry_later(now);
+                return Outcome::Nothing;
+            }
+            // A classic producer keeps trying, as Java v4's does, but for a fence or a deleted topic. Its messages
+            // wait, unless the refusal is for a backlog quota.
+            RegisterError::Server { error, message }
+                if self.registered_once
+                    && self.options.classic_reconnects
+                    && !matches!(error, ServerError::ProducerFenced | ServerError::TopicNotFound) =>
+            {
+                if error == ServerError::ProducerBlockedQuotaExceededException {
+                    for queued in self.take_all() {
+                        self.fail(queued.send, SendError::Server { error, message: message.clone() });
+                    }
+                }
                 self.retry_later(now);
                 return Outcome::Nothing;
             }
@@ -705,7 +735,10 @@ impl SegmentProducer {
         if let Link::Idle { retry_at: Some(at) } = self.link
             && at <= now
         {
-            if self.is_empty() && self.options.access_mode == ProducerAccessMode::Shared {
+            if self.is_empty()
+                && self.options.access_mode == ProducerAccessMode::Shared
+                && !self.options.classic_reconnects
+            {
                 // Nothing to send: connect again when something is.
                 self.link = Link::Idle { retry_at: None };
             } else {
@@ -822,7 +855,8 @@ impl SegmentProducer {
         let name = self.name.as_deref().unwrap_or_default();
         let classic = self.options.classic_entries;
         let (mut metadata, payload) = encode_entry(name, self.schema_version.as_deref(), &batch, classic);
-        let codec = self.options.compression;
+        let compress = payload.len() > self.options.compression_min_size;
+        let codec = if compress { self.options.compression } else { CompressionType::NONE };
         if codec != CompressionType::NONE {
             metadata.compression = Some(codec);
             metadata.uncompressed_size = Some(payload.len() as u32);

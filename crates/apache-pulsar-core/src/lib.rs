@@ -16,9 +16,9 @@
 // under the License.
 
 //! The engine of `apache-pulsar`, which the classic API will share (docs/9-classic-api.md §3): the event loops and
-//! their local clients, the links of producers and consumers to their brokers, the connections and their pool,
-//! authentication, schemas, errors, the client's options and memory limit, and the producers' access modes and
-//! codecs.
+//! their local clients, the links of producers and consumers to their brokers, the task that runs each producer, the
+//! connections and their pool, authentication, schemas, errors, the client's options and memory limit, and the
+//! producers' access modes and codecs.
 //!
 //! This crate is an implementation detail of `apache-pulsar`. Its API is not stable: `apache-pulsar` depends on an
 //! exact version of it.

@@ -28,8 +28,9 @@ use bytes::Bytes;
 
 use crate::error::ErrorKind;
 use apache_pulsar_testkit::scalable::World;
+use apache_pulsar_testkit::server::WorldServer;
 
-use crate::producer_tests::{TOPIC, WorldServer, local_client, run};
+use crate::producer_tests::{TOPIC, local_client, run};
 use crate::{
     Checkpoint, GenericValue, KeyValue, ProducerAccessMode, Schema, SchemaType, SubscriptionInitialPosition, local,
 };

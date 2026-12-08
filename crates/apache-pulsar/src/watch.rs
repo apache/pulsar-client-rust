@@ -71,6 +71,18 @@ impl std::fmt::Debug for LayoutWatch {
     }
 }
 
+/// The layouts applied after the one the holder started from: a scalable producer's updates.
+impl futures_util::Stream for LayoutWatch {
+    type Item = Rc<Layout>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.updates.poll_next_unpin(cx)
+    }
+}
+
 impl LayoutWatch {
     /// The layout now: the last one applied.
     pub(crate) fn current(&self) -> Rc<Layout> {

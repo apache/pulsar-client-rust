@@ -128,6 +128,15 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   less uncompressed (`compressMinMsgBodySize`).
 - **Access modes, sequence ids, send timeout, delivery time:** the engine's, per partition, as Java's v4
   `ProducerImpl` has them.
+- **Registration** as in Java's v4 `ProducerImpl`. `create` completes once the broker registers the producer, and
+  fails if the broker refuses it, or if it keeps failing with errors worth retrying past the operation timeout. Once
+  created, the producer registers again whenever its connection goes, after a backoff, whether it has messages to
+  send or not, and keeps trying through the broker's refusals; its messages wait, within their send timeout, unless
+  the refusal is for a backlog quota, which fails them. A terminated topic, or a newer exclusive producer that fences
+  it out, ends it: what it holds fails, and so does every later send, with that error. A deleted topic closes it, and
+  what it holds fails with the broker's error, where Java's fails as closed.
+  `apache-pulsar`'s segment producers differ: one with nothing to send registers again with its next message, and
+  a refusal fails the messages waiting ([5](5-segment-engine.md) §1).
 - **Entries as Java v4 writes them** (§12, question 8). A lone message is a plain entry, with batch index -1 in its
   id, whether batching is on or off, where `apache-pulsar` writes every entry in the batch format
   ([5](5-segment-engine.md) §2). No entry carries the range of its entry buckets, which v4 producers don't write. The
@@ -169,14 +178,16 @@ code is cut that way:
 
 - In the protocol crate, `SegmentConsumer` is one topic's consumer and `SegmentProducer` one topic's producer, which
   the scalable layer runs on each segment and the classic crate would run on each partition, writing Java v4's
-  entries there (§6.1).
+  entries there (§6.1). `ClassicProducer` runs one on a topic that isn't partitioned, as Java's v4 `ProducerImpl`
+  does. It and the scalable producer are both a `Machine`: what the producer task runs.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
   controller's assignments, and the application's requests.
 - `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition
-  counts, the `Links`, the connections and their pool, authentication and TLS, schemas, errors, the client's options
-  and memory limit, and the producers' access modes and codecs.
+  counts, the `Links`, the producer task, which runs either API's producer, the connections and their pool,
+  authentication and TLS, schemas, errors, the client's options and memory limit, and the producers' access modes and
+  codecs.
 
 The protocol crate also needs what the scalable layer never used:
 

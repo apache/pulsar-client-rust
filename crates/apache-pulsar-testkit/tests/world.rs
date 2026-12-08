@@ -23,10 +23,11 @@ use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_ack::{AckType, ValidationError};
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{
-    BaseCommand, CommandAck, CommandCloseConsumer, CommandConnect, CommandFlow, CommandPing, CommandProducer,
-    CommandRedeliverUnacknowledgedMessages, CommandScalableTopicSubscribe, CommandScalableTopicUnsubscribe,
-    CommandSend, CommandSubscribe, CommandUnsubscribe, CompressionType, IntRange, KeySharedMeta, KeySharedMode,
-    MessageIdData, MessageMetadata, ScalableConsumerType, ServerError, SingleMessageMetadata,
+    BaseCommand, CommandAck, CommandCloseConsumer, CommandConnect, CommandFlow, CommandPartitionedTopicMetadata,
+    CommandPing, CommandProducer, CommandRedeliverUnacknowledgedMessages, CommandScalableTopicSubscribe,
+    CommandScalableTopicUnsubscribe, CommandSend, CommandSubscribe, CommandUnsubscribe, CompressionType, IntRange,
+    KeySharedMeta, KeySharedMode, MessageIdData, MessageMetadata, ScalableConsumerType, ServerError,
+    SingleMessageMetadata,
 };
 use apache_pulsar_testkit::decode_all;
 use apache_pulsar_testkit::scalable::World;
@@ -813,4 +814,31 @@ fn a_checkpoint_group_neither_shares_nor_waits_for_parents() {
         ["a", "b"].iter().flat_map(|name| world.assigned(TOPIC, SUB, name)).map(|(s, _)| s).collect();
     segments.sort();
     assert_eq!(segments, [0, low, high]);
+}
+
+/// A partitioned legacy topic's partition count is the number of its partitions; any other topic has none.
+#[test]
+fn partition_counts_are_those_of_legacy_topics() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 2);
+    world.create_legacy_topic("persistent://acme/orders/partitioned", 3);
+    world.create_legacy_topic("persistent://acme/orders/plain", 0);
+    let conn = connected(&mut world);
+    let topics =
+        ["persistent://acme/orders/partitioned", "persistent://acme/orders/plain", TOPIC, "persistent://a/b/c"];
+    let counts: Vec<(u64, Option<u32>)> = (0..)
+        .zip(topics)
+        .map(|(request_id, topic)| {
+            let metadata = CommandPartitionedTopicMetadata { topic: topic.into(), request_id, ..Default::default() };
+            let command = BaseCommand {
+                r#type: Type::PARTITIONED_METADATA.into(),
+                partitionMetadata: metadata.into(),
+                ..Default::default()
+            };
+            write(&mut world, conn, &command);
+            let answer = decode_all(&world.output(conn)).remove(0);
+            (answer.partitionMetadataResponse.request_id, answer.partitionMetadataResponse.partitions)
+        })
+        .collect();
+    assert_eq!(counts, [(0, Some(3)), (1, Some(0)), (2, Some(0)), (3, Some(0))]);
 }

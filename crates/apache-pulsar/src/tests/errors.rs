@@ -154,7 +154,8 @@ fn a_refused_handshake_is_the_brokers_refusal_unless_it_is_retried() {
 #[test]
 fn a_segment_broker_refusing_the_credentials_fails_the_send() {
     use crate::Schema;
-    use crate::producer_tests::{TOPIC, WorldServer, local_client, world};
+    use crate::producer_tests::{TOPIC, local_client, world};
+    use apache_pulsar_testkit::server::WorldServer;
     use apache_pulsar_testkit::{LookupAnswer, SimBroker};
 
     super::run(async {

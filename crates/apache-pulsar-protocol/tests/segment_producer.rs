@@ -47,7 +47,9 @@ fn options(batching: Option<Batching>) -> ProducerOptions {
         operation_timeout: Duration::from_secs(30),
         batching,
         compression: CompressionType::NONE,
+        compression_min_size: 0,
         classic_entries: false,
+        classic_reconnects: false,
     }
 }
 
@@ -280,4 +282,58 @@ fn classic_entries_are_java_v4s() {
             Action::Done { send: 3, result: Ok(id(5, -1, 0)) },
         ]
     );
+}
+
+/// An entry's payload is compressed once it is larger than the minimum size, as in Java v4.
+#[test]
+fn payloads_over_the_minimum_size_are_compressed() {
+    let options = ProducerOptions {
+        compression: CompressionType::LZ4,
+        compression_min_size: 4,
+        classic_entries: true,
+        ..options(None)
+    };
+    let mut t = Test::registered_with(options);
+    t.producer.push(message(0, "four"), false, t.now);
+    t.producer.push(message(1, "fives"), false, t.now);
+    let codecs: Vec<Option<CompressionType>> = t
+        .actions()
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send { metadata, .. } => Some(metadata.compression),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codecs, [None, Some(CompressionType::LZ4)]);
+}
+
+/// A classic producer registers again as Java v4's does: with nothing to send, and, once registered, through the
+/// broker's refusals, but for a fence or a deleted topic. Its messages wait for it, unless the refusal is for a
+/// backlog quota.
+#[test]
+fn a_classic_producer_registers_again_as_java_v4s() {
+    let mut t = Test::registered_with(ProducerOptions { classic_reconnects: true, ..options(None) });
+    assert_eq!(t.producer.on_disconnected(0, t.now), Outcome::Nothing);
+    let backoff = |t: &mut Test, generation| {
+        t.now = t.producer.poll_timeout().expect("a backoff");
+        t.producer.handle_timeout(t.now);
+        assert_eq!(t.actions(), [Action::Connect { generation }]);
+    };
+    backoff(&mut t, 1);
+    t.producer.push(message(0, "a"), false, t.now);
+    let refusal = |error| RegisterError::Server { error, message: "no".into() };
+    assert_eq!(t.producer.on_register_failed(1, refusal(ServerError::ProducerBusy), t.now), Outcome::Nothing);
+    assert!(t.actions().is_empty());
+    backoff(&mut t, 2);
+    let quota = ServerError::ProducerBlockedQuotaExceededException;
+    assert_eq!(t.producer.on_register_failed(2, refusal(quota), t.now), Outcome::Nothing);
+    let failure = |error| SendError::Server { error, message: "no".into() };
+    assert_eq!(t.actions(), [Action::Done { send: 0, result: Err(failure(quota)) }]);
+    backoff(&mut t, 3);
+    let fenced = ServerError::ProducerFenced;
+    assert_eq!(t.producer.on_register_failed(3, refusal(fenced), t.now), Outcome::Refused(failure(fenced)));
+    t.producer.wake();
+    assert_eq!(t.actions(), [Action::Connect { generation: 4 }]);
+    let deleted = ServerError::TopicNotFound;
+    assert_eq!(t.producer.on_register_failed(4, refusal(deleted), t.now), Outcome::Refused(failure(deleted)));
 }

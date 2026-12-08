@@ -21,8 +21,9 @@ under the License.
 
 The engine of [`apache-pulsar`](https://crates.io/crates/apache-pulsar), the Rust client of
 [Apache Pulsar](https://pulsar.apache.org) for scalable topics: the event loops and their local clients, the links of
-producers and consumers to their brokers, the connections and their pool, authentication, schemas, errors, the
-client's options and memory limit, and the producers' access modes and codecs. The classic API will share it.
+producers and consumers to their brokers, the task that runs each producer, the connections and their pool,
+authentication, schemas, errors, the client's options and memory limit, and the producers' access modes and codecs.
+The classic API will share it.
 
 **Not a stable API.** This crate is an implementation detail of `apache-pulsar`, which depends on an exact version of
 it. Use `apache-pulsar`.

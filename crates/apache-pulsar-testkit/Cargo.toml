@@ -32,6 +32,9 @@ workspace = true
 apache-pulsar-protocol = { workspace = true, features = ["lz4", "zlib", "snappy", "zstd"] }
 buffa.workspace = true
 bytes.workspace = true
+# The world served over a loopback socket (`server`), for the API crates' tests.
+compio = { workspace = true, features = ["runtime", "net", "io-compat"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
 
 [dev-dependencies]
 zstd = "0.14.4"
