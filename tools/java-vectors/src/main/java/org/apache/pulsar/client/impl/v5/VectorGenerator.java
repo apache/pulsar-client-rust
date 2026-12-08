@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,11 +34,19 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.UUID;
+import org.apache.pulsar.client.api.HashingScheme;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.TopicMetadata;
 import org.apache.pulsar.client.api.v5.Checkpoint;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
+import org.apache.pulsar.client.impl.JavaStringHash;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.client.impl.RoundRobinPartitionMessageRouterImpl;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.ScalableTopicHashing;
 import org.apache.pulsar.common.util.Murmur3_32Hash;
@@ -101,6 +110,9 @@ public final class VectorGenerator {
             }
             layouts.add(segments);
         }
+        // Java v4's default router with its default scheme: a keyed message goes to signSafeMod(hash, N).
+        RoundRobinPartitionMessageRouterImpl javaRouter =
+                new RoundRobinPartitionMessageRouterImpl(HashingScheme.JavaStringHash, 0, true, 1);
 
         List<Object> cases = new ArrayList<>();
         int negative = 0;
@@ -130,6 +142,20 @@ public final class VectorGenerator {
                 partitions.add(routed);
             }
 
+            // JavaStringHash, String.hashCode() over UTF-16 code units with the sign bit cleared, and the
+            // partition Java v4's default router picks with it.
+            int javaString = JavaStringHash.getInstance().makeHash(key);
+            check(javaString == (key.hashCode() & 0x7fffffff), "JavaStringHash == hashCode() & 0x7fffffff");
+            Message<byte[]> message = MessageImpl.create(new MessageMetadata().setPartitionKey(key),
+                    ByteBuffer.allocate(0), Schema.BYTES, "routing");
+            List<Object> javaStringPartitions = new ArrayList<>();
+            for (int n : PARTITION_COUNTS) {
+                TopicMetadata metadata = () -> n;
+                int routed = javaRouter.choosePartition(message, metadata);
+                check(routed == Math.floorMod(javaString, n), "JavaStringHash route == signSafeMod(hash, n)");
+                javaStringPartitions.add(routed);
+            }
+
             Map<String, Object> c = new LinkedHashMap<>();
             c.put("key", key);
             c.put("key_utf8_hex", HEX.formatHex(utf8));
@@ -138,6 +164,8 @@ public final class VectorGenerator {
             c.put("segment_hash", segmentHash);
             c.put("bucket_hash", bucketHash);
             c.put("partitions", partitions);
+            c.put("java_string_hash", javaString);
+            c.put("java_string_partitions", javaStringPartitions);
             cases.add(c);
         }
         check(negative > 0, "some raw hashes are negative");

@@ -76,7 +76,7 @@ the optional capabilities (§3):
 |---|---|
 | `crates/apache-pulsar` | The client: producers, Queue, Stream and Checkpoint consumers, layout watches, and the thread-safe, local and blocking APIs. |
 | `crates/apache-pulsar/examples` | Runnable examples: a producer, the Queue, Stream and Checkpoint consumers, the local and blocking APIs, schemas, TLS and token authentication, and pipelined sends. |
-| `crates/apache-pulsar-core` | The engine under the client, which the classic API is to share: the event loops and their local clients, lookups, the links of producers and consumers to brokers, connections, the pool, authentication, TLS, schemas, errors, the client's options and the memory limit. Internal; not a stable API. |
+| `crates/apache-pulsar-core` | The engine under the client, which the classic API is to share: the event loops and their local clients, lookups and partition counts, the links of producers and consumers to brokers, connections, the pool, authentication, TLS, schemas, errors, the client's options, the memory limit, and the producers' access modes and codecs. Internal; not a stable API. |
 | `crates/apache-pulsar-protocol` | The sans-IO protocol core: generated protobuf code, framing, the connection, producer and consumer state machines, entry decoding, layouts and routing, message ids. Internal; not a stable API. |
 | `crates/apache-pulsar-testkit` | The simulated broker and cluster, and the deterministic tests of the protocol state machines. Not published. |
 | `checks/` | Milestone 0 checks: compio behavior, and the handshake against a real broker. |

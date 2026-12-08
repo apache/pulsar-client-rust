@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use apache_pulsar_core::producer::{CompressionType, ProducerAccessMode};
 use apache_pulsar_protocol::producer::{Batching, OutgoingMessage, Producer as Machine, ProducerOptions};
-use apache_pulsar_protocol::proto;
 use futures_channel::{mpsc, oneshot};
 
 use crate::client::{LoopSlot, PulsarClient};
@@ -38,32 +38,6 @@ use crate::memory::{MemoryLimit, PER_MESSAGE_OVERHEAD};
 use crate::message_id::MessageId;
 use crate::schema::Schema;
 use task::Task;
-
-/// Who may write to a topic (*client-api* §3.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ProducerAccessMode {
-    /// Any number of producers.
-    #[default]
-    Shared,
-    /// One producer: creating a second fails.
-    Exclusive,
-    /// One producer: a new one fences the old one out.
-    ExclusiveWithFencing,
-    /// One producer: a new one waits until it gets the topic.
-    WaitForExclusive,
-}
-
-impl ProducerAccessMode {
-    fn to_proto(self) -> proto::ProducerAccessMode {
-        match self {
-            Self::Shared => proto::ProducerAccessMode::Shared,
-            Self::Exclusive => proto::ProducerAccessMode::Exclusive,
-            Self::ExclusiveWithFencing => proto::ProducerAccessMode::ExclusiveWithFencing,
-            Self::WaitForExclusive => proto::ProducerAccessMode::WaitForExclusive,
-        }
-    }
-}
 
 /// How a producer groups messages into entries, which the broker stores and dispatches whole (Java's
 /// `BatchingPolicy`). On by default, as in Java: a message waits up to `max_publish_delay` for others to join it.
@@ -113,36 +87,6 @@ impl BatchingPolicy {
             max_bytes: self.max_size,
             max_delay: bounded(self.max_publish_delay),
         })
-    }
-}
-
-/// A codec for a producer's entries (Java's `CompressionType`). Each is behind a feature of this crate, all on by
-/// default: `lz4`, `zlib`, `zstd` and `snappy`. ZSTD binds the C `libzstd`, so building it needs a C compiler.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum CompressionType {
-    /// No compression.
-    #[default]
-    None,
-    /// LZ4: fast, with a moderate ratio.
-    Lz4,
-    /// ZLIB: a better ratio than LZ4's, and much slower; ZSTD does better on both.
-    Zlib,
-    /// Zstandard: the best ratio, and it decompresses almost as fast as LZ4.
-    Zstd,
-    /// Snappy: fast, much like LZ4.
-    Snappy,
-}
-
-impl CompressionType {
-    fn to_proto(self) -> proto::CompressionType {
-        match self {
-            Self::None => proto::CompressionType::NONE,
-            Self::Lz4 => proto::CompressionType::LZ4,
-            Self::Zlib => proto::CompressionType::ZLIB,
-            Self::Zstd => proto::CompressionType::ZSTD,
-            Self::Snappy => proto::CompressionType::SNAPPY,
-        }
     }
 }
 
@@ -300,6 +244,7 @@ impl<T: 'static, Api> ProducerBuilder<T, Api> {
             properties: self.settings.properties.clone(),
             schema: self.schema.info().to_proto(),
             operation_timeout,
+            classic_entries: false,
         })
     }
 }

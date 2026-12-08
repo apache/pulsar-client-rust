@@ -32,7 +32,8 @@
 //! - **Every entry is a batch**, stamped with the range of its messages' entry-bucket hashes (*key-shared* §3). It
 //!   has one open batch per entry bucket; they close together, on the maximum messages, bytes or delay of
 //!   [`Batching`], as Java's `EntryBucketBatchContainer` does. Without batching, each message is an entry of its own.
-//!   An entry's payload is compressed whole with the producer's codec ([`compression`]).
+//!   An entry's payload is compressed whole with the producer's codec ([`compression`]). The classic producer's
+//!   entries are Java v4's instead ([`ProducerOptions::classic_entries`]).
 //! - **Receipts** complete the entries in order, matched against the oldest one written: a receipt for an earlier
 //!   sequence id is late, and one for a later id means the two sides disagree, so the connection closes and the
 //!   producer writes everything again.
@@ -82,6 +83,9 @@ pub struct ProducerOptions {
     /// The codec each entry's payload is compressed with, whatever its size; one this build has
     /// ([`compression::supports`]).
     pub compression: CompressionType,
+    /// Whether the entries are Java v4's, for the classic producer (docs/9-classic-api.md §6.1): an entry of one
+    /// message is the message alone, not a batch of one, and no entry is stamped with its entry-bucket range.
+    pub classic_entries: bool,
 }
 
 /// How each segment's producer groups messages into entries (docs/5-segment-engine.md §2), as Java's
@@ -554,13 +558,14 @@ impl SegmentProducer {
         let head = self.entries.pop_front().unwrap();
         let highest = receipt.highest_sequence_id.map(|h| h as i64).unwrap_or(-1);
         self.last_published = self.last_published.max(receipt.sequence_id as i64).max(highest);
-        let batch_size = head.messages.len() as i32;
+        // An entry that isn't a batch, a classic producer's lone message, gives its message no batch index.
+        let batch_size = head.metadata.num_messages_in_batch.unwrap_or(0);
         for (batch_index, queued) in (0..).zip(head.messages) {
             let entry = receipt.message_id.as_option().map_or(EntryId::EARLIEST, |id| EntryId {
                 ledger_id: id.ledgerId as i64,
                 entry_id: id.entryId as i64,
                 partition: -1,
-                batch_index,
+                batch_index: if batch_size == 0 { -1 } else { batch_index },
                 batch_size,
             });
             self.actions.push_back(Action::Done { send: queued.send, result: Ok(entry) });
@@ -815,7 +820,8 @@ impl SegmentProducer {
     /// it.
     fn close_entry(&mut self, batch: Vec<Batched>) {
         let name = self.name.as_deref().unwrap_or_default();
-        let (mut metadata, payload) = encode_entry(name, self.schema_version.as_deref(), &batch);
+        let classic = self.options.classic_entries;
+        let (mut metadata, payload) = encode_entry(name, self.schema_version.as_deref(), &batch, classic);
         let codec = self.options.compression;
         if codec != CompressionType::NONE {
             metadata.compression = Some(codec);
@@ -887,12 +893,36 @@ fn key_value(key: &str, value: &str) -> KeyValue {
 
 /// Encodes a batch as one entry (docs/5-segment-engine.md §2): the entry's metadata, which takes its first message's
 /// key, publish time, delivery time and replication clusters, as Java's batch container does, with the entry's
-/// sequence id, its messages' highest, and a stamp of the range of their entry-bucket hashes; and the batch payload,
-/// each message with its own metadata.
-fn encode_entry(producer_name: &str, schema_version: Option<&[u8]>, batch: &[Batched]) -> (MessageMetadata, Bytes) {
+/// sequence id, its messages' highest, and, unless `classic`, a stamp of the range of their entry-bucket hashes; and
+/// the batch payload, each message with its own metadata. A `classic` entry of one message is that message alone, as
+/// Java v4's batch container writes it: the message's metadata and its payload.
+fn encode_entry(
+    producer_name: &str,
+    schema_version: Option<&[u8]>,
+    batch: &[Batched],
+    classic: bool,
+) -> (MessageMetadata, Bytes) {
     let first = &batch[0].queued;
+    if classic && batch.len() == 1 {
+        let message = &first.message;
+        let metadata = MessageMetadata {
+            producer_name: producer_name.to_string(),
+            sequence_id: batch[0].sequence,
+            publish_time: first.publish_time,
+            properties: message.properties.iter().map(|(k, v)| key_value(k, v)).collect(),
+            partition_key: message.key.clone(),
+            partition_key_b64_encoded: message.key.as_ref().map(|_| false),
+            replicate_to: message.replicate_to.clone().unwrap_or_default(),
+            schema_version: schema_version.map(<[u8]>::to_vec),
+            event_time: message.event_time,
+            deliver_at_time: message.deliver_at,
+            ..Default::default()
+        };
+        return (metadata, message.payload.clone());
+    }
     let sequence = batch.iter().map(|b| b.sequence).max().unwrap_or_default();
-    let (min, max) = batch.iter().fold((u16::MAX, 0), |(min, max), b| (min.min(b.hash), max.max(b.hash)));
+    let stamp =
+        (!classic).then(|| batch.iter().fold((u16::MAX, 0), |(min, max), b| (min.min(b.hash), max.max(b.hash))));
     let metadata = MessageMetadata {
         producer_name: producer_name.to_string(),
         sequence_id: sequence,
@@ -904,8 +934,8 @@ fn encode_entry(producer_name: &str, schema_version: Option<&[u8]>, batch: &[Bat
         schema_version: schema_version.map(<[u8]>::to_vec),
         deliver_at_time: first.message.deliver_at,
         highest_sequence_id: Some(sequence),
-        entry_hash_min: Some(u32::from(min)),
-        entry_hash_max: Some(u32::from(max)),
+        entry_hash_min: stamp.map(|(min, _)| u32::from(min)),
+        entry_hash_max: stamp.map(|(_, max)| u32::from(max)),
         ..Default::default()
     };
     let size = batch.iter().map(|b| 16 + b.queued.message.payload.len()).sum();

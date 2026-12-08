@@ -288,6 +288,14 @@ authentication and TLS, schemas, errors, and the client's options and memory lim
 **Checks:** a Java v4 consumer reads what Rust produces, keys land on the partitions Java's producer picks, and
 message-id bytes round-trip with Java, against a broker of each supported line ([9](docs/9-classic-api.md) §8).
 
+In progress, in four parts: the groundwork in the protocol crate and core; the classic crate on a topic that isn't
+partitioned; partitioned topics; and the checks against real brokers. The groundwork is in. `SegmentProducer` writes
+Java v4's entries for the classic producer: a lone message as a plain entry, and no entry stamped with its bucket
+range. The protocol crate hashes keys with `JavaStringHash` too, which the routing vectors check against Java v4's own
+router. Core's local client looks up a topic's partition count, which the simulated broker serves. The compression
+type, the access modes and the client's options are core's, and `apache-pulsar` re-exports them, so its public API
+is unchanged.
+
 ### 3. Consumer
 
 - Exclusive, Shared, Failover and `Key_Shared` subscriptions; acks, negative acks, the ack timeout, seek and

@@ -31,7 +31,8 @@ use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_lookup_topic_response::LookupType;
 use apache_pulsar_protocol::proto::{
     AuthData, BaseCommand, CommandAuthChallenge, CommandConnected, CommandError, CommandLookupTopicResponse,
-    CommandPing, CommandPong, CommandSuccess, FeatureFlags, ServerError,
+    CommandPartitionedTopicMetadataResponse, CommandPing, CommandPong, CommandSuccess, FeatureFlags, ServerError,
+    command_partitioned_topic_metadata_response,
 };
 use buffa::{EnumValue, Message};
 use bytes::{Bytes, BytesMut};
@@ -173,6 +174,18 @@ pub mod reply {
         }
         BaseCommand { r#type: Type::LOOKUP_RESPONSE.into(), lookupTopicResponse: response.into(), ..Default::default() }
     }
+
+    /// The partitioned metadata of a topic with `partitions` partitions, 0 for one that isn't partitioned.
+    pub fn partitions(request_id: u64, partitions: u32) -> BaseCommand {
+        let response = CommandPartitionedTopicMetadataResponse {
+            request_id,
+            partitions: Some(partitions),
+            response: Some(command_partitioned_topic_metadata_response::LookupType::Success),
+            ..Default::default()
+        };
+        let kind = Type::PARTITIONED_METADATA_RESPONSE.into();
+        BaseCommand { r#type: kind, partitionMetadataResponse: response.into(), ..Default::default() }
+    }
 }
 
 /// How a simulated broker answers a lookup.
@@ -200,13 +213,15 @@ pub type Responder = Box<dyn FnMut(&BaseCommand) -> Vec<BaseCommand>>;
 /// A scripted broker.
 ///
 /// It answers `CONNECT` with `CONNECTED` and its feature flags, `PING` with `PONG`, lookups from its lookup
-/// table, and anything else through [`SimBroker::on_command`], if set. Everything the client sent is kept in
-/// [`SimBroker::received`].
+/// table, partitioned metadata from its partition counts, and anything else through [`SimBroker::on_command`], if
+/// set. Everything the client sent is kept in [`SimBroker::received`].
 pub struct SimBroker {
     pub features: FeatureFlags,
     /// What to answer to a lookup of each topic. Topics missing here get [`SimBroker::default_lookup`].
     pub lookups: HashMap<String, LookupAnswer>,
     pub default_lookup: LookupAnswer,
+    /// The partition count of each partitioned topic. Topics missing here aren't partitioned.
+    pub partitions: HashMap<String, u32>,
     /// Refuse the connection with this error instead of `CONNECTED`.
     pub refuse: Option<ServerError>,
     /// Don't answer `CONNECT` or `PING`.
@@ -240,6 +255,7 @@ impl SimBroker {
             features,
             lookups: HashMap::new(),
             default_lookup: LookupAnswer::Fail { error: ServerError::TopicNotFound, message: "not found".into() },
+            partitions: HashMap::new(),
             refuse: None,
             mute: false,
             ignore_pings: false,
@@ -292,6 +308,11 @@ impl SimBroker {
                     LookupAnswer::Silent => vec![],
                     answer => vec![reply::lookup(request.request_id, answer)],
                 }
+            }
+            EnumValue::Known(Type::PARTITIONED_METADATA) => {
+                let request = command.partitionMetadata.as_option().expect("partitioned metadata without its body");
+                let partitions = self.partitions.get(&request.topic).copied().unwrap_or(0);
+                vec![reply::partitions(request.request_id, partitions)]
             }
             _ => match &mut self.on_command {
                 Some(on_command) => on_command(command),

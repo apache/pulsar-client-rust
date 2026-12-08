@@ -28,7 +28,9 @@ It writes three files into `crates/apache-pulsar-protocol/tests/vectors/`:
 - `routing.json`: for each key, the raw and masked Murmur3 32-bit hashes, the segment hash (high 16
   bits), the entry-bucket hash (low 16 bits), and the v4 partition for each partition count. The
   partitions come from `SegmentRouter.route` over a layout of legacy segments, which takes the v4
-  `signSafeMod(makeHash(key), N)` path.
+  `signSafeMod(makeHash(key), N)` path. Each key also has its `JavaStringHash`, Java v4's default
+  scheme, and the partition Java v4's default router, `RoundRobinPartitionMessageRouterImpl`, picks
+  with it for each partition count.
 - `message_id.json`: `MessageIdV5.toByteArray()` for a set of ids, with the v4 id bytes.
 - `checkpoint.json`: `CheckpointV5.toByteArray()` for a set of checkpoints, including the
   `EARLIEST`/`LATEST` sentinels and `latestOf`.

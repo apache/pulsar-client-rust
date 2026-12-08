@@ -17,7 +17,8 @@
 
 //! The engine of `apache-pulsar`, which the classic API will share (docs/9-classic-api.md §3): the event loops and
 //! their local clients, the links of producers and consumers to their brokers, the connections and their pool,
-//! authentication, schemas, errors, and the client's options and memory limit.
+//! authentication, schemas, errors, the client's options and memory limit, and the producers' access modes and
+//! codecs.
 //!
 //! This crate is an implementation detail of `apache-pulsar`. Its API is not stable: `apache-pulsar` depends on an
 //! exact version of it.
@@ -32,4 +33,5 @@ pub mod local;
 pub mod memory;
 pub mod net;
 pub mod pool;
+pub mod producer;
 pub mod schema;

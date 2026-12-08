@@ -19,8 +19,9 @@
 //!
 //! One 32-bit MurmurHash3 (x86, seed 0) of the key's UTF-8 bytes drives both rings: the high 16 bits pick the
 //! segment, the low 16 bits pick the entry bucket within it. The v4 partition routing of an all-legacy layout
-//! uses the same hash with bit 31 cleared, modulo the partition count. Both match the Java client exactly, which
-//! `tests/routing_vectors.rs` checks against vectors generated from it.
+//! uses the same hash with bit 31 cleared, modulo the partition count. The classic producer's default is Java v4's
+//! other scheme, [`java_string_hash`] (docs/9-classic-api.md §6.1). All of them match the Java client exactly,
+//! which `tests/routing_vectors.rs` checks against vectors generated from it.
 
 const C1: u32 = 0xcc9e_2d51;
 const C2: u32 = 0x1b87_3593;
@@ -40,6 +41,12 @@ pub fn murmur3_32(key: &[u8]) -> u32 {
     h1 ^= mix_k1(k1);
     h1 ^= key.len() as u32;
     fmix(h1)
+}
+
+/// Java's `JavaStringHash.makeHash`: `String.hashCode()` of `key`, over its UTF-16 code units, with bit 31 cleared.
+/// A keyed message's partition is this hash modulo the partition count.
+pub fn java_string_hash(key: &str) -> u32 {
+    key.encode_utf16().fold(0u32, |hash, unit| hash.wrapping_mul(31).wrapping_add(u32::from(unit))) & 0x7fff_ffff
 }
 
 fn mix_k1(k1: u32) -> u32 {

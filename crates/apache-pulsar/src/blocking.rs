@@ -75,7 +75,7 @@ impl PulsarClient {
 impl ClientBuilder<Blocking> {
     /// How many event loops the client runs. 1 by default.
     pub fn event_loops(mut self, loops: usize) -> Self {
-        self.event_loops = loops;
+        self.options.event_loops = loops;
         self
     }
 

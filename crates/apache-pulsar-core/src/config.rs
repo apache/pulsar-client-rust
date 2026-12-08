@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The client's validated options, which its connections read, and the TLS setup they connect with.
+//! The client's options as its builders set them, validated into the config its connections read, and the TLS setup
+//! they connect with.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +55,81 @@ pub struct ClientConfig {
 impl fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientConfig").field("service", &self.service).finish_non_exhaustive()
+    }
+}
+
+/// The client's options, which each API's `ClientBuilder` sets and documents, with their defaults.
+#[allow(missing_debug_implementations, reason = "its authentication has no `Debug`, and the builders print their own")]
+pub struct ClientOptions {
+    pub service_url: Option<String>,
+    pub authentication: Option<Arc<dyn Authentication>>,
+    pub tls_trust_certs_file: Option<PathBuf>,
+    pub tls_trust_platform_roots: Option<bool>,
+    pub allow_insecure_connection: bool,
+    pub tls_hostname_verification: bool,
+    pub connect_timeout: Duration,
+    pub operation_timeout: Duration,
+    pub keepalive_interval: Duration,
+    pub memory_limit: u64,
+    /// How many event loops a thread-safe or blocking client runs.
+    pub event_loops: usize,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            service_url: None,
+            authentication: None,
+            tls_trust_certs_file: None,
+            tls_trust_platform_roots: None,
+            allow_insecure_connection: false,
+            tls_hostname_verification: true,
+            connect_timeout: Duration::from_secs(10),
+            operation_timeout: Duration::from_secs(30),
+            keepalive_interval: Duration::from_secs(30),
+            // Java's default.
+            memory_limit: 64 << 20,
+            // Leaning: one loop until benchmarks say otherwise (docs/2-architecture.md §5).
+            event_loops: 1,
+        }
+    }
+}
+
+impl ClientOptions {
+    /// Checks the options, and sets up TLS for a `pulsar+ssl://` service URL.
+    pub fn into_config(self) -> Result<ClientConfig> {
+        let url =
+            self.service_url.ok_or_else(|| Error::new(ErrorKind::InvalidConfiguration, "a service URL is required"))?;
+        let service = ServiceUrl::parse(&url)?;
+        let tls = if service.tls {
+            Some(Arc::new(tls_config(
+                self.tls_trust_certs_file.as_deref(),
+                self.tls_trust_platform_roots,
+                self.allow_insecure_connection,
+                self.tls_hostname_verification,
+                self.authentication.as_deref(),
+            )?))
+        } else {
+            if self.authentication.as_ref().is_some_and(|a| a.client_certificate().is_some()) {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfiguration,
+                    "TLS authentication needs a pulsar+ssl:// URL",
+                ));
+            }
+            None
+        };
+        if self.event_loops == 0 {
+            return Err(Error::new(ErrorKind::InvalidConfiguration, "at least one event loop is needed"));
+        }
+        Ok(ClientConfig {
+            service,
+            authentication: self.authentication,
+            tls,
+            connect_timeout: bounded(self.connect_timeout),
+            operation_timeout: bounded(self.operation_timeout),
+            keepalive_interval: bounded(self.keepalive_interval),
+            memory: Arc::new(MemoryLimit::new(self.memory_limit)),
+        })
     }
 }
 
