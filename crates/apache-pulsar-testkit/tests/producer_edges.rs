@@ -652,6 +652,44 @@ fn a_closing_segment_that_turns_out_terminated() {
     assert_eq!(Test::done(&t.actions())[0].0, send);
 }
 
+/// A segment's topic is terminated while the producer closes: the broker refuses the write that waits for its
+/// receipt, and the segment's producer is gone before the close's answer. The message fails as the close's others
+/// do, and the close completes without that answer, which changes nothing when it comes.
+#[test]
+fn close_completes_when_a_segment_turns_out_terminated() {
+    let mut t = Test::new(ProducerAccessMode::Shared, one_segment());
+    let send = t.send(keyless());
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    assert_eq!(Test::sent(&t.actions()), [(0, 0)]);
+    t.producer.close(t.now);
+    assert_eq!(t.actions(), [Action::CloseProducer { segment: 0, generation }]);
+    t.send_error(0, generation, 0, ServerError::TopicTerminatedError);
+    assert_eq!(t.actions(), [Action::Done { send, result: Err(SendError::AlreadyClosed) }, Action::Closed]);
+    assert!(t.producer.poll_timeout().is_none(), "a closed producer checks on no segment");
+    t.producer.on_producer_closed(0, generation, t.now);
+    t.producer.on_disconnected(0, generation, t.now);
+    assert!(t.actions().is_empty());
+}
+
+/// The same for a segment the layout dropped, closing already when the producer closes: once it is gone, nothing
+/// holds the close up, though it took nothing back.
+#[test]
+fn close_completes_when_a_dropped_segment_turns_out_terminated() {
+    let mut t = Test::new(ProducerAccessMode::Shared, one_segment());
+    let send = t.send(keyless());
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    t.actions();
+    t.producer.on_layout(layout(2, &[(0, 0, 0xffff, false), (1, 0, 0xffff, true)]), t.now);
+    assert_eq!(t.actions(), [Action::CloseProducer { segment: 0, generation }]);
+    t.producer.close(t.now);
+    let mut actions = t.actions();
+    t.send_error(0, generation, 0, ServerError::TopicTerminatedError);
+    actions.extend(t.actions());
+    assert_eq!(actions, [Action::Done { send, result: Err(SendError::AlreadyClosed) }, Action::Closed]);
+}
+
 /// A key a layout no longer routes, while a segment retires, waits rather than risk its order.
 #[test]
 fn a_key_with_no_route_in_a_retiring_layout_is_held() {
