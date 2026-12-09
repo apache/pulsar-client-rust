@@ -607,6 +607,29 @@ fn close_fails_what_the_broker_did_not_store() {
     assert!(actions.contains(&Action::Closed));
 }
 
+/// The same for a segment the layout dropped, closing already when the producer closes: what it wrote waits for the
+/// broker's answer too. A receipt completes a message, and the close's answer fails the one it didn't store.
+#[test]
+fn close_awaits_what_a_dropped_segment_wrote() {
+    let mut t = Test::new(ProducerAccessMode::Shared, one_segment());
+    let stored = t.send(keyless());
+    let unanswered = t.send(keyless());
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    assert_eq!(Test::sent(&t.actions()), [(0, 0), (0, 1)]);
+    t.producer.on_layout(layout(2, &[(0, 0, 0xffff, false), (1, 0, 0xffff, true)]), t.now);
+    assert_eq!(t.actions(), [Action::CloseProducer { segment: 0, generation }]);
+    t.producer.close(t.now);
+    let actions = t.actions();
+    assert!(actions.is_empty(), "{actions:?}");
+    t.receipt(0, generation, 0, Some(5));
+    let done = Test::done(&t.actions());
+    let [(send, Ok(id))] = &done[..] else { panic!("{done:?}") };
+    assert_eq!((*send, id.segment_id, id.entry.entry_id), (stored, 0, 5));
+    t.producer.on_producer_closed(0, generation, t.now);
+    assert_eq!(t.actions(), [Action::Done { send: unanswered, result: Err(SendError::AlreadyClosed) }, Action::Closed]);
+}
+
 /// Once a gone segment's retirement runs out, its messages fail; a new message routed to it waits again, for a
 /// new round of checks.
 #[test]
@@ -673,7 +696,7 @@ fn close_completes_when_a_segment_turns_out_terminated() {
 }
 
 /// The same for a segment the layout dropped, closing already when the producer closes: once it is gone, nothing
-/// holds the close up, though it took nothing back.
+/// holds the close up, and the message it hands back fails as the close's others do.
 #[test]
 fn close_completes_when_a_dropped_segment_turns_out_terminated() {
     let mut t = Test::new(ProducerAccessMode::Shared, one_segment());

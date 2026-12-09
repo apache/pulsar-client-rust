@@ -675,7 +675,10 @@ impl SegmentProducer {
                 std::mem::take(&mut self.batches).messages().collect()
             }
             // A registration still running is closed when it completes (`on_registered`).
-            Link::Connecting { .. } | Link::Closing { .. } => self.take_all(),
+            Link::Connecting { .. } => self.take_all(),
+            // Let go of already (`abandon`), which took what was never written: its entries wait for their receipts
+            // or the close's answer, as a ready producer's do.
+            Link::Closing { .. } => Vec::new(),
             Link::Idle { .. } | Link::Gone | Link::Closed => {
                 self.link = Link::Closed;
                 self.take_all()
