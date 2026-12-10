@@ -184,10 +184,10 @@ code is cut that way:
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
   controller's assignments, and the application's requests.
-- `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition
-  counts, the `Links`, the producer task, which runs either API's producer, the connections and their pool,
-  authentication and TLS, schemas, errors, the client's options and memory limit, and the producers' access modes and
-  codecs.
+- `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition counts,
+  the `Links`, the producer task, which runs either API's producer, and the handle the API's producer holds on it, the
+  connections and their pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the
+  producers' access modes and codecs.
 
 The protocol crate also needs what the scalable layer never used:
 

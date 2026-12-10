@@ -19,19 +19,17 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use apache_pulsar_core::producer::task::{Request, Task};
+use apache_pulsar_core::producer::handle::Handle;
 pub use apache_pulsar_core::producer::{CompressionType, ProducerAccessMode};
+use apache_pulsar_protocol::message_id as wire;
 use apache_pulsar_protocol::producer::{Batching, OutgoingMessage, Producer as Machine, ProducerOptions};
-use futures_channel::{mpsc, oneshot};
 
 use crate::client::{LoopSlot, PulsarClient};
 use crate::config::{Blocking, Local, ThreadSafe, bounded};
 use crate::error::{Error, ErrorKind, Result};
 use crate::local;
-use crate::memory::{MemoryLimit, PER_MESSAGE_OVERHEAD};
 use crate::message_id::MessageId;
 use crate::schema::Schema;
 
@@ -274,9 +272,11 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
         let topic = normalize_topic(self.settings.topic.as_deref())?;
         let (slot, index) = client.place();
         let options = self.options(client.operation_timeout())?;
-        let link =
-            client.run_on(index, move |local| Box::pin(async move { create_on(local, topic, options).await })).await?;
-        Ok(Producer::from_link(link, self.schema, client.memory().clone(), self.settings, Some(slot)))
+        let block = self.settings.block_if_queue_full;
+        let (handle, topic) = client
+            .run_on(index, move |local| Box::pin(async move { create_on(local, topic, options, block).await }))
+            .await?;
+        Ok(Producer::new(handle, topic, self.schema, self.settings.name, Some(slot)))
     }
 }
 
@@ -315,35 +315,24 @@ impl<T: 'static> ProducerBuilder<T, Local> {
         let ApiClient::Local(client) = &self.client else { unreachable!() };
         let topic = normalize_topic(self.settings.topic.as_deref())?;
         let options = self.options(client.operation_timeout())?;
-        let link = create_on(client.clone(), topic, options).await?;
-        Ok(Producer::from_link(link, self.schema, client.memory().clone(), self.settings, None))
+        let (handle, topic) = create_on(client.clone(), topic, options, self.settings.block_if_queue_full).await?;
+        Ok(Producer::new(handle, topic, self.schema, self.settings.name, None))
     }
 }
 
-/// What a created producer's handle holds of its task.
-pub(crate) struct Link {
-    requests: mpsc::UnboundedSender<Request<apache_pulsar_protocol::message_id::MessageId>>,
-    topic: String,
-    last_sequence: Arc<AtomicI64>,
-}
-
 /// Creates a producer on `client`'s loop: opens the layout watch, starts the producer's task, and waits for it to
-/// be created.
-async fn create_on(client: local::PulsarClient, topic: String, options: ProducerOptions) -> Result<Link> {
+/// be created. Returns its handle, and the topic as the broker resolved it.
+async fn create_on(
+    client: local::PulsarClient,
+    topic: String,
+    options: ProducerOptions,
+    block_if_queue_full: bool,
+) -> Result<(Handle<wire::MessageId>, String)> {
     let watch = client.watches().open(&client, &topic).await?;
     let machine = Machine::new(options, watch.current(), Instant::now());
     let resolved = machine.topic().to_string();
-    let (requests, receiver) = mpsc::unbounded();
-    let (created, is_created) = oneshot::channel();
-    let last_sequence = Arc::new(AtomicI64::new(-1));
-    let task = Task::new(machine, client.core().clone(), Box::pin(watch), receiver, last_sequence.clone(), created);
-    let closer = requests.clone();
-    let close = move || {
-        let _ = closer.unbounded_send(Request::Close { reply: None });
-    };
-    client.adopt(close, task.run())?;
-    is_created.await.map_err(producer_closed)??;
-    Ok(Link { requests, topic: resolved, last_sequence })
+    let handle = Handle::start(client.core(), machine, Box::pin(watch), block_if_queue_full).await?;
+    Ok((handle, resolved))
 }
 
 /// A producer on one topic. Cheap to clone: clones are the same producer. `Api` is [`ThreadSafe`] (the default),
@@ -357,37 +346,13 @@ pub struct Producer<T, Api = ThreadSafe> {
 }
 
 struct Shared {
-    link: Link,
-    memory: Arc<MemoryLimit>,
+    /// Its task's handle, which closes the task as it drops.
+    handle: Handle<wire::MessageId>,
+    /// The topic, as the broker resolved it.
+    topic: String,
     name: Option<String>,
-    block_if_queue_full: bool,
     /// The thread-safe client's loop, to count the producer off its load.
     _slot: Option<LoopSlot>,
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let _ = self.link.requests.unbounded_send(Request::Close { reply: None });
-    }
-}
-
-impl Shared {
-    /// Queues a message on the producer's task, once it has room under the memory limit, and waits for it to be
-    /// stored. With `flush`, its batch goes out at once.
-    async fn send(&self, message: OutgoingMessage, flush: bool) -> Result<MessageId> {
-        let room = message.payload.len() as u64 + PER_MESSAGE_OVERHEAD;
-        let room = self.memory.reserve(room, self.block_if_queue_full).await?;
-        let (reply, done) = oneshot::channel();
-        // A request the task never takes gives its room back as it drops.
-        let request = Request::Send { message, publish_time: now_millis(), room, flush, reply };
-        self.link.requests.unbounded_send(request).map_err(producer_closed)?;
-        done.await.map_err(producer_closed)?.map(MessageId)
-    }
-}
-
-/// The error of an operation on a closed producer: its task is gone, or went before answering.
-fn producer_closed<E>(_: E) -> Error {
-    Error::new(ErrorKind::AlreadyClosed, "the producer is closed")
 }
 
 impl<T, Api> Clone for Producer<T, Api> {
@@ -399,33 +364,27 @@ impl<T, Api> Clone for Producer<T, Api> {
 impl<T, Api> std::fmt::Debug for Producer<T, Api> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Producer")
-            .field("topic", &self.shared.link.topic)
+            .field("topic", &self.shared.topic)
             .field("name", &self.shared.name)
             .finish_non_exhaustive()
     }
 }
 
 impl<T: 'static, Api> Producer<T, Api> {
-    fn from_link(
-        link: Link,
+    fn new(
+        handle: Handle<wire::MessageId>,
+        topic: String,
         schema: Schema<T>,
-        memory: Arc<MemoryLimit>,
-        settings: Settings,
+        name: Option<String>,
         slot: Option<LoopSlot>,
     ) -> Self {
-        let shared = Shared {
-            link,
-            memory,
-            name: settings.name,
-            block_if_queue_full: settings.block_if_queue_full,
-            _slot: slot,
-        };
+        let shared = Shared { handle, topic, name, _slot: slot };
         Self { shared: Arc::new(shared), schema, _api: PhantomData }
     }
 
     /// The topic, as the broker resolved it: `topic://tenant/namespace/name`.
     pub fn topic(&self) -> &str {
-        &self.shared.link.topic
+        &self.shared.topic
     }
 
     /// The name the producer was given, if any.
@@ -435,7 +394,7 @@ impl<T: 'static, Api> Producer<T, Api> {
 
     /// The highest sequence id the brokers confirmed so far, or the initial one; -1 before any.
     pub fn last_sequence_id(&self) -> i64 {
-        self.shared.link.last_sequence.load(Ordering::Acquire)
+        self.shared.handle.last_sequence_id()
     }
 
     /// A message to fill in and send.
@@ -456,9 +415,7 @@ impl<T: 'static, Api> Producer<T, Api> {
     /// The first failure among those messages, as their sends have it ([`MessageBuilder::send`]), or
     /// [`AlreadyClosed`](ErrorKind::AlreadyClosed) once the producer is closed.
     pub async fn flush(&self) -> Result<()> {
-        let (reply, done) = oneshot::channel();
-        self.shared.link.requests.unbounded_send(Request::Flush { reply }).map_err(producer_closed)?;
-        done.await.map_err(producer_closed)?
+        self.shared.handle.flush().await
     }
 
     /// Closes the producer: waits for the messages the brokers already have, fails those still waiting, in an open
@@ -466,18 +423,13 @@ impl<T: 'static, Api> Producer<T, Api> {
     /// segment's producer. Later sends fail. Can be called again. Call [`Producer::flush`] first to publish
     /// everything. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
-        let (reply, done) = oneshot::channel();
-        if self.shared.link.requests.unbounded_send(Request::Close { reply: Some(reply) }).is_err() {
-            // The task is gone: closed already.
-            return Ok(());
-        }
-        done.await.unwrap_or(Ok(()))
+        self.shared.handle.close().await
     }
 
     async fn dispatch(&self, value: Option<T>, mut message: OutgoingMessage, flush: bool) -> Result<MessageId> {
         let value = value.ok_or_else(|| Error::new(ErrorKind::InvalidConfiguration, "a message needs a value"))?;
         message.payload = self.schema.encode(&value)?;
-        self.shared.send(message, flush).await
+        self.shared.handle.send(message, flush).await.map(MessageId)
     }
 }
 
