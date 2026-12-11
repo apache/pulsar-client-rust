@@ -80,7 +80,7 @@ This gives three things:
 | `apache-pulsar` | The producers' and consumers' tasks, the scalable layer, and the public thread-safe, local and blocking APIs. | One of the two crates with semver promises. |
 | `apache-pulsar-core` | The loops and their local clients, lookups, the tasks' links to their brokers, sockets and TLS streams, the connections and their pool, authentication, schemas, errors, and the client's options and memory limit. | Published because both API crates depend on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
 | `apache-pulsar-protocol` | Generated protobuf types, framing, and the sans-IO connection and producer/consumer protocol state machines. No I/O, no runtime. | Published because both API crates depend on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
-| `apache-pulsar-classic` | The classic (v4) API, for regular topics: so far its producer, on a topic that isn't partitioned. | The other crate with semver promises. |
+| `apache-pulsar-classic` | The classic (v4) API, for regular topics: so far its producer, on a topic partitioned or not. | The other crate with semver promises. |
 | `apache-pulsar-testkit` | The simulated broker and test helpers. | Not published at first. |
 
 Few published crates mean few semver commitments. The classic API is a crate of its own, `apache-pulsar-classic`, and

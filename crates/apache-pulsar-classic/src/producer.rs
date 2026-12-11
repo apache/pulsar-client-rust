@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The producer, on a topic that isn't partitioned, with the builder of Java's v4 client (docs/9-classic-api.md
-//! §6.1). Each producer's task runs a `ClassicProducer` of the protocol crate, on a loop, through the producer handle
-//! of `apache-pulsar-core`.
+//! The producer, on a topic partitioned or not, with the builder of Java's v4 client (docs/9-classic-api.md §6.1).
+//! Each producer's task runs a `ClassicProducer` of the protocol crate, on a loop, through the producer handle of
+//! `apache-pulsar-core`.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -25,13 +25,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apache_pulsar_core::client::LoopSlot;
 use apache_pulsar_core::config::bounded;
-use apache_pulsar_core::local::LocalClient;
+use apache_pulsar_core::local::{LocalClient, jitter};
 use apache_pulsar_core::producer::handle::Handle;
-use apache_pulsar_protocol::classic_producer::ClassicProducer;
+use apache_pulsar_protocol::classic_producer::{ClassicProducer, Partitioning, Routing};
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::{Batching, OutgoingMessage, ProducerOptions};
 
 use crate::config::{Blocking, Local, ThreadSafe};
+use crate::routing::{self, HashingScheme, MessageRouter, MessageRoutingMode};
 use crate::{CompressionType, Error, ErrorKind, MessageId, ProducerAccessMode, PulsarClient, Result, Schema, local};
 
 /// Builds a producer: `client.new_producer(schema)`. `Api` is [`ThreadSafe`], [`Local`] or [`Blocking`], as for the
@@ -41,6 +42,7 @@ pub struct ProducerBuilder<T, Api = ThreadSafe> {
     client: ApiClient,
     schema: Schema<T>,
     settings: Settings,
+    router: Option<Box<dyn MessageRouter>>,
     _api: PhantomData<Api>,
 }
 
@@ -65,6 +67,11 @@ struct Settings {
     batching_max_bytes: usize,
     compression: CompressionType,
     compression_min_size: usize,
+    routing_mode: Option<MessageRoutingMode>,
+    hashing_scheme: HashingScheme,
+    partition_switch_frequency: u32,
+    auto_update_partitions: bool,
+    auto_update_partitions_interval: Duration,
 }
 
 impl Default for Settings {
@@ -84,6 +91,11 @@ impl Default for Settings {
             batching_max_bytes: 128 << 10,
             compression: CompressionType::None,
             compression_min_size: 4 << 10,
+            routing_mode: None,
+            hashing_scheme: HashingScheme::JavaStringHash,
+            partition_switch_frequency: 10,
+            auto_update_partitions: true,
+            auto_update_partitions_interval: Duration::from_secs(60),
         }
     }
 }
@@ -96,8 +108,8 @@ impl<T, Api> std::fmt::Debug for ProducerBuilder<T, Api> {
 
 impl<T: 'static, Api> ProducerBuilder<T, Api> {
     /// The topic: `persistent://tenant/namespace/name` or `non-persistent://tenant/namespace/name`. Required. The short
-    /// forms `tenant/namespace/name`, and `name` in `public/default`, name persistent topics. A partitioned topic fails
-    /// `create`: partitioned topics come next.
+    /// forms `tenant/namespace/name`, and `name` in `public/default`, name persistent topics. On a partitioned topic,
+    /// the producer produces on each partition ([`message_routing_mode`](Self::message_routing_mode)).
     ///
     /// The broker keeps no ledger for a non-persistent topic, so the ids of its messages have ledger and entry 0.
     pub fn topic(mut self, topic: impl Into<String>) -> Self {
@@ -186,6 +198,47 @@ impl<T: 'static, Api> ProducerBuilder<T, Api> {
         self
     }
 
+    /// Where the messages without a key go on a partitioned topic: [`MessageRoutingMode::RoundRobinPartition`] by
+    /// default, or [`MessageRoutingMode::CustomPartition`] with a [`message_router`](Self::message_router).
+    pub fn message_routing_mode(mut self, mode: MessageRoutingMode) -> Self {
+        self.settings.routing_mode = Some(mode);
+        self
+    }
+
+    /// How a message's key picks its partition on a partitioned topic: [`HashingScheme::JavaStringHash`] by default.
+    pub fn hashing_scheme(mut self, scheme: HashingScheme) -> Self {
+        self.settings.hashing_scheme = scheme;
+        self
+    }
+
+    /// The router that picks every message's partition on a partitioned topic, for
+    /// [`MessageRoutingMode::CustomPartition`], which it takes when no other routing mode is set.
+    pub fn message_router(mut self, router: impl MessageRouter) -> Self {
+        self.router = Some(Box::new(router));
+        self
+    }
+
+    /// With batching, for how many batching delays round robin routing keeps to a partition: 10 by default, at least
+    /// 1.
+    pub fn round_robin_router_batching_partition_switch_frequency(mut self, frequency: u32) -> Self {
+        self.settings.partition_switch_frequency = frequency;
+        self
+    }
+
+    /// Whether the producer on a partitioned topic looks up its partition count every
+    /// [`auto_update_partitions_interval`](Self::auto_update_partitions_interval), and produces on the partitions
+    /// added since, once it has registered on them all. On by default.
+    pub fn auto_update_partitions(mut self, update: bool) -> Self {
+        self.settings.auto_update_partitions = update;
+        self
+    }
+
+    /// How often the producer on a partitioned topic looks up its partition count: every 60 s by default.
+    pub fn auto_update_partitions_interval(mut self, interval: Duration) -> Self {
+        self.settings.auto_update_partitions_interval = interval;
+        self
+    }
+
     fn options(&self, operation_timeout: Duration) -> Result<ProducerOptions> {
         self.schema.check_producer()?;
         let settings = &self.settings;
@@ -216,20 +269,76 @@ impl<T: 'static, Api> ProducerBuilder<T, Api> {
             classic_reconnects: true,
         })
     }
+
+    /// The routing settings, checked as Java's `ProducerBuilderImpl` checks them.
+    fn routing(&mut self) -> Result<RoutingSettings> {
+        let settings = &self.settings;
+        let router = self.router.take();
+        let mode = match (settings.routing_mode, &router) {
+            (None, None) => MessageRoutingMode::RoundRobinPartition,
+            (None | Some(MessageRoutingMode::CustomPartition), Some(_)) => MessageRoutingMode::CustomPartition,
+            (Some(MessageRoutingMode::CustomPartition), None) => {
+                return Err(invalid("the CustomPartition routing mode needs a message router".into()));
+            }
+            (Some(mode), Some(_)) => {
+                return Err(invalid(format!("a message router needs the CustomPartition routing mode, not {mode:?}")));
+            }
+            (Some(mode), None) => mode,
+        };
+        if settings.partition_switch_frequency == 0 {
+            return Err(invalid("the partition switch frequency must be at least 1".into()));
+        }
+        if settings.auto_update_partitions_interval.is_zero() {
+            return Err(invalid("the interval of the partition updates must be above zero".into()));
+        }
+        Ok(RoutingSettings {
+            mode,
+            router,
+            hashing: settings.hashing_scheme,
+            switch_frequency: settings.partition_switch_frequency,
+            update_interval: settings.auto_update_partitions.then_some(settings.auto_update_partitions_interval),
+        })
+    }
+}
+
+/// How a producer routes its messages on a partitioned topic, from the builder's settings; the partitions it starts
+/// from are picked once the partition count is known.
+struct RoutingSettings {
+    mode: MessageRoutingMode,
+    router: Option<Box<dyn MessageRouter>>,
+    hashing: HashingScheme,
+    switch_frequency: u32,
+    update_interval: Option<Duration>,
+}
+
+impl RoutingSettings {
+    /// The protocol producer's settings, on a topic with `partitions` partitions.
+    fn partitioning(self, partitions: u32) -> Partitioning {
+        // As in Java, round robin starts from a partition picked at random, and a single partition is one.
+        let random = (jitter() * f64::from(partitions)) as u32;
+        let routing = match (self.mode, self.router) {
+            (_, Some(router)) => routing::custom(router),
+            (MessageRoutingMode::SinglePartition, None) => Routing::Single { partition: random },
+            _ => Routing::RoundRobin { start: random, switch_frequency: self.switch_frequency },
+        };
+        Partitioning { partitions, routing, hashing: self.hashing.to_protocol(), update_interval: self.update_interval }
+    }
 }
 
 impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     pub(crate) fn new(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        let client = ApiClient::ThreadSafe(client);
+        Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
     }
 
     /// Creates the producer, on the client's least loaded event loop, once the broker has registered it.
     ///
     /// # Errors
     ///
-    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the topic is missing, malformed, partitioned or a
-    ///   scalable topic's (`topic://`); the schema is one only consumers decode with ([`Schema::auto_consume`]); or
-    ///   this build leaves the codec out.
+    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the topic is missing, malformed or a scalable
+    ///   topic's (`topic://`); the schema is one only consumers decode with ([`Schema::auto_consume`]); this build
+    ///   leaves the codec out; a message router comes without the custom routing mode, or the reverse; or the partition
+    ///   switch frequency or the interval of the partition updates is zero.
     /// - [`NotFound`](ErrorKind::NotFound): the topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](ErrorKind::Authentication), [`Authorization`](ErrorKind::Authorization),
     ///   [`ProducerBusy`](ErrorKind::ProducerBusy), [`ProducerFenced`](ErrorKind::ProducerFenced),
@@ -238,24 +347,26 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     /// - [`Timeout`](ErrorKind::Timeout): the broker didn't register the producer within the operation timeout, and
     ///   kept failing with errors worth retrying.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.
-    pub async fn create(self) -> Result<Producer<T>> {
-        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
+    pub async fn create(mut self) -> Result<Producer<T>> {
         let topic = normalize_topic(self.settings.topic.as_deref())?;
+        let routing = self.routing()?;
+        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
         let options = self.options(client.core.operation_timeout())?;
         let block = self.settings.block_if_queue_full;
         let (slot, index) = client.core.place();
         let on_loop = topic.clone();
-        let handle = client
-            .core
-            .run_on(index, move |local| Box::pin(async move { create_on(&local, on_loop, options, block).await }))
-            .await?;
+        let create = move |local: LocalClient| {
+            Box::pin(async move { create_on(&local, on_loop, options, routing, block).await }) as _
+        };
+        let handle = client.core.run_on(index, create).await?;
         Ok(Producer::new(handle, topic, self.schema, Some(slot)))
     }
 }
 
 impl<T: 'static> ProducerBuilder<T, Blocking> {
     pub(crate) fn new_blocking(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        let client = ApiClient::ThreadSafe(client);
+        Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
     }
 
     /// Creates the producer, on the client's least loaded event loop, and blocks until the broker has registered it.
@@ -268,6 +379,7 @@ impl<T: 'static> ProducerBuilder<T, Blocking> {
             client: self.client,
             schema: self.schema,
             settings: self.settings,
+            router: self.router,
             _api: PhantomData,
         };
         futures_executor::block_on(builder.create()).map(crate::blocking::Producer::new)
@@ -276,7 +388,8 @@ impl<T: 'static> ProducerBuilder<T, Blocking> {
 
 impl<T: 'static> ProducerBuilder<T, Local> {
     pub(crate) fn new_local(client: local::PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::Local(client), schema, settings: Settings::default(), _api: PhantomData }
+        let client = ApiClient::Local(client);
+        Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
     }
 
     /// Creates the producer, on the local client's loop, once the broker has registered it.
@@ -284,29 +397,32 @@ impl<T: 'static> ProducerBuilder<T, Local> {
     /// # Errors
     ///
     /// As the thread-safe API's `create`, above.
-    pub async fn create(self) -> Result<local::Producer<T>> {
-        let ApiClient::Local(client) = &self.client else { unreachable!() };
+    pub async fn create(mut self) -> Result<local::Producer<T>> {
         let topic = normalize_topic(self.settings.topic.as_deref())?;
+        let routing = self.routing()?;
+        let ApiClient::Local(client) = &self.client else { unreachable!() };
         let options = self.options(client.core().operation_timeout())?;
-        let handle = create_on(client.core(), topic.clone(), options, self.settings.block_if_queue_full).await?;
+        let block = self.settings.block_if_queue_full;
+        let handle = create_on(client.core(), topic.clone(), options, routing, block).await?;
         Ok(Producer::new(handle, topic, self.schema, None))
     }
 }
 
-/// Creates a producer on `client`'s loop: checks that the topic isn't partitioned, starts the producer's task, and
-/// waits for the broker to register it.
+/// Creates a producer on `client`'s loop: looks up the topic's partitions, starts the producer's task, and waits for
+/// the broker to register it, on each partition.
 async fn create_on(
     client: &LocalClient,
     topic: String,
     options: ProducerOptions,
+    routing: RoutingSettings,
     block_if_queue_full: bool,
 ) -> Result<Handle<EntryId>> {
     let partitions = client.partitions(&topic).await?;
-    if partitions > 0 {
-        let message = format!("{topic} has {partitions} partitions: partitioned topics are not supported yet");
-        return Err(Error::new(ErrorKind::InvalidConfiguration, message));
-    }
-    let producer = ClassicProducer::new(options, topic, Instant::now());
+    let now = Instant::now();
+    let producer = match partitions {
+        0 => ClassicProducer::new(options, topic, now),
+        partitions => ClassicProducer::partitioned(options, topic, routing.partitioning(partitions), now),
+    };
     // A classic producer follows no layout: it takes no updates.
     Handle::start(client, producer, Box::pin(futures_util::stream::pending()), block_if_queue_full).await
 }
@@ -348,17 +464,20 @@ impl<T: 'static, Api> Producer<T, Api> {
         Self { shared: Arc::new(shared), schema, _api: PhantomData }
     }
 
-    /// The topic: `persistent://tenant/namespace/name`.
+    /// The topic: `persistent://tenant/namespace/name`. On a partitioned topic, the topic itself, not a partition.
     pub fn topic(&self) -> &str {
         &self.shared.topic
     }
 
-    /// The producer's name, as the broker confirmed it: the one it was given, or one the broker picked.
+    /// The producer's name, as the broker confirmed it: the one it was given, or one the broker picked. On a
+    /// partitioned topic, the producers on the partitions share the name confirmed for the first partition's, as
+    /// Java's do.
     pub fn producer_name(&self) -> &str {
         self.shared.handle.name().unwrap_or_default()
     }
 
-    /// The highest sequence id the broker confirmed so far, or the initial one; -1 before any.
+    /// The highest sequence id the broker confirmed so far, or the initial one; -1 before any. On a partitioned topic,
+    /// where each partition counts its own, as in Java, the highest of the partitions'.
     pub fn last_sequence_id(&self) -> i64 {
         self.shared.handle.last_sequence_id()
     }
@@ -472,9 +591,11 @@ impl<T: 'static, Api> MessageBuilder<'_, T, Api> {
     ///
     /// # Errors
     ///
-    /// A failed send fails that message only, unless the producer is closed, or ended by its topic.
+    /// A failed send fails that message only, unless the producer is closed, or ended by its topic. On a partitioned
+    /// topic, a partition ends alone: the sends routed to the others go on.
     ///
-    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the message has no value.
+    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the message has no value, or the
+    ///   [`MessageRouter`] picked a partition the topic doesn't have.
     /// - [`Other`](ErrorKind::Other): the schema can't encode the value.
     /// - [`MemoryBufferFull`](ErrorKind::MemoryBufferFull): the client's memory limit is reached, and the producer
     ///   doesn't wait for room, as by default ([`ProducerBuilder::block_if_queue_full`]).
@@ -486,7 +607,8 @@ impl<T: 'static, Api> MessageBuilder<'_, T, Api> {
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the producer is closed, or closed before the broker had the
     ///   message.
     /// - The broker's error, when it deletes the topic, which closes the producer, or refuses the producer for a
-    ///   backlog quota as it registers again.
+    ///   backlog quota as it registers again. A deleted partition ends its producer alone: the later sends routed to
+    ///   it fail as closed.
     pub async fn send(self) -> Result<MessageId> {
         self.producer.dispatch(self.value, self.message, false).await
     }

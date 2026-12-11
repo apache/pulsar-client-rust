@@ -775,3 +775,13 @@ fn close_while_reconnecting_fails_what_waits_to_be_written_again() {
     assert!(matches!(&Test::done(&actions)[..], [(s, Err(SendError::AlreadyClosed))] if *s == send), "{actions:?}");
     assert_eq!(actions.last(), Some(&Action::Closed));
 }
+
+/// A scalable producer follows its layouts: it asks for no partition count, and a count changes nothing.
+#[test]
+fn a_scalable_producer_asks_for_no_partition_count() {
+    let mut t = Test::new(ProducerAccessMode::Shared, one_segment());
+    t.actions();
+    assert_eq!(t.producer.poll_partition_lookup(), None);
+    t.producer.on_partition_count(Some(3), t.now);
+    assert!(t.actions().is_empty());
+}

@@ -242,6 +242,8 @@ pub struct World {
     pub fail_schemas: VecDeque<ServerError>,
     /// While set, scalable-topic lookups get no answer.
     pub silent_lookups: bool,
+    /// Errors to answer the next `CommandPartitionedTopicMetadata` with, one each.
+    pub fail_partition_lookups: VecDeque<ServerError>,
     /// Every command received, per connection.
     pub log: Vec<(ConnId, BaseCommand)>,
     /// The topics' controllers.
@@ -284,6 +286,7 @@ impl Default for World {
             hold_schemas: false,
             fail_schemas: VecDeque::new(),
             silent_lookups: false,
+            fail_partition_lookups: VecDeque::new(),
             log: Vec::new(),
             topics: BTreeMap::new(),
             conns: BTreeMap::new(),
@@ -381,26 +384,50 @@ impl World {
     /// tests to read.
     pub fn create_legacy_topic(&mut self, topic: &str, partitions: u32) {
         assert!(topic.starts_with("persistent://") || topic.starts_with("non-persistent://"), "bad topic {topic}");
-        let mut topic_state =
+        let topic_state =
             Topic { epoch: 0, segments: BTreeMap::new(), next_segment: 0, migrated: None, schemas: Vec::new() };
+        self.topics.insert(topic.to_string(), topic_state);
         let names: Vec<String> = match partitions {
             0 => vec![topic.to_string()],
             n => (0..n).map(|i| format!("{topic}-partition-{i}")).collect(),
         };
-        for (id, name) in names.into_iter().enumerate() {
-            self.next_ledger += 1;
-            let info = SegmentInfoProto {
-                segment_id: id as u64,
-                hash_start: 0,
-                hash_end: 0xffff,
-                state: SegmentState::ACTIVE,
-                legacy_topic_name: Some(name.clone()),
-                ..Default::default()
-            };
-            topic_state.segments.insert(id as u64, Segment::new(info, name, self.next_ledger));
-            topic_state.next_segment += 1;
+        for name in names {
+            self.add_legacy_segment(topic, name);
         }
-        self.topics.insert(topic.to_string(), topic_state);
+    }
+
+    /// Adds partitions to a partitioned topic that [`World::create_legacy_topic`] created, up to `partitions`, as
+    /// `pulsar-admin topics update-partitioned-topic` does.
+    pub fn update_partitions(&mut self, topic: &str, partitions: u32) {
+        let count = self.partitions(topic);
+        assert!(count > 0 && partitions > count, "{topic} has {count} partitions, not fewer than {partitions}");
+        for i in count..partitions {
+            self.add_legacy_segment(topic, format!("{topic}-partition-{i}"));
+        }
+    }
+
+    /// How many partitions a legacy topic created with partitions has; any other topic has none.
+    fn partitions(&self, topic: &str) -> u32 {
+        let prefix = format!("{topic}-partition-");
+        let segments = self.topics.get(topic).map(|t| t.segments.values());
+        segments.map_or(0, |s| s.filter(|s| s.name.starts_with(&prefix)).count()) as u32
+    }
+
+    /// Adds an active legacy segment to a topic, on a ledger of its own, for the legacy topic `name`.
+    fn add_legacy_segment(&mut self, topic: &str, name: String) {
+        self.next_ledger += 1;
+        let state = self.topics.get_mut(topic).expect("no such topic");
+        let id = state.next_segment;
+        state.next_segment += 1;
+        let info = SegmentInfoProto {
+            segment_id: id,
+            hash_start: 0,
+            hash_end: 0xffff,
+            state: SegmentState::ACTIVE,
+            legacy_topic_name: Some(name.clone()),
+            ..Default::default()
+        };
+        state.segments.insert(id, Segment::new(info, name, self.next_ledger));
     }
 
     /// Splits an active segment into two halves, like `pulsar-admin scalable-topics split-segment`. Returns the
@@ -819,12 +846,12 @@ impl World {
             }
             Type::PING => self.push(conn, reply::pong()),
             Type::PARTITIONED_METADATA => {
-                // A legacy topic created with partitions has them; any other topic has none.
                 let request = &command.partitionMetadata;
-                let prefix = format!("{}-partition-", request.topic);
-                let segments = self.topics.get(&request.topic).map(|t| t.segments.values());
-                let partitions = segments.map_or(0, |s| s.filter(|s| s.name.starts_with(&prefix)).count());
-                self.push(conn, reply::partitions(request.request_id, partitions as u32));
+                let answer = match self.fail_partition_lookups.pop_front() {
+                    Some(error) => reply::partitions_failed(request.request_id, error),
+                    None => reply::partitions(request.request_id, self.partitions(&request.topic)),
+                };
+                self.push(conn, answer);
             }
             Type::LOOKUP if self.lookup != LookupAnswer::Silent => {
                 let answer = reply::lookup(command.lookupTopic.request_id, &self.lookup);
