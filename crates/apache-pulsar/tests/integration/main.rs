@@ -42,7 +42,10 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 use libtest_mimic::{Arguments, Trial};
 
-const TESTS: &[(&str, fn(&Env))] = &[
+/// A test's name, and the test.
+type Test = (&'static str, fn(&Env));
+
+const TESTS: &[Test] = &[
     ("plaintext_broker", plaintext_broker),
     ("plaintext_proxy", plaintext_proxy),
     ("tls_with_token", tls_with_token),
@@ -93,7 +96,7 @@ fn main() {
     let args = Arguments::from_args();
     // Listing the tests needs no environment.
     let env = (!args.list).then(|| Arc::new(Env::start()));
-    let trial = |&(name, test): &(&'static str, fn(&Env)), ignored: bool| {
+    let trial = |&(name, test): &Test, ignored: bool| {
         let env = env.clone();
         let trial = Trial::test(name, move || {
             test(env.as_deref().expect("the environment is started unless listing"));
@@ -306,7 +309,7 @@ fn keys_keep_their_order_across_a_split(env: &Env) {
     });
     let consumed = env.consume(&topic, keys.len() * rounds);
     // Children have higher segment ids than their parent: segment, then position, is the order stored.
-    let mut by_key: BTreeMap<String, Vec<((u64, i64, i64), String)>> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for message in &consumed {
         let position = message.position.expect("a V5 message id");
         by_key.entry(message.key.clone().unwrap()).or_default().push((position, message.value.clone()));

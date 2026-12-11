@@ -23,9 +23,9 @@ use std::collections::BTreeMap;
 use apache_pulsar::{Message, Schema};
 use apache_pulsar_protocol::hash::KeyHash;
 
-use super::{Env, SUB, proxy_client, run, stats, stream_all, stream_consumer, unique, wait_for};
+use super::{Env, SUB, Test, proxy_client, run, stats, stream_all, stream_consumer, unique, wait_for};
 
-pub(super) const TESTS: &[(&str, fn(&Env))] = &[
+pub(super) const TESTS: &[Test] = &[
     ("keys_keep_their_order_across_a_rebucket", keys_keep_their_order_across_a_rebucket),
     ("more_stream_consumers_than_buckets_get_a_rebucket", more_stream_consumers_than_buckets_get_a_rebucket),
 ];
