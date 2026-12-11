@@ -144,6 +144,18 @@ container. `cargo test` skips them; they need Docker running:
 cargo test -p apache-pulsar --test integration
 ```
 
+The classic crate's integration tests start a standalone broker of the image `PULSAR_IMAGE` names, 5.0.1 by default,
+and run a Java v4 tool beside it, compiled the same way. CI runs them against a broker of each release line the crate
+supports:
+
+```bash
+cargo test -p apache-pulsar-classic --test integration
+```
+
+```bash
+PULSAR_IMAGE=apachepulsar/pulsar:4.0.14 cargo test -p apache-pulsar-classic --test integration
+```
+
 ## License
 
 [Apache License 2.0](LICENSE).

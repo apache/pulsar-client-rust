@@ -163,3 +163,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Integration tests, against a broker and a proxy that the harness starts in Docker
         run: cargo test -p apache-pulsar --test integration
+
+  classic-integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        # A broker of each release line the classic crate supports (docs/9-classic-api.md §8).
+        image: ["apachepulsar/pulsar:4.0.14", "apachepulsar/pulsar:5.0.1"]
+    runs-on: ubuntu-latest
+    env:
+      PULSAR_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The classic crate's integration tests, against a broker that the harness starts in Docker
+        run: cargo test -p apache-pulsar-classic --test integration

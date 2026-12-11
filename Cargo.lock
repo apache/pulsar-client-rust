@@ -180,9 +180,14 @@ dependencies = [
  "apache-pulsar-core",
  "apache-pulsar-protocol",
  "apache-pulsar-testkit",
+ "base64 0.22.1",
  "compio",
+ "futures",
  "futures-executor",
  "futures-util",
+ "libtest-mimic",
+ "serde_json",
+ "testcontainers",
 ]
 
 [[package]]

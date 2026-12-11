@@ -207,18 +207,18 @@ The protocol crate also needs what the scalable layer never used:
 
 `apache-pulsar` needs 5.0 ([1](1-scope.md) §3). The classic crate sends no scalable-topic command, so nothing ties it
 to 5.0, and its users' brokers are older too. The connection layer records a broker's feature flags and refuses none;
-only scalable-topic commands need `supports_scalable_topics` ([4](4-connections.md) §3). But nothing has run below
-5.0.1 yet, and an older broker lacks some features, which the client then does without, as Java does: the topic-list
-watch, for one.
+only scalable-topic commands need `supports_scalable_topics` ([4](4-connections.md) §3). An older broker lacks some
+features, which the client then does without, as Java does: the topic-list watch, for one.
 
-Proposed: support every Pulsar release line still maintained, and run the integration tests against each one
-(§12, question 2).
+Decided (§12, question 2): 4.0 and 5.0, the release lines Pulsar maintains today, both LTS. The classic crate's
+integration tests run against a broker of each, 4.0.14 and 5.0.1 in CI, beside the Java v4 client of its image (§9).
 
 ## 9. Testing
 
 - **The simulated broker** serves both crates: a classic topic is its single-topic case, with partitioned metadata,
   Failover and seek added ([8](8-quality.md) §2).
-- **Real brokers:** the integration tests against a broker of each supported line.
+- **Real brokers:** the integration tests (`crates/apache-pulsar-classic/tests/integration`) against a broker of each
+  supported line.
 - **Java v4 clients alongside,** as the migration bridge's tests run them: Java and Rust producing to and consuming
   from one subscription, keys on the same partitions, message-id bytes that round-trip.
 - **Java's v4 tests.** Their client scenarios are spread through the broker's test suite. Mapping them as
@@ -243,7 +243,7 @@ bindings share one C ABI or use native bindings such as PyO3 and napi-rs is deci
 
 1. **Layout.** Decided: the engine, the connections and the loops in `apache-pulsar-core` (§3), not the classic
    crate on `apache-pulsar`.
-2. **Brokers.** Which is the oldest release line the classic crate supports (§8)?
+2. **Brokers.** Decided: 4.0 and 5.0, the release lines Pulsar maintains today, each checked in CI (§8).
 3. **Timing.** Decided: the classic crate is published from the first release, with what it covers by then (§10).
 4. **The first languages.** Which ones wrap the core first? They decide what the first version covers (§2).
 5. **Names.** Decided: `apache-pulsar-classic` and `apache-pulsar-core`. The docs already say "classic"; "v4" would

@@ -24,7 +24,8 @@ which the other languages' clients follow. It runs on the [compio](https://githu
 engine of [`apache-pulsar`](https://crates.io/crates/apache-pulsar), the client for scalable topics.
 
 **Work in progress.** So far it has the producer, on `persistent://` and `non-persistent://` topics, partitioned or
-not, tested against a simulated broker. Checks against real brokers come next, then consumers and readers. The client comes in three APIs: thread-safe, whose futures run on any runtime; local, for
+not, tested against a simulated broker, and against brokers 4.0 and 5.0 beside Java's v4 client. Consumers and readers
+come next. The client comes in three APIs: thread-safe, whose futures run on any runtime; local, for
 applications that run compio themselves; and blocking.
 
 The [API documentation](https://docs.rs/apache-pulsar-classic) has the details, and the
@@ -32,6 +33,7 @@ The [API documentation](https://docs.rs/apache-pulsar-classic) has the details, 
 
 ## Requirements
 
+- **Broker:** Apache Pulsar 4.0 or 5.0, the release lines Pulsar maintains.
 - **Rust:** 1.95 or later.
 - **Platforms:** Linux, on io_uring where the kernel allows it and on the polling driver otherwise, and macOS.
   Windows builds, but isn't tested yet.

@@ -253,8 +253,8 @@ so its subscription and ack parts land first.
 ## The classic API (proposed)
 
 A classic (v4) API in a crate of its own, so that other languages can wrap this client's core
-([9](docs/9-classic-api.md)). These steps are proposed. The crates' layout and names are decided; the brokers they
-support, and whether they wait for the first release, are open questions there (§12).
+([9](docs/9-classic-api.md)). These steps are proposed. The crates' layout and names, the brokers they support, and
+their place in the first release are decided there (§12).
 
 ### 1. The engine apart from the scalable layer
 
@@ -288,8 +288,8 @@ authentication and TLS, schemas, errors, and the client's options and memory lim
 **Checks:** a Java v4 consumer reads what Rust produces, keys land on the partitions Java's producer picks, and
 message-id bytes round-trip with Java, against a broker of each supported line ([9](docs/9-classic-api.md) §8).
 
-In progress, in six parts: the groundwork in the protocol crate, core and the testkit, in three; the classic crate on a
-topic that isn't partitioned; partitioned topics; and the checks against real brokers. All but the checks are in.
+Done, in six parts: the groundwork in the protocol crate, core and the testkit, in three; the classic crate on a
+topic that isn't partitioned; partitioned topics; and the checks against real brokers.
 `SegmentProducer` writes Java v4's entries for the classic
 producer: a lone message as a plain entry, and no entry stamped with its bucket range. The protocol crate hashes keys
 with `JavaStringHash` too, which the routing vectors check against Java v4's own router. Core's local client looks up a
@@ -308,7 +308,12 @@ whose bytes are Java's. On a partitioned topic, `ClassicProducer` runs a `Segmen
 name. Messages go by Java's routing modes, round robin, a single partition or the application's `MessageRouter`, and
 keys by `JavaStringHash` or `Murmur3_32Hash`. Every interval, at a deadline of the producer task's own polling, the
 producer asks the task to look up the partition count, and produces on partitions added since once it has registered
-on them all. The testkit's world adds partitions as `update-partitioned-topic` does.
+on them all. The testkit's world adds partitions as `update-partitioned-topic` does. The checks are the classic crate's
+integration tests, which CI runs against a broker of each supported line, 4.0.14 and 5.0.1 ([9](docs/9-classic-api.md)
+§8), beside the Java v4 client of its image: a Java consumer reads what the Rust producer sent, plain or in batches with
+each codec, at the ids of its receipts and from the partitions they name; keys go to the partitions Java's producer
+sends them to, with either hashing scheme; ids pass between the clients as bytes; partitions added with
+`update-partitioned-topic` take messages; and so do non-persistent topics.
 
 ### 3. Consumer
 
