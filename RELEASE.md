@@ -228,7 +228,8 @@ Rust sources for binary files and skip them.
 curl -Ls https://sh.jbang.dev | bash -s - run org.apache.rat:apache-rat:0.16.1 -E .rat-excludes -d .
 ```
 
-It builds and its tests pass. The integration tests, `cargo test -p apache-pulsar --test integration`, need Docker:
+It builds and its tests pass. The integration tests, `cargo test -p apache-pulsar --test integration` and
+`cargo test -p apache-pulsar-classic --test integration`, need Docker:
 
 ```bash
 cargo test --locked

@@ -66,7 +66,7 @@ documents in `spec/scalable-topics/` of `apache/pulsar`. The design cites the sp
 | A base for other language SDKs | Later phase | [1](docs/1-scope.md) |
 | A classic (v4) API, in a crate of its own, for other languages to wrap | Decided | [9](docs/9-classic-api.md) |
 | The engine, connections and loops in `apache-pulsar-core`, under `apache-pulsar` and `apache-pulsar-classic` | Decided | [9](docs/9-classic-api.md) |
-| The classic crate supports every Pulsar release line still maintained | Proposed | [9](docs/9-classic-api.md) |
+| The classic crate supports Pulsar 4.0 and 5.0, the release lines maintained today, and CI checks it against each | Decided | [9](docs/9-classic-api.md) |
 | The classic crate is published from the first release, with what it covers by then | Decided | [9](docs/9-classic-api.md) |
 | The classic producer hashes keys with `JavaStringHash` by default, as Java v4 does, and offers `Murmur3_32Hash` | Decided | [9](docs/9-classic-api.md) |
 | The classic producer writes a lone message as a plain entry, as Java v4 does | Decided | [9](docs/9-classic-api.md) |

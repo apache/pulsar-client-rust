@@ -27,6 +27,8 @@ rust-version.workspace = true
 readme = "README.md"
 keywords = ["pulsar", "messaging", "pubsub", "streaming", "queue"]
 categories = ["network-programming", "asynchronous"]
+# The integration tests need Docker and a broker image: they stay out of the package.
+exclude = ["/tests"]
 
 [lints]
 workspace = true
@@ -39,7 +41,12 @@ futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 apache-pulsar-testkit = { path = "../apache-pulsar-testkit" }
+base64 = "0.22"
 compio = { workspace = true, features = ["runtime", "time"] }
+futures = "0.3"
+libtest-mimic = "0.8"
+serde_json = "1"
+testcontainers = { version = "0.28", features = ["blocking", "watchdog"] }
 
 # The compression codecs and the schemas, each behind a feature, all on by default, as in `apache-pulsar`.
 [features]
@@ -52,3 +59,11 @@ json = ["apache-pulsar-core/json"]
 avro = ["apache-pulsar-core/avro"]
 protobuf = ["apache-pulsar-core/protobuf"]
 prost = ["protobuf", "apache-pulsar-core/prost"]
+
+# Against a broker in Docker, of the image `PULSAR_IMAGE` names, 5.0.1 by default. Not run by `cargo test`:
+# `cargo test -p apache-pulsar-classic --test integration`.
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+harness = false
+test = false
