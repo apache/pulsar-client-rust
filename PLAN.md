@@ -289,18 +289,21 @@ authentication and TLS, schemas, errors, and the client's options and memory lim
 message-id bytes round-trip with Java, against a broker of each supported line ([9](docs/9-classic-api.md) §8).
 
 In progress, in six parts: the groundwork in the protocol crate, core and the testkit, in three; the classic crate on a
-topic that isn't partitioned; partitioned topics; and the checks against real brokers. The groundwork is in.
-`SegmentProducer` writes Java v4's entries for the classic producer: a lone message as a plain entry, and no entry
-stamped with its bucket range. The protocol crate hashes keys with `JavaStringHash` too, which the routing vectors check
-against Java v4's own router. Core's local client looks up a topic's partition count, which the simulated broker serves.
-The compression type, the access modes and the client's options are core's, and `apache-pulsar` re-exports them, so its
-public API is unchanged. The protocol crate has the classic producer's state machine, `ClassicProducer`: a
-`SegmentProducer` run as Java v4's `ProducerImpl` runs, whose create waits for its registration, which a fence or a
-terminated topic ends, and which, once created, registers again through the broker's refusals; it compresses payloads
-over 4 KiB only. It and the scalable producer are both a `Machine`, which the producer task, now core's, runs for either
-API. The handle each API's producer holds on its task is core's too: it starts the task, and passes it the application's
-sends, under the memory limit, its flushes and its close. The testkit's world answers partition counts, and is served
-over a loopback socket for the API crates' tests.
+topic that isn't partitioned; partitioned topics; and the checks against real brokers. The groundwork is in, and so is
+the classic crate on a topic that isn't partitioned. `SegmentProducer` writes Java v4's entries for the classic
+producer: a lone message as a plain entry, and no entry stamped with its bucket range. The protocol crate hashes keys
+with `JavaStringHash` too, which the routing vectors check against Java v4's own router. Core's local client looks up a
+topic's partition count, which the simulated broker serves. The compression type, the access modes and the client's
+options are core's, and `apache-pulsar` re-exports them, so its public API is unchanged. The protocol crate has the
+classic producer's state machine, `ClassicProducer`: a `SegmentProducer` run as Java v4's `ProducerImpl` runs, whose
+create waits for its registration, which a fence or a terminated topic ends, and which, once created, registers again
+through the broker's refusals; it compresses payloads over 4 KiB only. It and the scalable producer are both a
+`Machine`, which the producer task, now core's, runs for either API. The handle each API's producer holds on its task is
+core's too: it starts the task, and passes it the application's sends, under the memory limit, its flushes and its
+close. The testkit's world answers partition counts, and is served over a loopback socket for the API crates' tests.
+`apache-pulsar-classic`, which the first release publishes too, has the client, with Java v4's settings, in the
+thread-safe, local and blocking APIs; the producer, with Java v4's builder and defaults; and `MessageId`, Java's v4 id,
+whose bytes are Java's. A producer on a partitioned topic fails to create until the next part.
 
 ### 3. Consumer
 

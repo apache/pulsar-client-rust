@@ -39,6 +39,8 @@ use crate::producer::task::{Request, Task, Updates};
 pub struct Handle<Id> {
     requests: mpsc::UnboundedSender<Request<Id>>,
     last_sequence: Arc<AtomicI64>,
+    /// The name the broker confirmed.
+    name: Option<String>,
     memory: Arc<MemoryLimit>,
     block_if_queue_full: bool,
 }
@@ -72,8 +74,13 @@ impl<Id> Handle<Id> {
             let _ = closer.unbounded_send(Request::Close { reply: None });
         };
         client.adopt(close, task.run())?;
-        is_created.await.map_err(producer_closed)??;
-        Ok(Self { requests, last_sequence, memory: client.memory().clone(), block_if_queue_full })
+        let name = is_created.await.map_err(producer_closed)??;
+        Ok(Self { requests, last_sequence, name, memory: client.memory().clone(), block_if_queue_full })
+    }
+
+    /// The producer's name, as the broker confirmed it: the one given, or one the broker picked.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// The highest sequence id the brokers confirmed so far, or the initial one; -1 before any.

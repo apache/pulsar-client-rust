@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The sans-IO protocol core of `apache-pulsar`.
+//! The sans-IO protocol core of `apache-pulsar` and `apache-pulsar-classic`.
 //!
-//! This crate is an implementation detail of `apache-pulsar`. Its API is not stable: `apache-pulsar` depends
-//! on an exact version of it.
+//! This crate is an implementation detail of `apache-pulsar` and `apache-pulsar-classic`. Its API is not stable: both
+//! depend on an exact version of it.
 
 pub mod assignment;
 pub mod backoff;

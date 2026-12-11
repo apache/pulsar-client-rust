@@ -375,10 +375,12 @@ impl World {
         self.topics.insert(topic.to_string(), topic_state);
     }
 
-    /// Creates a synthetic layout over a `persistent://` topic: one legacy segment per partition, or one for a
-    /// non-partitioned topic (`partitions == 0`).
+    /// Creates a synthetic layout over a `persistent://` or `non-persistent://` topic: one legacy segment per
+    /// partition, or one for a non-partitioned topic (`partitions == 0`). As a broker keeps no ledger for a
+    /// non-persistent topic, it acknowledges the topic's messages as `0:0`; the world stores them all the same, for
+    /// tests to read.
     pub fn create_legacy_topic(&mut self, topic: &str, partitions: u32) {
-        assert!(topic.starts_with("persistent://"), "bad topic {topic}");
+        assert!(topic.starts_with("persistent://") || topic.starts_with("non-persistent://"), "bad topic {topic}");
         let mut topic_state =
             Topic { epoch: 0, segments: BTreeMap::new(), next_segment: 0, migrated: None, schemas: Vec::new() };
         let names: Vec<String> = match partitions {
@@ -1154,7 +1156,9 @@ impl World {
             (u64::MAX, u64::MAX) // -1, -1: how the broker acknowledges a duplicate
         } else {
             seg.last_sequence.insert(name, highest as i64);
-            self.store(&topic, segment, send.sequence_id, metadata, section.payload.clone())
+            let stored = self.store(&topic, segment, send.sequence_id, metadata, section.payload.clone());
+            // A non-persistent topic has no ledger: the broker acknowledges its messages as 0:0.
+            if topic.starts_with("non-persistent://") { (0, 0) } else { stored }
         };
         let receipt = CommandSendReceipt {
             producer_id: send.producer_id,

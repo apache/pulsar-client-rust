@@ -1,0 +1,445 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Classic producers over real loopback sockets, against the simulated world of `apache-pulsar-testkit`, in the
+//! three APIs.
+//!
+//! The classic producer's decisions are tested deterministically in the protocol crate, and its task in
+//! `apache-pulsar`'s tests; these tests check what this crate adds: the builders and their defaults, topic names,
+//! ids, the three client models, and the producer on a topic that isn't partitioned, end to end.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use apache_pulsar_protocol::proto;
+use apache_pulsar_protocol::proto::base_command::Type;
+use apache_pulsar_testkit::scalable::World;
+use apache_pulsar_testkit::server::WorldServer;
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesOrdered, StreamExt};
+
+use crate::{CompressionType, ErrorKind, ProducerAccessMode, PulsarClient, Schema, Token, blocking, local};
+
+const TOPIC: &str = "persistent://acme/sales/orders";
+const PARTITIONED: &str = "persistent://acme/sales/partitioned";
+
+/// A world with [`TOPIC`], which isn't partitioned, and [`PARTITIONED`], which has three partitions.
+fn world() -> World {
+    let mut world = World::default();
+    world.create_legacy_topic(TOPIC, 0);
+    world.create_legacy_topic(PARTITIONED, 3);
+    world
+}
+
+fn run<F: Future>(f: F) -> F::Output {
+    compio::runtime::Runtime::new().unwrap().block_on(f)
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting until {what}");
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn local_client(server: &WorldServer) -> local::PulsarClient {
+    local::PulsarClient::builder()
+        .service_url(server.url())
+        .operation_timeout(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap()
+}
+
+/// The values stored on [`TOPIC`], in order.
+fn stored_values(server: &WorldServer) -> Vec<String> {
+    let messages = server.world.borrow().messages(TOPIC);
+    messages.iter().map(|m| String::from_utf8(m.payload.to_vec()).unwrap()).collect()
+}
+
+/// Runs `test` on a thread of its own, while this thread's runtime serves `server`'s world, for the APIs that block
+/// or run their own loops.
+fn on_another_thread<R: Send>(rt: &compio::runtime::Runtime, test: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(test);
+        rt.block_on(async {
+            while !handle.is_finished() {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        handle.join().unwrap()
+    })
+}
+
+#[test]
+fn a_lone_message_is_an_entry_of_its_own() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        assert!(format!("{client:?}").starts_with("local::PulsarClient"));
+        let producer = client.new_producer(Schema::string()).topic("acme/sales/orders").create().await.unwrap();
+        assert_eq!(producer.topic(), TOPIC);
+        // The broker picked the name.
+        assert!(producer.producer_name().starts_with("sim-"), "{}", producer.producer_name());
+        let id = producer.send("a".to_string()).await.unwrap();
+        // Batching is on, but a message alone in its batch is a plain entry, as Java v4 writes it: its id has no
+        // batch index, and the topic no partition.
+        assert_eq!((id.0.partition, id.0.batch_index), (-1, -1));
+        {
+            let world = server.world.borrow();
+            let stored = world.stored(TOPIC);
+            assert_eq!(stored.len(), 1);
+            assert_eq!((stored[0].ledger_id as i64, stored[0].entry_id as i64), (id.0.ledger_id, id.0.entry_id));
+            assert_eq!(&stored[0].value[..], b"a");
+            assert_eq!(stored[0].metadata.num_messages_in_batch, None);
+            assert_eq!(id.to_string(), format!("{}:{}:-1", stored[0].ledger_id, stored[0].entry_id));
+            // The migration bridge marks its producers; a classic producer isn't one of them.
+            let registration = &world.received(Type::PRODUCER)[0].producer;
+            assert!(registration.metadata.iter().all(|kv| kv.key != "__pulsar.v5.managed"));
+        }
+        producer.close().await.unwrap();
+        assert_eq!(producer.send("b".to_string()).await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn messages_sent_together_share_a_batch() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        let (a, b) = futures_util::future::join(producer.send("a".into()), producer.send("b".into())).await;
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((a.0.ledger_id, a.0.entry_id), (b.0.ledger_id, b.0.entry_id));
+        assert_eq!((a.0.batch_index, b.0.batch_index), (0, 1));
+        assert!(a < b);
+        assert_eq!(b.to_string(), format!("{}:{}:-1:1", b.0.ledger_id, b.0.entry_id));
+        assert_eq!(server.world.borrow().stored(TOPIC)[0].metadata.num_messages_in_batch, Some(2));
+        producer.new_message().value("c".to_string()).send().now_or_never();
+        producer.flush().await.unwrap();
+        assert_eq!(stored_values(&server), ["a", "b", "c"]);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_non_persistent_topic_takes_messages_too() {
+    const NON_PERSISTENT: &str = "non-persistent://acme/sales/clicks";
+    run(async {
+        let mut world = world();
+        world.create_legacy_topic(NON_PERSISTENT, 0);
+        let server = WorldServer::start(world).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(NON_PERSISTENT).create().await.unwrap();
+        assert_eq!(producer.topic(), NON_PERSISTENT);
+        // The broker keeps no ledger for a non-persistent topic: it acknowledges every entry as 0:0.
+        assert_eq!(producer.send("a".into()).await.unwrap().to_string(), "0:0:-1");
+        let (b, c) = futures_util::future::join(producer.send("b".into()), producer.send("c".into())).await;
+        assert_eq!([b.unwrap().to_string(), c.unwrap().to_string()], ["0:0:-1:0", "0:0:-1:1"]);
+        let messages = server.world.borrow().messages(NON_PERSISTENT);
+        let values: Vec<_> = messages.iter().map(|m| String::from_utf8(m.payload.to_vec()).unwrap()).collect();
+        assert_eq!(values, ["a", "b", "c"]);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn the_builders_settings_reach_the_broker() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let builder = client
+            .new_producer(Schema::string())
+            .topic(TOPIC)
+            .producer_name("fields")
+            .access_mode(ProducerAccessMode::Exclusive)
+            .send_timeout(Duration::from_secs(5))
+            .block_if_queue_full(true)
+            .initial_sequence_id(41)
+            .property("team", "orders")
+            .batching_max_publish_delay(Duration::from_millis(2))
+            .batching_max_messages(10)
+            .batching_max_bytes(1 << 20);
+        assert!(format!("{builder:?}").contains("fields"));
+        let producer = builder.create().await.unwrap();
+        assert_eq!(producer.producer_name(), "fields");
+        assert_eq!(producer.last_sequence_id(), 41);
+        assert!(format!("{producer:?}").contains(TOPIC));
+        let event_time = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+        let message = producer
+            .new_message()
+            .key("k")
+            .value("v".to_string())
+            .property("a", "1")
+            .event_time(event_time)
+            .sequence_id(100)
+            .deliver_at(UNIX_EPOCH + Duration::from_millis(1_900_000_000_000))
+            .replication_clusters(["east", "west"]);
+        assert!(format!("{message:?}").contains("\"k\""));
+        message.send().await.unwrap();
+        let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        producer.new_message().value("later".to_string()).deliver_after(Duration::from_secs(60)).send().await.unwrap();
+        {
+            let world = server.world.borrow();
+            let stored = world.stored(TOPIC);
+            // A message with a delivery time is an entry of its own: its fields are the entry's.
+            let first = &stored[0].metadata;
+            assert_eq!((first.sequence_id, first.partition_key.as_deref()), (100, Some("k")));
+            assert_eq!(first.event_time, Some(1_700_000_000_123));
+            assert!(first.properties.iter().any(|p| p.key == "a" && p.value == "1"));
+            assert_eq!(first.deliver_at_time, Some(1_900_000_000_000));
+            assert_eq!(first.replicate_to, ["east", "west"]);
+            assert_eq!(first.producer_name, "fields");
+            // The application's id doesn't move the counter: the next is the one after the initial.
+            assert_eq!(stored[1].metadata.sequence_id, 42);
+            assert!(stored[1].metadata.deliver_at_time.unwrap() >= before + 60_000);
+            let registration = &world.received(Type::PRODUCER)[0].producer;
+            assert_eq!(registration.producer_name.as_deref(), Some("fields"));
+            assert!(registration.metadata.iter().any(|kv| kv.key == "team" && kv.value == "orders"));
+        }
+        // A message needs a value.
+        let none = producer.new_message().key("k").send().await.unwrap_err();
+        assert_eq!(none.kind(), ErrorKind::InvalidConfiguration);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn create_refuses_what_it_cant_produce_to() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let create = |topic: Option<&str>| {
+            let mut builder = client.new_producer(Schema::string());
+            if let Some(topic) = topic {
+                builder = builder.topic(topic);
+            }
+            builder.create()
+        };
+        for topic in [None, Some("topic://acme/sales/orders")] {
+            assert_eq!(create(topic).await.unwrap_err().kind(), ErrorKind::InvalidConfiguration, "{topic:?}");
+        }
+        // Partitioned topics come next.
+        let partitioned = create(Some(PARTITIONED)).await.unwrap_err();
+        assert_eq!(partitioned.kind(), ErrorKind::InvalidConfiguration);
+        assert!(partitioned.to_string().contains("3 partitions"), "{partitioned}");
+        assert_eq!(server.received(Type::PRODUCER), 0);
+        // A schema only consumers decode with.
+        let auto = client.new_producer(Schema::auto_consume()).topic(TOPIC).create().await.unwrap_err();
+        assert_eq!(auto.kind(), ErrorKind::InvalidConfiguration);
+        client.close().await.unwrap();
+        assert_eq!(create(Some(TOPIC)).await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+    });
+}
+
+#[test]
+fn payloads_over_the_threshold_are_compressed() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let producer = client
+            .new_producer(Schema::string())
+            .topic(TOPIC)
+            .enable_batching(false)
+            .compression_type(CompressionType::Lz4)
+            .create()
+            .await
+            .unwrap();
+        // Java v4's threshold: a payload of 4 KiB or less stays as it is.
+        let (at, over) = ("x".repeat(4096), "x".repeat(4097));
+        producer.send(at.clone()).await.unwrap();
+        producer.send(over.clone()).await.unwrap();
+        let lowered = client
+            .new_producer(Schema::string())
+            .topic(TOPIC)
+            .enable_batching(false)
+            .compression_type(CompressionType::Lz4)
+            .compression_min_msg_body_size(0)
+            .create()
+            .await
+            .unwrap();
+        lowered.send("small".into()).await.unwrap();
+        let codecs: Vec<_> = server.world.borrow().stored(TOPIC).iter().map(|s| s.metadata.compression).collect();
+        assert_eq!(codecs, [None, Some(proto::CompressionType::LZ4), Some(proto::CompressionType::LZ4)]);
+        assert_eq!(stored_values(&server), [at, over, "small".into()]);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn at_the_memory_limit_a_send_fails_by_default() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client =
+            local::PulsarClient::builder().service_url(server.url()).memory_limit(4 * 1024).build().await.unwrap();
+        let producer = client.new_producer(Schema::bytes()).topic(TOPIC).create().await.unwrap();
+        producer.send(vec![0; 10]).await.unwrap();
+        server.with(|w| w.hold_receipts = true);
+        // Each message counts its payload plus 1 KiB. A reservation succeeds while usage is at or below the limit:
+        // the fourth goes over it, and the fifth doesn't fit.
+        let mut pending = FuturesOrdered::new();
+        for _ in 0..4 {
+            pending.push_back(producer.send(vec![0; 10]));
+        }
+        assert!(pending.next().now_or_never().is_none(), "the receipts are held");
+        let full = producer.send(vec![0; 10]).await.unwrap_err();
+        assert_eq!(full.kind(), ErrorKind::MemoryBufferFull);
+        server.with(|w| {
+            w.hold_receipts = false;
+            w.release_receipts();
+        });
+        while let Some(result) = pending.next().await {
+            result.unwrap();
+        }
+        wait_until("the memory is released", || client.core().memory().used() == 0).await;
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn an_idle_producer_registers_again_after_its_connection_goes() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        server.with(|w| {
+            for conn in w.open_connections() {
+                w.kill(conn);
+            }
+        });
+        // As Java v4's producer does, whether or not it has messages to send.
+        wait_until("the producer registers again", || server.received(Type::PRODUCER) == 2).await;
+        producer.send("after".into()).await.unwrap();
+        assert_eq!(stored_values(&server), ["after"]);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_terminated_topic_ends_the_producer() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        producer.send("before".into()).await.unwrap();
+        server.with(|w| w.terminate(TOPIC, 0));
+        for _ in 0..2 {
+            let error = producer.send("after".into()).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TopicTerminated);
+        }
+        assert_eq!(stored_values(&server), ["before"]);
+        client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn the_thread_safe_client_creates_on_its_loops() {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (server, url) = rt.block_on(async {
+        let server = WorldServer::start(world()).await;
+        let url = server.url();
+        (server, url)
+    });
+    on_another_thread(&rt, || {
+        futures_executor::block_on(async {
+            let builder = PulsarClient::builder().service_url(url).io_threads(2);
+            let client = builder.build().await.unwrap();
+            assert!(format!("{client:?}").starts_with("PulsarClient"));
+            // A failed create gives its loop back.
+            let failed = client.new_producer(Schema::string()).topic(PARTITIONED).create().await.unwrap_err();
+            assert_eq!(failed.kind(), ErrorKind::InvalidConfiguration);
+            assert_eq!(client.core.loads(), [0, 0]);
+            let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+            assert_eq!(client.core.loads().iter().sum::<usize>(), 1);
+            // Producers are Send + Sync: send from another thread.
+            std::thread::scope(|threads| {
+                threads.spawn(|| futures_executor::block_on(producer.send("from a thread".into())).unwrap());
+            });
+            drop(producer);
+            assert_eq!(client.core.loads(), [0, 0]);
+            client.close().await.unwrap();
+            let closed = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap_err();
+            assert_eq!(closed.kind(), ErrorKind::AlreadyClosed);
+        })
+    });
+    assert_eq!(rt.block_on(async { stored_values(&server) }), ["from a thread"]);
+}
+
+#[test]
+fn the_blocking_api_sends_and_flushes() {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (server, url) = rt.block_on(async {
+        let server = WorldServer::start(world()).await;
+        let url = server.url();
+        (server, url)
+    });
+    on_another_thread(&rt, || {
+        let client = blocking::PulsarClient::builder().service_url(url).io_threads(1).build().unwrap();
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).producer_name("blocking").create().unwrap();
+        assert_eq!((producer.topic(), producer.producer_name()), (TOPIC, "blocking"));
+        assert!(format!("{:?}", producer.clone()).contains("blocking"));
+        // Each blocking send goes out at once.
+        let first = producer.send("a".into()).unwrap();
+        assert_eq!(first.0.batch_index, -1);
+        let message = producer
+            .new_message()
+            .value("b".into())
+            .key("k")
+            .property("p", "1")
+            .event_time(SystemTime::now())
+            .sequence_id(100)
+            .deliver_at(SystemTime::now());
+        assert!(format!("{message:?}").contains("\"k\""));
+        message.send().unwrap();
+        producer.new_message().value("c".into()).deliver_after(Duration::from_millis(1)).send().unwrap();
+        producer.new_message().value("d".into()).replication_clusters(["here"]).send().unwrap();
+        producer.flush().unwrap();
+        assert_eq!(producer.last_sequence_id(), 100);
+        producer.close().unwrap();
+        client.close().unwrap();
+        let failed = blocking::PulsarClient::builder().service_url("pulsar://localhost:6650").io_threads(0).build();
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::InvalidConfiguration);
+    });
+    assert_eq!(rt.block_on(async { stored_values(&server) }), ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn the_client_builder_takes_java_v4s_settings() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let builder = local::PulsarClient::builder()
+            .service_url(server.url())
+            .authentication(Token::new("secret"))
+            .operation_timeout(Duration::from_secs(5))
+            .connection_timeout(Duration::from_secs(2))
+            .keep_alive_interval(Duration::from_secs(10))
+            .memory_limit(1 << 20)
+            // Read for a `pulsar+ssl://` URL only.
+            .tls_trust_certs_file_path("/no/such/file.pem")
+            .allow_tls_insecure_connection(true)
+            .enable_tls_hostname_verification(false);
+        let printed = format!("{builder:?}");
+        assert!(printed.contains("token") && !printed.contains("secret"), "{printed}");
+        let client = builder.build().await.unwrap();
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        producer.send("authenticated".into()).await.unwrap();
+        client.close().await.unwrap();
+        let missing = local::PulsarClient::builder().build().await.unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::InvalidConfiguration);
+    });
+}

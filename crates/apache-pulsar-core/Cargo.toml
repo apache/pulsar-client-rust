@@ -17,7 +17,7 @@
 
 [package]
 name = "apache-pulsar-core"
-description = "Internal engine of the apache-pulsar crate: event loops, connections, authentication, schemas and errors. Not a stable API."
+description = "Internal engine of the apache-pulsar and apache-pulsar-classic crates: event loops, connections, authentication, schemas and errors. Not a stable API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -62,7 +62,7 @@ buffa-types = { version = "=0.9.2", features = ["reflect"] }
 prost-types = "0.14"
 serde = { version = "1", features = ["derive"] }
 
-# The schemas, each behind a feature, all on by default: `apache-pulsar` forwards a feature for each
+# The schemas, each behind a feature, all on by default: the API crates forward a feature for each
 # (docs/7-api.md §8). Both JSON and Avro describe their records in Avro, as Java's do.
 [features]
 default = ["json", "avro", "protobuf", "prost"]

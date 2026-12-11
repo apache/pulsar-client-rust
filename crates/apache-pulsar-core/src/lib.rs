@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The engine of `apache-pulsar`, which the classic API will share (docs/9-classic-api.md §3): the event loops and
-//! their local clients, the links of producers and consumers to their brokers, the task that runs each producer and the
+//! The engine of `apache-pulsar`, which the classic API shares (docs/9-classic-api.md §3): the event loops and their
+//! local clients, the links of producers and consumers to their brokers, the task that runs each producer and the
 //! handle on it, the connections and their pool, authentication, schemas, errors, the client's options and memory
 //! limit, and the producers' access modes and codecs.
 //!
-//! This crate is an implementation detail of `apache-pulsar`. Its API is not stable: `apache-pulsar` depends on an
-//! exact version of it.
+//! This crate is an implementation detail of `apache-pulsar` and `apache-pulsar-classic`. Its API is not stable: both
+//! depend on an exact version of it.
 
 pub mod auth;
 pub mod client;

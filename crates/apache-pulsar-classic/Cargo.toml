@@ -1,0 +1,54 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+[package]
+name = "apache-pulsar-classic"
+description = "Apache Pulsar client for regular topics, with the API of Java's v4 client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["pulsar", "messaging", "pubsub", "streaming", "queue"]
+categories = ["network-programming", "asynchronous"]
+
+[lints]
+workspace = true
+
+[dependencies]
+apache-pulsar-core.workspace = true
+apache-pulsar-protocol.workspace = true
+futures-executor = "0.3"
+futures-util = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+apache-pulsar-testkit = { path = "../apache-pulsar-testkit" }
+compio = { workspace = true, features = ["runtime", "time"] }
+
+# The compression codecs and the schemas, each behind a feature, all on by default, as in `apache-pulsar`.
+[features]
+default = ["lz4", "zlib", "snappy", "zstd", "json", "avro", "protobuf", "prost"]
+lz4 = ["apache-pulsar-protocol/lz4"]
+zlib = ["apache-pulsar-protocol/zlib"]
+snappy = ["apache-pulsar-protocol/snappy"]
+zstd = ["apache-pulsar-protocol/zstd"]
+json = ["apache-pulsar-core/json"]
+avro = ["apache-pulsar-core/avro"]
+protobuf = ["apache-pulsar-core/protobuf"]
+prost = ["protobuf", "apache-pulsar-core/prost"]

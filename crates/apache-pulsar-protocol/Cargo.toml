@@ -17,7 +17,7 @@
 
 [package]
 name = "apache-pulsar-protocol"
-description = "Internal sans-IO protocol core of the apache-pulsar crate. Not a stable API."
+description = "Internal sans-IO protocol core of the apache-pulsar and apache-pulsar-classic crates. Not a stable API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
