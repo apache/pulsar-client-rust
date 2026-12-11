@@ -33,9 +33,9 @@ use buffa::Message as _;
 use buffa_descriptor::generated::descriptor::{FileDescriptorProto, FileDescriptorSet};
 
 use crate::env::{self, Env};
-use crate::{run, token_client, unique};
+use crate::{Test, run, token_client, unique};
 
-pub const TESTS: &[(&str, fn(&Env))] = &[
+pub const TESTS: &[Test] = &[
     ("a_schema_of_another_type_is_refused", a_schema_of_another_type_is_refused),
     ("the_first_consumer_of_a_new_topic_registers_its_schema", the_first_consumer_of_a_new_topic_registers_its_schema),
     (

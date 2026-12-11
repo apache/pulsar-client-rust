@@ -32,11 +32,11 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 
 use super::{
-    Env, SUB, by_key, checkpoint_member, drain, keyed, proxy_client, publish_keyed, queue_consumer, read, receive_all,
-    run, sorted_values, stats, stream_all, stream_consumer, unique, wait_for,
+    Env, SUB, Test, by_key, checkpoint_member, drain, keyed, proxy_client, publish_keyed, queue_consumer, read,
+    receive_all, run, sorted_values, stats, stream_all, stream_consumer, unique, wait_for,
 };
 
-pub(super) const TESTS: &[(&str, fn(&Env))] = &[
+pub(super) const TESTS: &[Test] = &[
     ("v4_and_rust_clients_share_a_regular_topic", v4_and_rust_clients_share_a_regular_topic),
     ("v4_and_rust_consumers_share_a_subscription", v4_and_rust_consumers_share_a_subscription),
     ("rust_clients_on_a_regular_topic_are_marked_v5_managed", rust_clients_on_a_regular_topic_are_marked_v5_managed),
@@ -50,7 +50,7 @@ pub(super) const TESTS: &[(&str, fn(&Env))] = &[
 ];
 
 /// What a broker should do and 5.0.1 doesn't: run with `--ignored`.
-pub(super) const IGNORED: &[(&str, fn(&Env))] =
+pub(super) const IGNORED: &[Test] =
     &[("a_stream_consumer_reads_a_regular_topic", a_stream_consumer_reads_a_regular_topic)];
 
 /// A regular topic of its own, with `partitions` partitions, or none. Returns its `persistent://` name, and the

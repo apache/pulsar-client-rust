@@ -31,13 +31,13 @@ use futures_util::stream::FuturesOrdered;
 use futures_util::{FutureExt, StreamExt};
 
 use super::{
-    Env, a_checkpoint_round_trips_with_java_across_layout_changes, a_partitioned_topic_routes_like_v4,
+    Env, Test, a_checkpoint_round_trips_with_java_across_layout_changes, a_partitioned_topic_routes_like_v4,
     a_split_during_consumption_loses_no_message, env, keys_keep_their_order_across_a_split, proxy_client, run, stats,
     stream_backlog, stream_consumer, token_client, unique, wait_for,
 };
 
 /// The cases that run beside the other tests.
-pub(super) const TESTS: &[(&str, fn(&Env))] = &[
+pub(super) const TESTS: &[Test] = &[
     ("conformance::routing_across_clients", routing_across_clients),
     ("conformance::legacy_routing", a_partitioned_topic_routes_like_v4),
     ("conformance::split_during_produce", keys_keep_their_order_across_a_split),
@@ -52,8 +52,7 @@ pub(super) const TESTS: &[(&str, fn(&Env))] = &[
 ];
 
 /// The cases that take the broker down: they run once the others are done, one at a time.
-pub(super) const EXCLUSIVE: &[(&str, fn(&Env))] =
-    &[("conformance::failover_by_broker_restart", failover_by_broker_restart)];
+pub(super) const EXCLUSIVE: &[Test] = &[("conformance::failover_by_broker_restart", failover_by_broker_restart)];
 
 /// `routing-across-clients`: on a layout of segments of unequal ranges, the Java client and this one send each key to
 /// the same segment, the one whose range holds the key's hash.
