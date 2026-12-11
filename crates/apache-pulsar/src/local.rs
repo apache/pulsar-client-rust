@@ -22,6 +22,7 @@
 
 use std::future::Future;
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::Arc;
 
 use apache_pulsar_core::local::LocalClient;
@@ -33,6 +34,7 @@ use crate::conn::ConnHandle;
 #[cfg(doc)]
 use crate::error::ErrorKind;
 use crate::error::Result;
+#[cfg(test)]
 use crate::memory::MemoryLimit;
 #[cfg(test)]
 use crate::pool::Pool;
@@ -121,6 +123,7 @@ impl PulsarClient {
         self.core.adopt(close, task)
     }
 
+    #[cfg(test)]
     pub(crate) fn memory(&self) -> &Arc<MemoryLimit> {
         self.core.memory()
     }

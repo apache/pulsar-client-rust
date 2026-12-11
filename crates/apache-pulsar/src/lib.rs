@@ -34,9 +34,9 @@ mod watch;
 
 // The engine's modules, shared with the classic API, from `apache-pulsar-core` (docs/9-classic-api.md §3).
 pub use apache_pulsar_core::auth;
-use apache_pulsar_core::{conn, error, memory, schema};
+use apache_pulsar_core::{conn, error, schema};
 #[cfg(test)]
-use apache_pulsar_core::{net, pool};
+use apache_pulsar_core::{memory, net, pool};
 
 // Shown as re-exports of `auth`, as they were before it moved to core.
 #[doc(no_inline)]

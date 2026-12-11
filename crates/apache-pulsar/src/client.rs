@@ -22,7 +22,6 @@
 //! executor.
 
 use std::future::Future;
-use std::sync::Arc;
 
 use apache_pulsar_core::client::Client;
 pub(crate) use apache_pulsar_core::client::{LoopSlot, LoopStarter};
@@ -34,7 +33,6 @@ use crate::consumer::{CheckpointConsumerBuilder, QueueConsumerBuilder, StreamCon
 use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::local;
-use crate::memory::MemoryLimit;
 use crate::producer::ProducerBuilder;
 use crate::schema::Schema;
 
@@ -87,10 +85,6 @@ impl PulsarClient {
     /// The loop for a new producer or consumer: the least loaded, by count. The slot counts it there until dropped.
     pub(crate) fn place(&self) -> (LoopSlot, usize) {
         self.core.place()
-    }
-
-    pub(crate) fn memory(&self) -> &Arc<MemoryLimit> {
-        self.core.memory()
     }
 
     pub(crate) fn operation_timeout(&self) -> std::time::Duration {

@@ -35,7 +35,6 @@ use futures_util::stream::FuturesUnordered;
 use crate::config::ClientConfig;
 use crate::error::{Error, ErrorKind, Result};
 use crate::local::LocalClient;
-use crate::memory::MemoryLimit;
 
 type Job = Box<dyn FnOnce(LocalClient) -> LocalBoxFuture<'static, ()> + Send>;
 
@@ -74,7 +73,6 @@ struct Inner {
     loops: Vec<Loop>,
     closed: AtomicBool,
     threads: Mutex<Vec<thread::JoinHandle<()>>>,
-    memory: Arc<MemoryLimit>,
     operation_timeout: std::time::Duration,
 }
 
@@ -113,7 +111,6 @@ impl Client {
                 loops: handles,
                 closed: AtomicBool::new(false),
                 threads: Mutex::new(threads),
-                memory: config_for_client.memory.clone(),
                 operation_timeout: config_for_client.operation_timeout,
             }),
         };
@@ -157,10 +154,6 @@ impl Client {
         let index = loads.enumerate().min_by_key(|(_, load)| *load).map(|(i, _)| i).unwrap_or(0);
         self.inner.loops[index].load.fetch_add(1, Ordering::Relaxed);
         (LoopSlot { client: self.clone(), index }, index)
-    }
-
-    pub fn memory(&self) -> &Arc<MemoryLimit> {
-        &self.inner.memory
     }
 
     pub fn operation_timeout(&self) -> std::time::Duration {

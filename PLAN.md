@@ -288,7 +288,7 @@ authentication and TLS, schemas, errors, and the client's options and memory lim
 **Checks:** a Java v4 consumer reads what Rust produces, keys land on the partitions Java's producer picks, and
 message-id bytes round-trip with Java, against a broker of each supported line ([9](docs/9-classic-api.md) §8).
 
-In progress, in five parts: the groundwork in the protocol crate, core and the testkit, in two; the classic crate on a
+In progress, in six parts: the groundwork in the protocol crate, core and the testkit, in three; the classic crate on a
 topic that isn't partitioned; partitioned topics; and the checks against real brokers. The groundwork is in.
 `SegmentProducer` writes Java v4's entries for the classic producer: a lone message as a plain entry, and no entry
 stamped with its bucket range. The protocol crate hashes keys with `JavaStringHash` too, which the routing vectors check
@@ -298,7 +298,9 @@ public API is unchanged. The protocol crate has the classic producer's state mac
 `SegmentProducer` run as Java v4's `ProducerImpl` runs, whose create waits for its registration, which a fence or a
 terminated topic ends, and which, once created, registers again through the broker's refusals; it compresses payloads
 over 4 KiB only. It and the scalable producer are both a `Machine`, which the producer task, now core's, runs for either
-API. The testkit's world answers partition counts, and is served over a loopback socket for the API crates' tests.
+API. The handle each API's producer holds on its task is core's too: it starts the task, and passes it the application's
+sends, under the memory limit, its flushes and its close. The testkit's world answers partition counts, and is served
+over a loopback socket for the API crates' tests.
 
 ### 3. Consumer
 
