@@ -48,7 +48,7 @@ follow, written the way `apache-pulsar` writes Java V5's ([7](7-api.md)). Propos
 | Consumer on several topics, by list or by pattern | Yes | §6.3. |
 | Reader | Yes | §6.4. |
 | Schemas, authentication, TLS | Yes | `apache-pulsar`'s, shared (§3). |
-| `non-persistent://` topics | Later | Unless the first languages need them (§12, question 4). |
+| `non-persistent://` topics | Yes | Nothing differs on the client's side. The broker keeps no ledger for them: it acknowledges each message as `0:0`. |
 | Dead-letter and retry topics, chunking, end-to-end encryption, transactions | Later | Built once in the shared engine, for both crates ([Plan](../PLAN.md)). |
 | Table views, broker-confirmed acks | Later | |
 | HTTP lookup, an admin client | No | As for `apache-pulsar` ([1](1-scope.md) §5). |
@@ -221,9 +221,11 @@ Proposed: support every Pulsar release line still maintained, and run the integr
 ## 10. Releases
 
 `apache-pulsar-core` is in the release ([RELEASE.md](../RELEASE.md)), as the protocol crate is: in the `cargo publish`
-command, between the protocol crate and `apache-pulsar`, in the CI dry run and the minimum-Rust-version job, and
-pinned by an exact version, which the source archive's script checks. `apache-pulsar-classic` is to join it the same
-way. One source release holds every crate, and RAT checks the license header of every new file.
+command, between the protocol crate and `apache-pulsar`, in the CI dry run and the minimum-Rust-version job, and pinned
+by an exact version, which the source archive's script checks. `apache-pulsar-classic` is in it from the first release,
+with what it covers then (§12, question 3): in the same command, after core, and in the same dry run and job. No crate
+depends on it, so no exact version pins it. One source release holds every crate, and RAT checks the license header of
+every new file.
 
 ## 11. Bindings (later)
 
@@ -236,7 +238,7 @@ bindings share one C ABI or use native bindings such as PyO3 and napi-rs is deci
 1. **Layout.** Decided: the engine, the connections and the loops in `apache-pulsar-core` (§3), not the classic
    crate on `apache-pulsar`.
 2. **Brokers.** Which is the oldest release line the classic crate supports (§8)?
-3. **Timing.** Proposed: after the first release. Moving the engine needn't change `apache-pulsar`'s public API.
+3. **Timing.** Decided: the classic crate is published from the first release, with what it covers by then (§10).
 4. **The first languages.** Which ones wrap the core first? They decide what the first version covers (§2).
 5. **Names.** Decided: `apache-pulsar-classic` and `apache-pulsar-core`. The docs already say "classic"; "v4" would
    tie the name to a version, and "legacy" sounds deprecated.

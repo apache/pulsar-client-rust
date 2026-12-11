@@ -91,7 +91,8 @@ using a classic client until then. The classic-API crate is proposed to support 
 
 ## 5. Non-goals for now
 
-- A classic (v4) public API in `apache-pulsar`. One is planned in a crate of its own ([9](9-classic-api.md)).
+- A classic (v4) public API in `apache-pulsar`. One is being built in a crate of its own, `apache-pulsar-classic`
+  ([9](9-classic-api.md)).
 - Bindings for other languages (§6).
 - An admin REST client, beyond a test-only helper for driving splits and merges ([8](8-quality.md)).
 - Geo-replication of scalable topics, which the spec doesn't cover yet.
@@ -109,8 +110,7 @@ Once the Rust SDK is proven, it can become the core that other language clients 
 - configuration is plain data (structs with public fields, behind builders), which maps onto a C ABI or
   onto bindings like PyO3 and napi-rs;
 - the single-topic segment engine ([5](5-segment-engine.md)) already implements classic producers and
-  consumers on one topic, which the classic crate builds on once the producer's single-topic part is carved out
-  ([9](9-classic-api.md) §7).
+  consumers on one topic, which the classic crate builds on ([9](9-classic-api.md) §7).
 
 ## 7. Open questions
 

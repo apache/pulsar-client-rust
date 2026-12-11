@@ -77,14 +77,15 @@ This gives three things:
 
 | Crate | Contents | Stability |
 |---|---|---|
-| `apache-pulsar` | The producers' and consumers' tasks, the scalable layer, and the public thread-safe, local and blocking APIs. | The only crate with semver promises. |
-| `apache-pulsar-core` | The loops and their local clients, lookups, the tasks' links to their brokers, sockets and TLS streams, the connections and their pool, authentication, schemas, errors, and the client's options and memory limit. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
-| `apache-pulsar-protocol` | Generated protobuf types, framing, and the sans-IO connection and producer/consumer protocol state machines. No I/O, no runtime. | Published because `apache-pulsar` depends on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
+| `apache-pulsar` | The producers' and consumers' tasks, the scalable layer, and the public thread-safe, local and blocking APIs. | One of the two crates with semver promises. |
+| `apache-pulsar-core` | The loops and their local clients, lookups, the tasks' links to their brokers, sockets and TLS streams, the connections and their pool, authentication, schemas, errors, and the client's options and memory limit. | Published because both API crates depend on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
+| `apache-pulsar-protocol` | Generated protobuf types, framing, and the sans-IO connection and producer/consumer protocol state machines. No I/O, no runtime. | Published because both API crates depend on it. Documented as internal, kept at 0.x, and pinned by an exact version. |
+| `apache-pulsar-classic` | The classic (v4) API, for regular topics: so far its producer, on a topic that isn't partitioned. | The other crate with semver promises. |
 | `apache-pulsar-testkit` | The simulated broker and test helpers. | Not published at first. |
 
-Few published crates mean few semver commitments. A classic-API crate is planned, in a crate of its own, and both
-build on `apache-pulsar-core` ([9](9-classic-api.md) §3). Each API's clients are handles on core's, and each keeps
-what it needs on a loop, as `apache-pulsar` does its layout watches, in the loop's local client
+Few published crates mean few semver commitments. The classic API is a crate of its own, `apache-pulsar-classic`, and
+both API crates build on `apache-pulsar-core` ([9](9-classic-api.md) §3). Each API's clients are handles on core's, and
+each keeps what it needs on a loop, as `apache-pulsar` does its layout watches, in the loop's local client
 ([9](9-classic-api.md) §4).
 
 ## 4. Event loops

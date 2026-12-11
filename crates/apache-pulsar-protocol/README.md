@@ -21,10 +21,11 @@ under the License.
 
 The sans-IO protocol core of [`apache-pulsar`](https://crates.io/crates/apache-pulsar), the Rust client of
 [Apache Pulsar](https://pulsar.apache.org) for scalable topics: the Pulsar binary protocol's generated code, framing,
-and the state machines of connections, producers and consumers.
+and the state machines of connections, producers and consumers. The classic API,
+[`apache-pulsar-classic`](https://crates.io/crates/apache-pulsar-classic), shares it.
 
-**Not a stable API.** This crate is an implementation detail of `apache-pulsar`, which depends on an exact version of
-it. Use `apache-pulsar`.
+**Not a stable API.** This crate is an implementation detail of `apache-pulsar` and `apache-pulsar-classic`, which
+depend on an exact version of it. Use one of them.
 
 ## License
 

@@ -174,6 +174,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "apache-pulsar-classic"
+version = "0.1.0"
+dependencies = [
+ "apache-pulsar-core",
+ "apache-pulsar-protocol",
+ "apache-pulsar-testkit",
+ "compio",
+ "futures-executor",
+ "futures-util",
+]
+
+[[package]]
 name = "apache-pulsar-core"
 version = "0.1.0"
 dependencies = [

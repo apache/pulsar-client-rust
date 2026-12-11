@@ -32,12 +32,12 @@ A release is made of:
 | What | Where |
 |---|---|
 | The source release: `apache-pulsar-client-rust-X.Y.Z-src.tar.gz`, its signature `.asc` and its checksum `.sha512` | `pulsar-client-rust-X.Y.Z-candidate-N/` in [dist dev](https://dist.apache.org/repos/dist/dev/pulsar/) during the vote, then `pulsar-client-rust-X.Y.Z/` in [dist release](https://dist.apache.org/repos/dist/release/pulsar/) |
-| The crates `apache-pulsar-protocol`, `apache-pulsar-core` and `apache-pulsar`, published in that order. `apache-pulsar-testkit` isn't published. | [crates.io](https://crates.io/crates/apache-pulsar) |
+| The crates `apache-pulsar-protocol`, `apache-pulsar-core`, then `apache-pulsar` and `apache-pulsar-classic`, published in that order. `apache-pulsar-testkit` isn't published. | [crates.io](https://crates.io/crates/apache-pulsar) |
 | The tags `vX.Y.Z-candidate-N`, then `vX.Y.Z`, on one commit of the branch `branch-X.Y` | This repository |
 | The release notes: what changed, the version of the Scalable Topics client specification the release conforms to, and the optional capabilities it implements ([docs/8-quality.md](docs/8-quality.md) §3) | The [GitHub release](https://github.com/apache/pulsar-client-rust/releases), and the Pulsar website |
 
 Versions follow Cargo's semver: while the major version is 0, a new minor version may break the API and a patch
-version doesn't. The three published crates share the workspace's version, and each requires that exact version of
+version doesn't. The four published crates share the workspace's version, and each requires that exact version of
 the ones it builds on.
 
 ## Before you start
@@ -123,8 +123,9 @@ Subject: [VOTE] Pulsar Client Rust Release X.Y.Z Candidate N
 Hi everyone,
 
 This is the Nth release candidate for Apache Pulsar Client Rust, version X.Y.Z:
-the apache-pulsar crate, and the two crates it builds on, apache-pulsar-core and
-apache-pulsar-protocol.
+the apache-pulsar crate, for scalable topics; the apache-pulsar-classic crate,
+for regular topics, with the API of Java's v4 client; and the two crates they
+build on, apache-pulsar-core and apache-pulsar-protocol.
 
 It conforms to version 1.0 of the Scalable Topics client specification. Its
 README lists the optional capabilities it implements:
@@ -236,7 +237,8 @@ cargo test --locked
 The crates package and build as they will be published, each against the ones packaged with it:
 
 ```bash
-cargo publish --dry-run --locked -p apache-pulsar-protocol -p apache-pulsar-core -p apache-pulsar
+cargo publish --dry-run --locked -p apache-pulsar-protocol -p apache-pulsar-core -p apache-pulsar \
+  -p apache-pulsar-classic
 ```
 
 ## 5. Release the source
@@ -277,13 +279,13 @@ shasum -a 512 -c apache-pulsar-client-rust-$VERSION-src.tar.gz.sha512
 tar -xzf apache-pulsar-client-rust-$VERSION-src.tar.gz
 cd apache-pulsar-client-rust-$VERSION-src
 cargo login
-cargo publish --locked -p apache-pulsar-protocol -p apache-pulsar-core -p apache-pulsar
+cargo publish --locked -p apache-pulsar-protocol -p apache-pulsar-core -p apache-pulsar -p apache-pulsar-classic
 ```
 
 This is the command the voters ran with `--dry-run`. cargo publishes in dependency order, each crate once crates.io
-serves the ones it requires: `apache-pulsar-protocol`, then `apache-pulsar-core`, then `apache-pulsar`. If it stops in
-between, `cargo publish --locked` with the `-p` of each crate left publishes them. docs.rs then builds the
-documentation of all three.
+serves the ones it requires: `apache-pulsar-protocol`, then `apache-pulsar-core`, then `apache-pulsar` and
+`apache-pulsar-classic`. If it stops in between, `cargo publish --locked` with the `-p` of each crate left publishes
+them. docs.rs then builds the documentation of all four.
 
 ## 7. After the first release: crate owners
 
@@ -294,6 +296,7 @@ crates.io:
 cargo owner --add <crates.io login> apache-pulsar-protocol
 cargo owner --add <crates.io login> apache-pulsar-core
 cargo owner --add <crates.io login> apache-pulsar
+cargo owner --add <crates.io login> apache-pulsar-classic
 ```
 
 ## 8. Announce
@@ -322,10 +325,12 @@ subscribers, and cross-datacenter replication.
 
 The Rust client is the apache-pulsar crate, for the scalable topics of
 Pulsar 5.0 and later. It conforms to version 1.0 of the Scalable Topics client
-specification.
+specification. The apache-pulsar-classic crate brings the API of Java's v4
+client to regular topics; the release notes say what it covers.
 
 The crates are on crates.io:
 https://crates.io/crates/apache-pulsar
+https://crates.io/crates/apache-pulsar-classic
 
 For the source release and its signatures, visit:
 https://pulsar.apache.org/download/
