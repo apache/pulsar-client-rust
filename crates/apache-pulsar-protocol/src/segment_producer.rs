@@ -157,6 +157,9 @@ pub enum SendError {
     /// Registering a segment's producer kept failing with errors worth retrying.
     #[error("{0}")]
     Unavailable(String),
+    /// A classic producer's router picked a partition its topic doesn't have.
+    #[error("the message router picked partition {partition}, of {partitions}")]
+    InvalidPartition { partition: u32, partitions: u32 },
 }
 
 /// Why registering a segment's producer or consumer failed, as the driver saw it.
@@ -402,6 +405,13 @@ impl SegmentProducer {
     /// The name the broker confirmed, once it registered the producer: the one given, or one it picked.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Registers under `name`, which the broker confirmed for another producer, before its registration goes out: the
+    /// partitions of a classic producer share their first one's, as Java's `overrideProducerName` has them. Only a name
+    /// the application gave counts as its own (`user_provided_producer_name`).
+    pub fn register_as(&mut self, name: String) {
+        self.name = Some(name);
     }
 
     /// The highest sequence id the broker confirmed, or the initial one.

@@ -17,7 +17,7 @@
 
 //! Routing hashes against vectors generated from the Java client (tools/java-vectors).
 
-use apache_pulsar_protocol::hash::{KeyHash, java_string_hash};
+use apache_pulsar_protocol::hash::{HashingScheme, KeyHash, java_string_hash};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -57,11 +57,15 @@ fn routing_matches_java() {
         assert_eq!(hash.bucket_hash(), case.bucket_hash, "key {:?}: bucket hash", case.key);
         for (n, expected) in vectors.partition_counts.iter().zip(&case.partitions) {
             assert_eq!(hash.partition(*n), *expected, "key {:?}: partition of {n}", case.key);
+            let murmur = HashingScheme::Murmur3_32Hash.partition(&case.key, *n);
+            assert_eq!(murmur, *expected, "key {:?}: Murmur3_32Hash partition of {n}", case.key);
         }
         let java = java_string_hash(&case.key);
         assert_eq!(java, case.java_string_hash, "key {:?}: JavaStringHash", case.key);
         for (n, expected) in vectors.partition_counts.iter().zip(&case.java_string_partitions) {
             assert_eq!(java % n, *expected, "key {:?}: JavaStringHash partition of {n}", case.key);
+            let scheme = HashingScheme::JavaStringHash.partition(&case.key, *n);
+            assert_eq!(scheme, *expected, "key {:?}: JavaStringHash scheme's partition of {n}", case.key);
         }
     }
 }

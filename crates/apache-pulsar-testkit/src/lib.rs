@@ -188,6 +188,19 @@ pub mod reply {
         let kind = Type::PARTITIONED_METADATA_RESPONSE.into();
         BaseCommand { r#type: kind, partitionMetadataResponse: response.into(), ..Default::default() }
     }
+
+    /// The partitioned metadata of a topic, refused with `error`.
+    pub fn partitions_failed(request_id: u64, error: ServerError) -> BaseCommand {
+        let response = CommandPartitionedTopicMetadataResponse {
+            request_id,
+            response: Some(command_partitioned_topic_metadata_response::LookupType::Failed),
+            error: Some(error),
+            message: Some(format!("{error:?}")),
+            ..Default::default()
+        };
+        let kind = Type::PARTITIONED_METADATA_RESPONSE.into();
+        BaseCommand { r#type: kind, partitionMetadataResponse: response.into(), ..Default::default() }
+    }
 }
 
 /// How a simulated broker answers a lookup.

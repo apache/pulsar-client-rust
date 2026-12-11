@@ -19,7 +19,8 @@
 
 use std::time::{Duration, Instant};
 
-use apache_pulsar_protocol::classic_producer::ClassicProducer;
+use apache_pulsar_protocol::classic_producer::{ClassicProducer, Partitioning, Routing};
+use apache_pulsar_protocol::hash::HashingScheme;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::{
     Action, Batching, Machine, OutgoingMessage, ProducerOptions, RegisterError, SendError, SendId,
@@ -362,4 +363,336 @@ fn a_send_error_fails_its_entry_alone() {
     assert_eq!(t.actions(), [Action::Done { send: a, result: Err(failure) }]);
     t.receipt(0, 6, 3);
     assert_eq!(t.actions(), [Action::Done { send: b, result: Ok(id(3, -1, 0)) }]);
+}
+
+const PARTITIONED: &str = "persistent://public/default/p";
+
+fn keyed(value: &'static str, key: &str) -> OutgoingMessage {
+    OutgoingMessage { key: Some(key.into()), ..message(value) }
+}
+
+fn partitioning(partitions: u32, routing: Routing) -> Partitioning {
+    Partitioning { partitions, routing, hashing: HashingScheme::JavaStringHash, update_interval: None }
+}
+
+fn round_robin(start: u32) -> Routing {
+    Routing::RoundRobin { start, switch_frequency: 10 }
+}
+
+/// A router that sends each message to the partition its value's first digit names.
+fn by_digit() -> Routing {
+    Routing::Custom(Box::new(|message, _| u32::from(message.payload[0] - b'0')))
+}
+
+/// The connection of partition `partition`'s producer, as `generation`.
+fn connect(partition: u64, generation: u64) -> Action<EntryId> {
+    Action::Connect { segment: partition, generation, topic: format!("{PARTITIONED}-partition-{partition}") }
+}
+
+/// The partition written to, and its entry's message count, of each entry written among `actions`.
+fn entries(actions: &[Action<EntryId>]) -> Vec<(u64, Option<i32>)> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send { segment, metadata, .. } => Some((*segment, metadata.num_messages_in_batch)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A producer on a partitioned topic, driven by hand.
+struct Parts {
+    producer: ClassicProducer,
+    now: Instant,
+}
+
+impl Parts {
+    fn new(batching: Option<Batching>, partitioning: Partitioning) -> Self {
+        let now = Instant::now();
+        let producer = ClassicProducer::partitioned(options(batching), PARTITIONED.into(), partitioning, now);
+        let mut t = Self { producer, now };
+        assert_eq!(t.actions(), [connect(0, 0)]);
+        t
+    }
+
+    /// Created: the first partition's producer registers, then the others'.
+    fn created(batching: Option<Batching>, partitioning: Partitioning) -> Self {
+        let partitions = u64::from(partitioning.partitions);
+        let mut t = Self::new(batching, partitioning);
+        t.register(0, 0);
+        assert_eq!(t.actions(), (1..partitions).map(|p| connect(p, 0)).collect::<Vec<_>>());
+        for partition in 1..partitions {
+            t.register(partition, 0);
+        }
+        assert_eq!(t.actions(), [Action::Created(Ok(()))]);
+        t
+    }
+
+    /// Partition `partition`'s producer registers as `generation`, as producer `7 + partition`; its broker had stored
+    /// up to sequence id 4.
+    fn register(&mut self, partition: u64, generation: u64) {
+        let success = CommandProducerSuccess {
+            producer_name: "standalone-0-1".into(),
+            last_sequence_id: Some(4),
+            ..Default::default()
+        };
+        self.producer.on_registered(partition, generation, 7 + partition, &success, usize::MAX, self.now);
+    }
+
+    fn actions(&mut self) -> Vec<Action<EntryId>> {
+        std::iter::from_fn(|| self.producer.poll_action()).collect()
+    }
+
+    /// The partition a message sent at `publish_time` is written to.
+    fn route(&mut self, message: OutgoingMessage, publish_time: u64) -> u64 {
+        self.producer.send(message, publish_time, self.now).unwrap();
+        let written = entries(&self.actions());
+        assert_eq!(written.len(), 1, "{written:?}");
+        written[0].0
+    }
+
+    fn receipt(&mut self, partition: u64, generation: u64, sequence_id: u64, entry: u64) {
+        let receipt = CommandSendReceipt {
+            sequence_id,
+            message_id: MessageIdData { ledgerId: 1, entryId: entry, ..Default::default() }.into(),
+            ..Default::default()
+        };
+        self.producer.on_receipt(partition, generation, &receipt, self.now);
+    }
+
+    /// Partition `partition`'s producer loses its connection, and connects again after its backoff, as `generation`.
+    fn reconnect(&mut self, partition: u64, generation: u64) {
+        self.producer.on_disconnected(partition, generation - 1, self.now);
+        self.now = self.producer.poll_timeout().expect("a backoff");
+        self.producer.handle_timeout(self.now);
+        assert_eq!(self.actions(), [connect(partition, generation)]);
+    }
+
+    /// Lets the update interval pass: the partition count is to be looked up.
+    fn lookup_due(&mut self) {
+        self.now = self.producer.poll_timeout().expect("a lookup");
+        self.producer.handle_timeout(self.now);
+        assert_eq!(self.producer.poll_partition_lookup().as_deref(), Some(PARTITIONED));
+    }
+}
+
+/// On a partitioned topic, the first partition's producer registers, then the others', under the name the broker
+/// confirmed for the first, as Java's do; create completes once all have, and sends fail until then, as in Java.
+#[test]
+fn partitions_register_under_the_first_ones_name() {
+    let mut t = Parts::new(None, partitioning(3, round_robin(0)));
+    assert_eq!(t.producer.topic(), PARTITIONED);
+    let first = t.producer.register_command(0, 7).unwrap();
+    let first = first.producer.as_option().unwrap();
+    assert_eq!((first.topic.as_str(), first.producer_name.as_deref()), (&*format!("{PARTITIONED}-partition-0"), None));
+    let unavailable = SendError::Unavailable("the producer is not created yet".into());
+    assert_eq!(t.producer.send(message("a"), 0, t.now), Err(unavailable));
+    t.register(0, 0);
+    assert_eq!(t.actions(), [connect(1, 0), connect(2, 0)]);
+    let second = t.producer.register_command(1, 8).unwrap();
+    let second = second.producer.as_option().unwrap();
+    // The name is the first one's, not the application's.
+    assert_eq!(
+        (second.producer_name.as_deref(), second.user_provided_producer_name),
+        (Some("standalone-0-1"), Some(false))
+    );
+    t.register(1, 0);
+    assert!(t.actions().is_empty());
+    // Each partition counts its sequence ids: the producer's last is the highest.
+    let success = CommandProducerSuccess {
+        producer_name: "standalone-0-1".into(),
+        last_sequence_id: Some(9),
+        ..Default::default()
+    };
+    t.producer.on_registered(2, 0, 9, &success, usize::MAX, t.now);
+    assert_eq!(t.actions(), [Action::Created(Ok(()))]);
+    assert_eq!((t.producer.producer_name(), t.producer.last_sequence_id()), (Some("standalone-0-1"), 9));
+    // Without an update interval, nothing is looked up.
+    assert_eq!(t.producer.poll_timeout(), None);
+}
+
+/// A partition whose producer the broker refuses fails create, as in Java: the producers on the others close.
+#[test]
+fn a_partition_refused_fails_create() {
+    let mut t = Parts::new(None, partitioning(3, round_robin(0)));
+    t.register(0, 0);
+    t.actions();
+    let (refused, failure) = refusal(ServerError::ProducerBusy);
+    t.producer.on_register_failed(1, 0, refused, t.now);
+    assert_eq!(t.actions(), [Action::Created(Err(failure)), Action::CloseProducer { segment: 0, generation: 0 }]);
+    // A registration that completes after is closed unused.
+    t.register(2, 0);
+    assert_eq!(t.actions(), [Action::CloseProducer { segment: 2, generation: 0 }]);
+    t.producer.on_producer_closed(0, 0, t.now);
+    t.producer.on_producer_closed(2, 0, t.now);
+    assert_eq!(t.actions(), [Action::Closed]);
+}
+
+/// A message with a key goes to its key's partition, by the hashing scheme, whatever the routing mode.
+#[test]
+fn a_key_picks_its_partition() {
+    for hashing in [HashingScheme::JavaStringHash, HashingScheme::Murmur3_32Hash] {
+        for routing in [round_robin(1), Routing::Single { partition: 2 }] {
+            let mut t = Parts::created(None, Partitioning { hashing, ..partitioning(5, routing) });
+            for key in ["a", "key-1", "order-42", "über"] {
+                assert_eq!(t.route(keyed("v", key), 0), u64::from(hashing.partition(key, 5)), "{hashing:?} {key}");
+            }
+        }
+    }
+}
+
+/// Without batching, round robin sends each message without a key to the next partition, from the one it starts
+/// at.
+#[test]
+fn round_robin_takes_each_partition_in_turn() {
+    let mut t = Parts::created(None, partitioning(3, round_robin(1)));
+    assert_eq!([0; 4].map(|_| t.route(message("v"), 0)), [1, 2, 0, 1]);
+}
+
+/// With batching, round robin keeps to a partition for `switch_frequency` batching delays of the publish time, so
+/// that batches fill, as Java's does.
+#[test]
+fn round_robin_with_batching_switches_partitions_on_the_clock() {
+    let batching = Batching { max_messages: 100, max_bytes: 0, max_delay: Duration::from_millis(2) };
+    let mut t = Parts::created(Some(batching), partitioning(3, round_robin(2)));
+    // A partition for 10 delays of 2 ms: 20 ms each, from partition 2.
+    for publish_time in [0, 19, 20, 45, 60] {
+        t.producer.send(message("v"), publish_time, t.now).unwrap();
+    }
+    t.producer.flush();
+    assert_eq!(entries(&t.actions()), [(0, None), (1, None), (2, Some(3))]);
+}
+
+/// A single partition takes every message without a key.
+#[test]
+fn a_single_partition_takes_the_messages_without_a_key() {
+    let mut t = Parts::created(None, partitioning(3, Routing::Single { partition: 1 }));
+    assert_eq!([t.route(message("a"), 0), t.route(message("b"), 1_000)], [1, 1]);
+}
+
+/// A custom router routes every message, key or not, and a partition it picks past the count fails the send.
+#[test]
+fn a_custom_router_routes_every_message() {
+    let mut t = Parts::created(None, partitioning(3, by_digit()));
+    assert_eq!([t.route(keyed("2", "a"), 0), t.route(message("0"), 0)], [2, 0]);
+    let invalid = SendError::InvalidPartition { partition: 3, partitions: 3 };
+    assert_eq!(t.producer.send(message("3"), 0, t.now), Err(invalid));
+}
+
+/// A send completes with the position its partition stored it at: its id has the partition's index.
+#[test]
+fn ids_carry_their_partition() {
+    let mut t = Parts::created(None, partitioning(3, by_digit()));
+    let a = t.producer.send(message("2"), 0, t.now).unwrap();
+    t.actions();
+    t.receipt(2, 0, 5, 3);
+    assert_eq!(t.actions(), [Action::Done { send: a, result: Ok(EntryId { partition: 2, ..id(3, -1, 0) }) }]);
+}
+
+/// A partition whose topic is terminated or deleted, or whose producer is fenced, ends alone: the messages it holds
+/// fail, and so do later sends routed to it, while the other partitions go on. A deleted partition fails them as
+/// closed.
+#[test]
+fn a_partition_ends_alone() {
+    let mut t = Parts::created(None, partitioning(5, by_digit()));
+    let sends: Vec<SendId> =
+        ["0", "1", "2", "3"].map(|value| t.producer.send(message(value), 0, t.now).unwrap()).into();
+    t.actions();
+    let failure = |error| refusal(error).1;
+    // Partition 0's topic is terminated, as it writes.
+    t.producer.on_send_error(0, 0, &terminated_send(), t.now);
+    let terminated = failure(ServerError::TopicTerminatedError);
+    assert_eq!(t.actions(), [Action::Done { send: sends[0], result: Err(terminated.clone()) }]);
+    // Partitions 1, 2 and 3 as they register again: terminated, fenced, deleted.
+    let ends =
+        [(1, ServerError::TopicTerminatedError), (2, ServerError::ProducerFenced), (3, ServerError::TopicNotFound)];
+    for (partition, error) in ends {
+        t.reconnect(partition, 1);
+        t.producer.on_register_failed(partition, 1, refusal(error).0, t.now);
+        let done = Action::Done { send: sends[partition as usize], result: Err(failure(error)) };
+        assert_eq!(t.actions(), [done]);
+    }
+    let later = ["0", "1", "2", "3"].map(|value| t.producer.send(message(value), 0, t.now));
+    let ended = [terminated.clone(), terminated, failure(ServerError::ProducerFenced), SendError::AlreadyClosed];
+    assert_eq!(later, ended.map(Err));
+    assert_eq!(t.route(message("4"), 0), 4);
+}
+
+/// Flush writes every partition's open batch, and close closes every partition's producer: it completes once all
+/// have closed.
+#[test]
+fn flush_and_close_reach_every_partition() {
+    let batching = Batching { max_messages: 10, max_bytes: 0, max_delay: Duration::from_secs(1) };
+    let mut t = Parts::created(Some(batching), partitioning(3, by_digit()));
+    let (a, b) = (t.producer.send(message("0"), 0, t.now).unwrap(), t.producer.send(message("2"), 0, t.now).unwrap());
+    assert!(t.actions().is_empty());
+    t.producer.flush();
+    assert_eq!(entries(&t.actions()), [(0, None), (2, None)]);
+    t.receipt(0, 0, 5, 1);
+    t.receipt(2, 0, 5, 2);
+    let done = |send, partition, entry| Action::Done { send, result: Ok(EntryId { partition, ..id(entry, -1, 0) }) };
+    assert_eq!(t.actions(), [done(a, 0, 1), done(b, 2, 2)]);
+    t.producer.close(t.now);
+    let closes: Vec<_> = (0..3).map(|segment| Action::CloseProducer { segment, generation: 0 }).collect();
+    assert_eq!(t.actions(), closes);
+    t.producer.on_producer_closed(0, 0, t.now);
+    t.producer.on_producer_closed(1, 0, t.now);
+    assert!(t.actions().is_empty());
+    t.producer.on_producer_closed(2, 0, t.now);
+    assert_eq!(t.actions(), [Action::Closed]);
+}
+
+/// Once created, it looks the partition count up every update interval, one lookup at a time: an interval that
+/// passes as a lookup runs is skipped. A failed lookup, and a count that shrank, change nothing.
+#[test]
+fn it_looks_the_partition_count_up_every_interval() {
+    let interval = Duration::from_secs(60);
+    let mut t =
+        Parts::created(None, Partitioning { update_interval: Some(interval), ..partitioning(3, round_robin(0)) });
+    let start = t.now;
+    assert_eq!((t.producer.poll_timeout(), t.producer.poll_partition_lookup()), (Some(start + interval), None));
+    t.lookup_due();
+    assert_eq!(t.producer.poll_partition_lookup(), None);
+    t.now = start + 2 * interval;
+    assert_eq!(t.producer.poll_timeout(), Some(t.now));
+    t.producer.handle_timeout(t.now);
+    assert_eq!(t.producer.poll_partition_lookup(), None);
+    t.producer.on_partition_count(None, t.now);
+    t.lookup_due();
+    assert_eq!(t.now, start + 3 * interval);
+    t.producer.on_partition_count(Some(2), t.now);
+    assert!(t.actions().is_empty());
+    assert_eq!([0; 3].map(|_| t.route(message("v"), 0)), [0, 1, 2]);
+    // Closed, it looks nothing up, and a lookup's late answer changes nothing.
+    t.lookup_due();
+    t.producer.close(t.now);
+    t.actions();
+    t.producer.on_partition_count(Some(5), t.now);
+    assert!(t.actions().is_empty());
+    t.producer.handle_timeout(start + 10 * interval);
+    assert_eq!(t.producer.poll_partition_lookup(), None);
+}
+
+/// Partitions added since the last count get producers, under the first partition's name, and messages once all of
+/// them have registered. One that the broker refuses tries again after the next lookup.
+#[test]
+fn partitions_added_later_take_messages_once_registered() {
+    let interval = Duration::from_secs(60);
+    let mut t =
+        Parts::created(None, Partitioning { update_interval: Some(interval), ..partitioning(2, round_robin(0)) });
+    t.lookup_due();
+    t.producer.on_partition_count(Some(4), t.now);
+    assert_eq!(t.actions(), [connect(2, 0), connect(3, 0)]);
+    let register = t.producer.register_command(2, 9).unwrap();
+    assert_eq!(register.producer.as_option().unwrap().producer_name.as_deref(), Some("standalone-0-1"));
+    t.register(2, 0);
+    t.producer.on_register_failed(3, 0, refusal(ServerError::ProducerBusy).0, t.now);
+    assert!(t.actions().is_empty());
+    // Until all have registered, messages go to the first two.
+    assert_eq!([0; 3].map(|_| t.route(message("v"), 0)), [0, 1, 0]);
+    t.lookup_due();
+    t.producer.on_partition_count(Some(4), t.now);
+    assert_eq!(t.actions(), [connect(3, 1)]);
+    t.register(3, 1);
+    assert_eq!([0; 4].map(|_| t.route(message("v"), 0)), [3, 0, 1, 2]);
 }

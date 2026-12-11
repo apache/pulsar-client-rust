@@ -289,8 +289,8 @@ authentication and TLS, schemas, errors, and the client's options and memory lim
 message-id bytes round-trip with Java, against a broker of each supported line ([9](docs/9-classic-api.md) §8).
 
 In progress, in six parts: the groundwork in the protocol crate, core and the testkit, in three; the classic crate on a
-topic that isn't partitioned; partitioned topics; and the checks against real brokers. The groundwork is in, and so is
-the classic crate on a topic that isn't partitioned. `SegmentProducer` writes Java v4's entries for the classic
+topic that isn't partitioned; partitioned topics; and the checks against real brokers. All but the checks are in.
+`SegmentProducer` writes Java v4's entries for the classic
 producer: a lone message as a plain entry, and no entry stamped with its bucket range. The protocol crate hashes keys
 with `JavaStringHash` too, which the routing vectors check against Java v4's own router. Core's local client looks up a
 topic's partition count, which the simulated broker serves. The compression type, the access modes and the client's
@@ -303,7 +303,12 @@ core's too: it starts the task, and passes it the application's sends, under the
 close. The testkit's world answers partition counts, and is served over a loopback socket for the API crates' tests.
 `apache-pulsar-classic`, which the first release publishes too, has the client, with Java v4's settings, in the
 thread-safe, local and blocking APIs; the producer, with Java v4's builder and defaults; and `MessageId`, Java's v4 id,
-whose bytes are Java's. A producer on a partitioned topic fails to create until the next part.
+whose bytes are Java's. On a partitioned topic, `ClassicProducer` runs a `SegmentProducer` per partition, as Java's
+`PartitionedProducerImpl` runs a `ProducerImpl` per partition: the first registers first, and the others under its
+name. Messages go by Java's routing modes, round robin, a single partition or the application's `MessageRouter`, and
+keys by `JavaStringHash` or `Murmur3_32Hash`. Every interval, at a deadline of the producer task's own polling, the
+producer asks the task to look up the partition count, and produces on partitions added since once it has registered
+on them all. The testkit's world adds partitions as `update-partitioned-topic` does.
 
 ### 3. Consumer
 

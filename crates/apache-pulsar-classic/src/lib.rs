@@ -17,8 +17,8 @@
 
 //! Apache Pulsar client for regular topics, with the API of Java's v4 client (docs/9-classic-api.md).
 //!
-//! Status: the producer, on a topic that isn't partitioned, in the thread-safe ([`PulsarClient`]), [`local`] and
-//! [`blocking`] APIs. Partitioned topics come next, then consumers and readers. See `PLAN.md` in the repository.
+//! Status: the producer, on a topic partitioned or not, in the thread-safe ([`PulsarClient`]), [`local`] and
+//! [`blocking`] APIs. Consumers and readers come next. See `PLAN.md` in the repository.
 
 pub mod blocking;
 mod client;
@@ -26,6 +26,7 @@ mod config;
 pub mod local;
 mod message_id;
 mod producer;
+mod routing;
 
 // What both APIs show of the engine, from `apache-pulsar-core` (docs/9-classic-api.md §3).
 pub use apache_pulsar_core::auth;
@@ -38,6 +39,7 @@ pub use client::PulsarClient;
 pub use config::{Blocking, ClientBuilder, Local, ThreadSafe};
 pub use message_id::MessageId;
 pub use producer::{MessageBuilder, Producer, ProducerBuilder};
+pub use routing::{HashingScheme, MessageRouter, MessageRoutingMode, RoutedMessage};
 
 #[cfg(test)]
 mod producer_tests;

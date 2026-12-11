@@ -49,6 +49,29 @@ pub fn java_string_hash(key: &str) -> u32 {
     key.encode_utf16().fold(0u32, |hash, unit| hash.wrapping_mul(31).wrapping_add(u32::from(unit))) & 0x7fff_ffff
 }
 
+/// How a classic producer on a partitioned topic picks a keyed message's partition: Java v4's `HashingScheme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashingScheme {
+    /// [`java_string_hash`]: Java v4's default.
+    JavaStringHash,
+    /// [`KeyHash::partition`]: the MurmurHash3 of the key's UTF-8 bytes, which Java, C++ and Go compute alike.
+    Murmur3_32Hash,
+}
+
+impl HashingScheme {
+    /// The partition of `key` among `partitions`, as Java's `signSafeMod(hash.makeHash(key), partitions)`.
+    ///
+    /// # Panics
+    ///
+    /// If `partitions` is 0.
+    pub fn partition(self, key: &str, partitions: u32) -> u32 {
+        match self {
+            Self::JavaStringHash => java_string_hash(key) % partitions,
+            Self::Murmur3_32Hash => KeyHash::of(key.as_bytes()).partition(partitions),
+        }
+    }
+}
+
 fn mix_k1(k1: u32) -> u32 {
     k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2)
 }

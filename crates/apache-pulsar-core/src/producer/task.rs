@@ -20,8 +20,9 @@
 //!
 //! It owns the sans-IO producer, a [`Machine`], and the stream of its updates (a scalable producer's layouts), and
 //! does what the producer asks: the producers of its topics are looked up, connected, registered, written to and
-//! closed through their [`Links`]. It feeds back the outcome, the commands the brokers push for each, the updates and
-//! the passing of time, and answers the application's sends, flushes and close. Everything is polled from one future.
+//! closed through their [`Links`]. It feeds back the outcome, the commands the brokers push for each, the updates, the
+//! partition counts a classic producer asks for, and the passing of time, and answers the application's sends,
+//! flushes and close. Everything is polled from one future.
 
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -94,6 +95,8 @@ pub struct Task<M: Machine> {
     close_replies: Vec<oneshot::Sender<Result<()>>>,
     closed: bool,
     timer: Option<(Instant, Sleep)>,
+    /// The partition count the producer asked for, being looked up.
+    lookup: Option<Pin<Box<dyn Future<Output = Option<u32>>>>>,
 }
 
 impl<M: Machine> Task<M>
@@ -125,6 +128,7 @@ where
             close_replies: Vec::new(),
             closed: false,
             timer: None,
+            lookup: None,
         }
     }
 
@@ -149,6 +153,7 @@ where
             progressed |= self.poll_pushes(cx);
             progressed |= self.poll_closes(cx);
             progressed |= self.poll_timer(cx);
+            progressed |= self.poll_lookup(cx);
             // An action may start a future (a registration, a close) that must be polled before going to sleep.
             progressed |= self.drain_actions();
             if self.closed && !self.links.is_closing() {
@@ -288,6 +293,24 @@ where
         true
     }
 
+    /// Looks up the partition count the producer asks for, one lookup at a time, and passes it on.
+    fn poll_lookup(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.lookup.is_none()
+            && let Some(topic) = self.producer.poll_partition_lookup()
+        {
+            let client = self.client.clone();
+            self.lookup = Some(Box::pin(async move {
+                let partitions = client.partitions(&topic).await;
+                partitions.inspect_err(|error| tracing::warn!(%topic, %error, "looking up the partitions failed")).ok()
+            }));
+        }
+        let Some(lookup) = &mut self.lookup else { return false };
+        let Poll::Ready(partitions) = lookup.as_mut().poll(cx) else { return false };
+        self.lookup = None;
+        self.producer.on_partition_count(partitions, Instant::now());
+        true
+    }
+
     /// Polls the sleep until `deadline`, starting a new one when the deadline changed.
     fn poll_sleep(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
         if self.timer.as_ref().is_none_or(|(at, _)| *at != deadline) {
@@ -362,6 +385,7 @@ pub fn send_error(error: SendError) -> Error {
         SendError::Server { error, .. } => server_error_kind(EnumValue::Known(*error)),
         SendError::TooLarge { .. } => ErrorKind::MessageTooLarge,
         SendError::Routing(_) => ErrorKind::Other,
+        SendError::InvalidPartition { .. } => ErrorKind::InvalidConfiguration,
     };
     Error::with_source(kind, error.to_string(), error)
 }
@@ -383,6 +407,7 @@ mod tests {
             (terminated, ErrorKind::TopicTerminated),
             (SendError::TooLarge { size: 6, limit: 5 }, ErrorKind::MessageTooLarge),
             (SendError::Routing(LayoutError::NoActiveSegment), ErrorKind::Other),
+            (SendError::InvalidPartition { partition: 3, partitions: 3 }, ErrorKind::InvalidConfiguration),
         ];
         for (failure, kind) in cases {
             let message = failure.to_string();

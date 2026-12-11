@@ -153,6 +153,16 @@ pub trait Machine {
     fn handle_timeout(&mut self, now: Instant);
 
     fn poll_action(&mut self) -> Option<Action<Self::Id>>;
+
+    /// A topic whose partition count the driver must look up, then pass to [`Machine::on_partition_count`]: a
+    /// classic producer on a partitioned topic asks every interval, to produce on partitions added since. A scalable
+    /// producer never asks.
+    fn poll_partition_lookup(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The partition count that [`Machine::poll_partition_lookup`] asked for; `None` if the lookup failed.
+    fn on_partition_count(&mut self, _partitions: Option<u32>, _now: Instant) {}
 }
 
 /// A segment's producer, and what the scalable layer keeps of the segment.

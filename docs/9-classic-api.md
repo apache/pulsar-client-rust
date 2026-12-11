@@ -103,10 +103,15 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 ### 6.1 Producer
 
 - **Partitioned topics.** `CommandPartitionedTopicMetadata` gives the partition count. The producer runs one
-  single-topic producer per partition, all on its loop, as a scalable producer runs one per segment. It checks the
-  count again every minute (Java's `autoUpdatePartitionsInterval`) and adds producers for new partitions.
+  single-topic producer per partition, all on its loop, as a scalable producer runs one per segment. As in Java's
+  `PartitionedProducerImpl`, the first partition's registers first, and the others under the name the broker confirmed
+  for it; `create` fails if any of them fails, and closes the others. Each partition counts its sequence ids, and a
+  terminated, fenced or deleted partition ends alone. The producer checks the count again every minute (Java's
+  `autoUpdatePartitionsInterval`), at a deadline of its task's own polling rather than on another timer, and adds
+  producers for new partitions; messages go to them once all have registered. A count that shrank changes nothing.
 - **Routing** as in Java: round robin by default, where a keyed message goes to its key's partition and the others
-  rotate; a single partition; or the application's router.
+  rotate, message by message, or with batching a partition at a time, for 10 batching delays of the wall clock; a
+  single partition, picked at random; or the application's router, which routes keyed messages too.
 - **Hashing schemes.** Each client picks a keyed message's partition with a default hash of its own, and no two
   agree:
   - Java: `JavaStringHash`, `String.hashCode()` without its sign bit.
@@ -177,9 +182,10 @@ an inclusive start, seek, and `has_message_available`, which asks for the topic'
 code is cut that way:
 
 - In the protocol crate, `SegmentConsumer` is one topic's consumer and `SegmentProducer` one topic's producer, which
-  the scalable layer runs on each segment and the classic crate would run on each partition, writing Java v4's
-  entries there (§6.1). `ClassicProducer` runs one on a topic that isn't partitioned, as Java's v4 `ProducerImpl`
-  does. It and the scalable producer are both a `Machine`: what the producer task runs.
+  the scalable layer runs on each segment and the classic crate on each partition, writing Java v4's entries there
+  (§6.1). `ClassicProducer` runs one on a topic that isn't partitioned, as Java's v4 `ProducerImpl` does, and one per
+  partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
+  `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
