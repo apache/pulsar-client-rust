@@ -29,9 +29,14 @@
 //! - **Acknowledgments** are grouped: those made within the ack group time go out in one `CommandAck`, or at once
 //!   when the group reaches its maximum size. An ack of a message in a batch acknowledges its index, and the broker
 //!   drops the entry once every index is acknowledged. Acks are fire and forget: nothing waits for the broker.
-//! - **Cumulative acks** acknowledge every message up to a position. On an Exclusive subscription one `CommandAck`
-//!   carries it. A `Key_Shared` subscription forbids them: the consumer acknowledges one by one every message it gave
-//!   the application up to the one at the position, in the order it gave them (*key-shared* §4).
+//! - **Cumulative acks** acknowledge every message up to a position. On an Exclusive or Failover subscription one
+//!   `CommandAck` carries it. A `Key_Shared` subscription by entry bucket forbids them: the consumer acknowledges one by
+//!   one every message it gave the application up to the one at the position, in the order it gave them
+//!   (*key-shared* §4).
+//! - **`Key_Shared`** subscriptions take keys by entry bucket, the V5 consumers' way, or by key, Java v4's: the broker
+//!   splits the key hashes over the consumers, or each consumer takes the hash ranges it names ([`KeyShared`]).
+//! - **Failover.** The broker tells each consumer whether it is the active one. The consumer passes that on
+//!   ([`SegmentConsumer::on_active_consumer_change`]) and keeps nothing of it.
 //! - **Draining.** Once paused, the consumer gives the application nothing more, and [`SegmentConsumer::is_settled`]
 //!   tells when the application has acknowledged everything it was given. It never acknowledges anything itself. The
 //!   Stream consumer drains a segment before it lets go of it (*key-shared* §4).
@@ -50,6 +55,7 @@
 //!   message then names that message, not the moving latest.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use crate::backoff::{Backoff, Jitter};
@@ -96,9 +102,66 @@ pub struct ConsumerOptions {
     pub schema: Option<Schema>,
     /// How long the first subscribe may keep failing with errors worth retrying.
     pub operation_timeout: Duration,
-    /// For a `Key_Shared` subscription, the segment's entry-bucket boundaries: it subscribes STICKY with entry-bucket
-    /// dispatch, declaring them as its hash ranges (*key-shared* §4).
-    pub bucket_ranges: Vec<IntRange>,
+    /// For a `Key_Shared` subscription, how the consumer takes its share of the keys.
+    pub key_shared: KeyShared,
+    /// For a `Key_Shared` subscription by key, whether the broker may give a consumer the messages of a key that came
+    /// to it before the consumer that had the key acknowledged that key's earlier messages, as Java v4's
+    /// `KeySharedPolicy.setAllowOutOfOrderDelivery` lets it.
+    pub allow_out_of_order_delivery: bool,
+}
+
+/// How a `Key_Shared` subscription's consumer takes its share of the keys. Every consumer of a subscription takes them
+/// the same way: the broker refuses one that doesn't.
+#[derive(Debug, Clone, Default)]
+pub enum KeyShared {
+    /// The broker splits the key hashes over the subscription's consumers, again each time one comes or goes: Java
+    /// v4's default.
+    #[default]
+    AutoSplit,
+    /// The consumer takes the keys whose hash is in its ranges, which no other consumer of the subscription may share.
+    Sticky(StickyRanges),
+    /// By entry bucket, the V5 consumers' way (*key-shared* §4): the segment's entry-bucket boundaries, declared as
+    /// STICKY hash ranges with entry-bucket dispatch.
+    Buckets(Vec<IntRange>),
+}
+
+/// The hash ranges a sticky `Key_Shared` consumer takes, as Java v4's `KeySharedPolicy.stickyHashRange()` names them:
+/// inclusive, within the key hashes `0..=65535`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickyRanges(Vec<RangeInclusive<u16>>);
+
+impl StickyRanges {
+    /// The ranges, checked as Java v4's `KeySharedPolicySticky.validate` checks them, and its `Range` each one: at
+    /// least one range, none empty, no two sharing a hash.
+    pub fn new(ranges: Vec<RangeInclusive<u16>>) -> Result<Self, InvalidRanges> {
+        if ranges.is_empty() {
+            return Err(InvalidRanges::None);
+        }
+        if let Some(empty) = ranges.iter().find(|range| range.is_empty()) {
+            return Err(InvalidRanges::Empty(empty.clone()));
+        }
+        let mut sorted: Vec<&RangeInclusive<u16>> = ranges.iter().collect();
+        sorted.sort_by_key(|range| *range.start());
+        if let Some(pair) = sorted.windows(2).find(|pair| pair[1].start() <= pair[0].end()) {
+            return Err(InvalidRanges::Overlapping(pair[0].clone(), pair[1].clone()));
+        }
+        Ok(Self(ranges))
+    }
+
+    pub fn ranges(&self) -> &[RangeInclusive<u16>] {
+        &self.0
+    }
+}
+
+/// Why [`StickyRanges::new`] refuses ranges.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidRanges {
+    #[error("sticky Key_Shared ranges must not be empty")]
+    None,
+    #[error("the range {0:?} ends before it starts")]
+    Empty(RangeInclusive<u16>),
+    #[error("the ranges {0:?} and {1:?} overlap")]
+    Overlapping(RangeInclusive<u16>, RangeInclusive<u16>),
 }
 
 impl Default for ConsumerOptions {
@@ -117,7 +180,8 @@ impl Default for ConsumerOptions {
             properties: Vec::new(),
             schema: None,
             operation_timeout: Duration::from_secs(30),
-            bucket_ranges: Vec::new(),
+            key_shared: KeyShared::AutoSplit,
+            allow_out_of_order_delivery: false,
         }
     }
 }
@@ -194,8 +258,9 @@ pub struct SegmentConsumer {
     ack_deadline: Option<Instant>,
     /// Negatively acknowledged entries, and when to ask for them again.
     nacks: BTreeMap<EntryKey, Instant>,
-    /// On a `Key_Shared` subscription, the messages given to the application and not acknowledged yet, in the order
-    /// given, which a redelivery takes out of the segment's order. A message given again keeps its place.
+    /// On a `Key_Shared` subscription by entry bucket, the messages given to the application and not acknowledged
+    /// yet, in the order given, which a redelivery takes out of the segment's order. A message given again keeps its
+    /// place.
     given: VecDeque<EntryId>,
     /// The same messages, to look them up.
     given_ids: BTreeSet<EntryId>,
@@ -301,20 +366,36 @@ impl SegmentConsumer {
             schema: self.options.schema.clone().into(),
             initialPosition: Some(self.options.initial_position),
             subscription_properties: key_values(&self.options.subscription_properties),
-            keySharedMeta: (self.options.sub_type == SubType::Key_Shared)
-                .then(|| KeySharedMeta {
-                    keySharedMode: KeySharedMode::STICKY,
-                    hashRanges: self.options.bucket_ranges.clone(),
-                    entryBucketDispatch: Some(true),
-                    ..Default::default()
-                })
-                .into(),
+            keySharedMeta: (self.options.sub_type == SubType::Key_Shared).then(|| self.key_shared_meta()).into(),
             // A reader's subscription lasts as long as its consumer, and starts after its position.
             durable: self.position.map(|_| false),
             start_message_id: self.position.map(|position| position.to_proto()).into(),
             ..Default::default()
         };
         BaseCommand { r#type: Type::SUBSCRIBE.into(), subscribe: subscribe.into(), ..Default::default() }
+    }
+
+    /// How a `Key_Shared` consumer takes its keys, as Java v4 declares its `KeySharedPolicy`, or by entry bucket.
+    fn key_shared_meta(&self) -> KeySharedMeta {
+        let by_key = KeySharedMeta {
+            keySharedMode: KeySharedMode::AUTO_SPLIT,
+            allowOutOfOrderDelivery: Some(self.options.allow_out_of_order_delivery),
+            ..Default::default()
+        };
+        match &self.options.key_shared {
+            KeyShared::AutoSplit => by_key,
+            KeyShared::Sticky(sticky) => KeySharedMeta {
+                keySharedMode: KeySharedMode::STICKY,
+                hashRanges: sticky.0.iter().map(int_range).collect(),
+                ..by_key
+            },
+            KeyShared::Buckets(ranges) => KeySharedMeta {
+                keySharedMode: KeySharedMode::STICKY,
+                hashRanges: ranges.clone(),
+                entryBucketDispatch: Some(true),
+                ..Default::default()
+            },
+        }
     }
 
     /// The broker registered the consumer of `generation` as `consumer_id`.
@@ -414,6 +495,19 @@ impl SegmentConsumer {
         self.grant_permits();
     }
 
+    /// The broker says, for the consumer of `generation`, whether it is the active consumer of its Failover
+    /// subscription. Returns what it says if that is the consumer's current subscription, subscribed or still
+    /// subscribing: a broker tells a consumer that joins without changing the active one before it answers the
+    /// subscribe. The consumer keeps nothing of it. The layer above passes it on, as Java v4's consumer passes it to
+    /// its `ConsumerEventListener`, each time, the same news again too.
+    pub fn on_active_consumer_change(&self, generation: u64, active: bool) -> Option<bool> {
+        let current = match self.link {
+            Link::Connecting { generation } | Link::Ready { generation, .. } => generation,
+            _ => return None,
+        };
+        (current == generation).then_some(active)
+    }
+
     /// The broker says the segment's topic is terminated and the subscription has acknowledged everything there.
     pub fn on_reached_end_of_topic(&mut self, generation: u64) {
         if matches!(self.link, Link::Ready { generation: current, .. } if current == generation) {
@@ -458,7 +552,7 @@ impl SegmentConsumer {
         }
         self.taken += 1;
         self.grant_permits();
-        if self.options.sub_type == SubType::Key_Shared {
+        if self.by_bucket() {
             if self.given_ids.insert(message.id.entry) {
                 self.given.push_back(message.id.entry);
             }
@@ -482,16 +576,16 @@ impl SegmentConsumer {
         self.group_acks(now);
     }
 
-    /// Acknowledges every message up to and including `position` (*client-behavior* §6). On an Exclusive
+    /// Acknowledges every message up to and including `position` (*client-behavior* §6). On an Exclusive or Failover
     /// subscription, one cumulative ack carries it, unless one at or after it went out already on this registration.
-    /// A `Key_Shared` subscription forbids cumulative acks: every message given to the application up to the one at
-    /// `position`, in the order given, is acknowledged on its own (*key-shared* §4). Not by position, as the spec
-    /// says: a redelivery, such as the messages of a member that crashed, can come after messages further on in the
-    /// segment. By position, an ack of the redelivered message would leave those given before it, which a drain then
-    /// waits for in vain, and an ack of one of those would cover a redelivered message the application took later.
-    /// Not for a Shared subscription, where nobody acknowledges cumulatively.
+    /// A `Key_Shared` subscription by entry bucket forbids cumulative acks: every message given to the application up
+    /// to the one at `position`, in the order given, is acknowledged on its own (*key-shared* §4). Not by position, as
+    /// the spec says: a redelivery, such as the messages of a member that crashed, can come after messages further on
+    /// in the segment. By position, an ack of the redelivered message would leave those given before it, which a drain
+    /// then waits for in vain, and an ack of one of those would cover a redelivered message the application took later.
+    /// Not for a Shared subscription, nor a `Key_Shared` one by key, where Java v4 refuses cumulative acks.
     pub fn acknowledge_cumulative(&mut self, position: &EntryId, now: Instant) {
-        if self.options.sub_type == SubType::Key_Shared {
+        if self.by_bucket() {
             if self.given_ids.contains(position) {
                 while let Some(id) = self.given.pop_front() {
                     self.given_ids.remove(&id);
@@ -533,10 +627,15 @@ impl SegmentConsumer {
         self.paused = true;
     }
 
-    /// Whether the application acknowledged every message it was given: each one on a `Key_Shared` subscription, the
-    /// last one, cumulatively, on the others.
+    /// Whether the application acknowledged every message it was given: each one on a `Key_Shared` subscription by
+    /// entry bucket, the last one, cumulatively, on the others.
     pub fn is_settled(&self) -> bool {
         self.given.is_empty() && self.last_given <= self.acked_up_to
+    }
+
+    /// Whether it is a `Key_Shared` consumer by entry bucket, which keeps what it gave the application in order.
+    fn by_bucket(&self) -> bool {
+        self.options.sub_type == SubType::Key_Shared && matches!(self.options.key_shared, KeyShared::Buckets(_))
     }
 
     /// Whether the consumer is closed and nothing of it is left on a connection: no subscribe or close in flight.
@@ -705,6 +804,10 @@ fn all_set(size: usize) -> Vec<u64> {
 
 fn entry_id(ledger: u64, entry: u64) -> MessageIdData {
     MessageIdData { ledgerId: ledger, entryId: entry, ..Default::default() }
+}
+
+fn int_range(range: &RangeInclusive<u16>) -> IntRange {
+    IntRange { start: (*range.start()).into(), end: (*range.end()).into(), ..Default::default() }
 }
 
 fn flow(consumer_id: u64, permits: u32) -> BaseCommand {

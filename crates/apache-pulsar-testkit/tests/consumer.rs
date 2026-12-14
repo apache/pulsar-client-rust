@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use apache_pulsar_protocol::consumer::ConsumerOptions;
+use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared};
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{
@@ -78,23 +78,23 @@ fn receives_acknowledges_and_resumes_after_what_it_acked() {
         publish(&mut world, value);
     }
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    assert_eq!(h.subscribed, Some(Ok(())));
-    let messages = h.take();
+    assert_eq!(h.members[0].subscribed, Some(Ok(())));
+    let messages = h.take(0);
     let values: Vec<&[u8]> = messages.iter().map(|m| &m.payload[..]).collect();
     assert_eq!(values, [b"a", b"b", b"c"]);
     assert_eq!((messages[0].id.segment_id, messages[0].entry.producer_name.as_str()), (0, "other"));
     for message in &messages[..2] {
-        h.ack(&message.id);
+        h.ack(0, &message.id);
     }
     h.advance(Duration::from_millis(100));
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 1);
-    h.close();
-    assert!(h.closed);
+    h.close(0);
+    assert!(h.members[0].closed);
     assert_eq!(h.world.consumer_count(TOPIC, 0, SUB), 0);
     // A consumer of the subscription gets what wasn't acknowledged, then what comes next.
     let mut h = ConsumerHarness::new(std::mem::take(&mut h.world), SEGMENT, 0, options());
     publish(&mut h.world, "d");
-    assert_eq!(h.take_values(), ["c", "d"]);
+    assert_eq!(h.take_values(0), ["c", "d"]);
 }
 
 #[test]
@@ -107,9 +107,9 @@ fn a_new_subscription_at_the_latest_skips_what_came_before() {
         0,
         ConsumerOptions { initial_position: InitialPosition::Latest, ..options() },
     );
-    assert!(h.take().is_empty());
+    assert!(h.take(0).is_empty());
     publish(&mut h.world, "after");
-    assert_eq!(h.take_values(), ["after"]);
+    assert_eq!(h.take_values(0), ["after"]);
 }
 
 /// The broker pushes no more than the permits granted: the receiver queue first, then half of it at a time as
@@ -121,8 +121,8 @@ fn permits_bound_what_the_broker_pushes() {
         publish(&mut world, &format!("m{i}"));
     }
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, ConsumerOptions { receiver_queue_size: 4, ..options() });
-    assert_eq!(h.consumer.available(), 4);
-    let taken: Vec<usize> = (0..4).map(|_| h.take().len()).collect();
+    assert_eq!(h.members[0].consumer.available(), 4);
+    let taken: Vec<usize> = (0..4).map(|_| h.take(0).len()).collect();
     assert_eq!(taken, [4, 4, 2, 0]);
 }
 
@@ -140,19 +140,19 @@ fn a_compressed_batch_from_another_client() {
     };
     world.publish_raw(TOPIC, 0, metadata, zstd::bulk::compress(&raw, 3).unwrap().into());
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    let messages = h.take();
+    let messages = h.take(0);
     let ids: Vec<(i32, i32)> = messages.iter().map(|m| (m.id.entry.batch_index, m.id.entry.batch_size)).collect();
     assert_eq!(ids, [(0, 3), (1, 3), (2, 3)]);
-    h.ack(&messages[1].id);
+    h.ack(0, &messages[1].id);
     h.advance(Duration::from_millis(100));
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 2);
     // The batch comes back without what was acknowledged.
-    h.drop_connection();
+    h.drop_connection(0);
     h.advance(Duration::from_millis(200));
-    let again = h.take();
+    let again = h.take(0);
     assert_eq!(again.iter().map(|m| &m.payload[..]).collect::<Vec<_>>(), [b"x", b"z"]);
     for message in &again {
-        h.ack(&message.id);
+        h.ack(0, &message.id);
     }
     h.advance(Duration::from_millis(100));
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
@@ -163,13 +163,13 @@ fn a_negative_ack_brings_the_message_back_later() {
     let mut world = world();
     publish(&mut world, "a");
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    let first = h.take();
+    let first = h.take(0);
     assert_eq!(first[0].redelivery_count, 0);
-    h.nack(&first[0].id);
+    h.nack(0, &first[0].id);
     h.advance(Duration::from_millis(999));
-    assert!(h.take().is_empty());
+    assert!(h.take(0).is_empty());
     h.advance(Duration::from_millis(1));
-    let again = h.take();
+    let again = h.take(0);
     assert_eq!((&again[0].payload[..], again[0].redelivery_count), (&b"a"[..], 1));
 }
 
@@ -184,7 +184,7 @@ fn a_corrupt_entry_is_dropped_and_an_unreadable_one_left() {
     world.publish_raw(TOPIC, 0, encrypted, Bytes::from_static(b"secret"));
     publish(&mut world, "plain");
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    assert_eq!(h.take_values(), ["plain"]);
+    assert_eq!(h.take_values(0), ["plain"]);
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 2);
 }
 
@@ -195,14 +195,14 @@ fn a_terminated_segment_drains() {
     let mut world = world();
     publish(&mut world, "a");
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    let message = h.take().remove(0);
+    let message = h.take(0).remove(0);
     h.world.terminate(TOPIC, 0);
     h.pump();
-    assert!(!h.consumer.is_drained());
-    h.ack(&message.id);
-    assert!(!h.consumer.is_drained());
+    assert!(!h.members[0].consumer.is_drained());
+    h.ack(0, &message.id);
+    assert!(!h.members[0].consumer.is_drained());
     h.advance(Duration::from_millis(100));
-    assert!(h.consumer.is_drained());
+    assert!(h.members[0].consumer.is_drained());
 }
 
 /// After a connection loss, what wasn't acknowledged comes back, and the acks made meanwhile go out first.
@@ -213,12 +213,12 @@ fn a_reconnect_brings_back_what_was_not_acknowledged() {
         publish(&mut world, value);
     }
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    let messages = h.take();
-    h.drop_connection();
-    h.ack(&messages[0].id);
+    let messages = h.take(0);
+    h.drop_connection(0);
+    h.ack(0, &messages[0].id);
     h.advance(Duration::from_millis(200));
     // Not a redelivery that counts, as for the broker.
-    let again = h.take();
+    let again = h.take(0);
     assert_eq!(
         again.iter().map(|m| (&m.payload[..], m.redelivery_count)).collect::<Vec<_>>(),
         [(&b"b"[..], 0), (&b"c"[..], 0)]
@@ -231,32 +231,35 @@ fn subscribe_failures_and_waits() {
     let mut w = world();
     w.fail_subscribes.push_back(ServerError::ServiceNotReady);
     let mut h = ConsumerHarness::new(w, SEGMENT, 0, options());
-    assert_eq!(h.subscribed, None);
+    assert_eq!(h.members[0].subscribed, None);
     h.advance(Duration::from_millis(200));
-    assert_eq!(h.subscribed, Some(Ok(())));
+    assert_eq!(h.members[0].subscribed, Some(Ok(())));
 
     // Not worth retrying.
     let mut w = world();
     w.fail_subscribes.push_back(ServerError::AuthorizationError);
     let h = ConsumerHarness::new(w, SEGMENT, 0, options());
-    assert!(matches!(h.subscribed, Some(Err(RegisterError::Server { error: ServerError::AuthorizationError, .. }))));
-    assert!(h.closed);
+    assert!(matches!(
+        h.members[0].subscribed,
+        Some(Err(RegisterError::Server { error: ServerError::AuthorizationError, .. }))
+    ));
+    assert!(h.members[0].closed);
 
     // A subscribe held while the connection drops is made again.
     let mut w = world();
     w.hold_subscribes = true;
     let mut h = ConsumerHarness::new(w, SEGMENT, 0, options());
     h.world.hold_subscribes = false;
-    h.drop_connection();
+    h.drop_connection(0);
     h.advance(Duration::from_millis(200));
-    assert_eq!(h.subscribed, Some(Ok(())));
+    assert_eq!(h.members[0].subscribed, Some(Ok(())));
 
     // A consumer closed while its subscribe is held closes the subscription once it completes.
     let mut w = world();
     w.hold_subscribes = true;
     let mut h = ConsumerHarness::new(w, SEGMENT, 0, options());
-    h.close();
-    assert!(h.closed);
+    h.close(0);
+    assert!(h.members[0].closed);
     h.world.release_subscribes();
     h.pump();
     assert_eq!(h.world.consumer_count(TOPIC, 0, SUB), 0);
@@ -269,12 +272,12 @@ fn an_unload_closes_the_consumer_and_it_comes_back() {
     let mut producer = Harness::new(world(), TOPIC, producer_options());
     producer.send(None, "a");
     let mut h = ConsumerHarness::new(std::mem::take(&mut producer.world), SEGMENT, 0, options());
-    assert_eq!(h.take_values(), ["a"]);
+    assert_eq!(h.take_values(0), ["a"]);
     h.world.unload(TOPIC, 0);
     h.pump();
     assert_eq!(h.world.consumer_count(TOPIC, 0, SUB), 0);
     h.advance(Duration::from_millis(200));
-    assert_eq!(h.take_values(), ["a"]);
+    assert_eq!(h.take_values(0), ["a"]);
 }
 
 /// A close sends the acks made so far; what wasn't acknowledged stays for the subscription's other consumers.
@@ -284,10 +287,10 @@ fn a_close_sends_its_acks_first() {
     publish(&mut world, "a");
     publish(&mut world, "b");
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
-    let messages = h.take();
-    h.ack(&messages[0].id);
-    h.close();
-    assert!(h.closed);
+    let messages = h.take(0);
+    h.ack(0, &messages[0].id);
+    h.close(0);
+    assert!(h.members[0].closed);
     assert_eq!((h.world.consumer_count(TOPIC, 0, SUB), h.world.backlog(TOPIC, 0, SUB)), (0, 1));
 }
 
@@ -301,18 +304,18 @@ fn an_exclusive_consumer_acknowledges_cumulatively() {
     }
     let options = ConsumerOptions { sub_type: SubType::Exclusive, ack_group_time: Duration::ZERO, ..options() };
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options);
-    let taken = h.take();
-    h.ack_cumulative(&taken[1].id);
+    let taken = h.take(0);
+    h.ack_cumulative(0, &taken[1].id);
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 1);
-    h.ack_cumulative(&taken[2].id);
+    h.ack_cumulative(0, &taken[2].id);
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
     // Rewound: the broker closes the consumer, which subscribes again and gets everything again.
     h.world.rewind(TOPIC, 0, SUB);
     h.pump();
     assert_eq!((h.world.backlog(TOPIC, 0, SUB), h.world.consumer_count(TOPIC, 0, SUB)), (3, 0));
     h.advance(Duration::from_millis(200));
-    assert_eq!(h.take_values(), ["a", "b", "c"]);
-    h.ack_cumulative(&taken[2].id);
+    assert_eq!(h.take_values(0), ["a", "b", "c"]);
+    h.ack_cumulative(0, &taken[2].id);
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
 }
 
@@ -325,18 +328,18 @@ fn a_key_shared_consumer_acknowledges_what_it_was_given() {
     }
     let options = ConsumerOptions {
         sub_type: SubType::Key_Shared,
-        bucket_ranges: vec![IntRange { start: 0, end: 0xffff, ..Default::default() }],
+        key_shared: KeyShared::Buckets(vec![IntRange { start: 0, end: 0xffff, ..Default::default() }]),
         consumer_name: Some("solo".into()),
         ..options()
     };
     let mut h = ConsumerHarness::new(world, SEGMENT, 0, options);
-    let taken = h.take();
+    let taken = h.take(0);
     assert_eq!(taken.len(), 3);
-    h.ack_cumulative(&taken[1].id);
+    h.ack_cumulative(0, &taken[1].id);
     h.advance(Duration::from_millis(100));
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 1);
-    h.consumer.pause();
-    assert!(!h.consumer.is_settled());
-    h.ack_cumulative(&taken[2].id);
-    assert!(h.consumer.is_settled());
+    h.members[0].consumer.pause();
+    assert!(!h.members[0].consumer.is_settled());
+    h.ack_cumulative(0, &taken[2].id);
+    assert!(h.members[0].consumer.is_settled());
 }

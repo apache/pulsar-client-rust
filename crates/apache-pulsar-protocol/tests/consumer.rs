@@ -18,9 +18,12 @@
 //! The segment consumer's state machine, driven by hand: permits, grouped acks, negative acks, reconnects,
 //! failures and close. The scenarios against a simulated broker are in the testkit.
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
-use apache_pulsar_protocol::consumer::{Action, ConsumerOptions, SegmentConsumer};
+use apache_pulsar_protocol::consumer::{
+    Action, ConsumerOptions, InvalidRanges, KeyShared, SegmentConsumer, StickyRanges,
+};
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
@@ -523,7 +526,7 @@ fn key_shared() -> ConsumerOptions {
     let range = |start, end| IntRange { start, end, ..Default::default() };
     ConsumerOptions {
         sub_type: SubType::Key_Shared,
-        bucket_ranges: vec![range(0, 0x7fff), range(0x8000, 0xffff)],
+        key_shared: KeyShared::Buckets(vec![range(0, 0x7fff), range(0x8000, 0xffff)]),
         ..options()
     }
 }
@@ -539,6 +542,73 @@ fn a_key_shared_consumer_declares_the_segments_buckets() {
     // The other types declare none.
     let command = Test::new(exclusive()).consumer.subscribe_command(7);
     assert_eq!((command.subscribe.subType, command.subscribe.keySharedMeta.is_set()), (SubType::Exclusive, false));
+}
+
+/// A `Key_Shared` consumer by key declares its policy as Java v4 does: auto-split, the default, or sticky with its
+/// ranges, each saying whether out-of-order delivery is allowed.
+#[test]
+fn a_key_shared_consumer_by_key_declares_its_policy() {
+    let declared = |key_shared, allow_out_of_order_delivery| {
+        let options =
+            ConsumerOptions { sub_type: SubType::Key_Shared, key_shared, allow_out_of_order_delivery, ..options() };
+        let command = Test::new(options).consumer.subscribe_command(7);
+        let meta = command.subscribe.keySharedMeta.as_option().expect("Key_Shared metadata");
+        let ranges: Vec<(i32, i32)> = meta.hashRanges.iter().map(|r| (r.start, r.end)).collect();
+        (meta.keySharedMode, ranges, meta.allowOutOfOrderDelivery, meta.entryBucketDispatch)
+    };
+    assert_eq!(declared(KeyShared::default(), false), (KeySharedMode::AUTO_SPLIT, vec![], Some(false), None));
+    assert_eq!(declared(KeyShared::AutoSplit, true), (KeySharedMode::AUTO_SPLIT, vec![], Some(true), None));
+    let sticky = StickyRanges::new(vec![0..=20000, 40001..=65535]).unwrap();
+    assert_eq!(
+        declared(KeyShared::Sticky(sticky), false),
+        (KeySharedMode::STICKY, vec![(0, 20000), (40001, 65535)], Some(false), None)
+    );
+}
+
+/// Java v4's `KeySharedPolicyTest` and `RangeTest`: sticky ranges are inclusive, at least one, none empty, and no two
+/// share a hash; a single hash is a range. Java's builder validates a policy when it takes it, so the ranges are
+/// checked when made.
+#[test]
+fn sticky_ranges_are_checked_as_javas_key_shared_policy() {
+    // testExclusiveHashRangeInvalid: none, then two that overlap.
+    assert_eq!(StickyRanges::new(vec![]), Err(InvalidRanges::None));
+    assert_eq!(StickyRanges::new(vec![0..=9, 0..=5]), Err(InvalidRanges::Overlapping(0..=9, 0..=5)));
+    // testExclusiveHashRange's ranges share hash 1, which its builder would refuse.
+    assert_eq!(StickyRanges::new(vec![0..=1, 1..=2]), Err(InvalidRanges::Overlapping(0..=1, 1..=2)));
+    // Whatever the order given.
+    assert_eq!(
+        StickyRanges::new(vec![100..=200, 0..=10, 150..=160]),
+        Err(InvalidRanges::Overlapping(100..=200, 150..=160))
+    );
+    // RangeTest.testInvalid: a range that ends before it starts.
+    let backwards = RangeInclusive::new(5, 0);
+    assert_eq!(StickyRanges::new(vec![0..=1, backwards.clone()]), Err(InvalidRanges::Empty(backwards)));
+    // A single hash (RangeTest.testSize), ranges side by side, up to the last hash; kept in the order given.
+    let ranges = StickyRanges::new(vec![2..=3, 0..=0, 1..=1, 4..=65535]).unwrap();
+    assert_eq!(ranges.ranges(), [2..=3, 0..=0, 1..=1, 4..=65535]);
+}
+
+/// Go's `TestGrabConn_BrokerFrameDuringSubscribe`: news of the active consumer that comes while the subscribe is in
+/// flight reaches the consumer, as a broker tells a consumer that joins a Failover subscription without becoming its
+/// active one before answering the subscribe. Each notice is passed on, the same one again too, as Java v4's
+/// listener hears it. News for another subscription, or once closing, is not.
+#[test]
+fn news_of_the_active_consumer_is_passed_on() {
+    let failover = ConsumerOptions { sub_type: SubType::Failover, ..options() };
+    let mut t = Test::new(failover.clone());
+    t.actions();
+    assert_eq!(t.consumer.on_active_consumer_change(1, false), Some(false));
+    t.consumer.on_subscribed(1, 7);
+    t.actions();
+    assert_eq!(t.consumer.on_active_consumer_change(1, true), Some(true));
+    assert_eq!(t.consumer.on_active_consumer_change(1, true), Some(true));
+    assert_eq!(t.consumer.on_active_consumer_change(0, false), None);
+    // Waiting to subscribe again.
+    t.consumer.on_disconnected(1, t.now);
+    assert_eq!(t.consumer.on_active_consumer_change(1, false), None);
+    let mut t = Test::subscribed(failover);
+    t.consumer.close();
+    assert_eq!(t.consumer.on_active_consumer_change(1, true), None);
 }
 
 #[test]
