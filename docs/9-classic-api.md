@@ -153,8 +153,9 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 - **Subscription types:** Exclusive (Java's default), Shared, Failover and `Key_Shared`.
 - **Failover:** the broker picks the active consumer and tells each one with `CommandActiveConsumerChange`. The
   consumer passes it to an optional listener, as Java's `ConsumerEventListener` does.
-- **`Key_Shared`:** auto-split hash ranges, Java's default, or sticky ranges the application gives. The engine
-  subscribes `Key_Shared` only with entry-bucket dispatch today ([5](5-segment-engine.md) §3).
+- **`Key_Shared`:** auto-split hash ranges, Java's default, or sticky ranges the application gives, checked as Java's
+  `KeySharedPolicy` checks them. The engine subscribes `Key_Shared` by key for the classic consumer, and with
+  entry-bucket dispatch for the V5 Stream consumer ([5](5-segment-engine.md) §3).
 - **Acks:** the engine's individual, cumulative and batch-index acks, grouped, and its negative acks
   ([5](5-segment-engine.md) §3). Added: the ack timeout, off by default as in Java ([5](5-segment-engine.md) §6,
   question 1).
@@ -195,12 +196,12 @@ code is cut that way:
   connections and their pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the
   producers' access modes and codecs.
 
-The protocol crate also needs what the scalable layer never used:
+The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
+`CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, and `Key_Shared` without
+entry-bucket dispatch. It still needs:
 
 - `CommandGetTopicsOfNamespace` and the topic-list watch.
-- Failover subscriptions and `CommandActiveConsumerChange`.
 - `CommandSeek`.
-- `Key_Shared` without entry-bucket dispatch.
 - The ack timeout.
 
 ## 8. Brokers
@@ -216,13 +217,15 @@ integration tests run against a broker of each, 4.0.14 and 5.0.1 in CI, beside t
 ## 9. Testing
 
 - **The simulated broker** serves both crates: a classic topic is its single-topic case, with partitioned metadata,
-  Failover and seek added ([8](8-quality.md) §2).
+  Failover, `Key_Shared` by key and seek added ([8](8-quality.md) §2).
 - **Real brokers:** the integration tests (`crates/apache-pulsar-classic/tests/integration`) against a broker of each
   supported line.
 - **Java v4 clients alongside,** as the migration bridge's tests run them: Java and Rust producing to and consuming
   from one subscription, keys on the same partitions, message-id bytes that round-trip.
 - **Java's v4 tests.** Their client scenarios are spread through the broker's test suite. Mapping them as
-  `tests/PORTING.md` maps the V5 tests ([8](8-quality.md) §2.1) is a step of its own.
+  `tests/PORTING.md` maps the V5 tests ([8](8-quality.md) §2.1) is a step of its own, but for the consumer's:
+  `tests/PORTING-classic.md` maps those, with the Go client's where Go has the cleaner test of the same behaviour, to
+  the parts of the step that builds the consumer, which port them.
 
 ## 10. Releases
 

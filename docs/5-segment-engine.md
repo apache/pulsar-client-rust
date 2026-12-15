@@ -134,8 +134,9 @@ runs it.
 ## 3. Consumer
 
 **Registration.** `CommandSubscribe` carries the subscription, the type (Exclusive, Shared, or `Key_Shared`
-STICKY with `entryBucketDispatch` and the segment's boundary list in `hashRanges`, *key-shared* §4), the
-initial position, `read_compacted`, `replicate_subscription_state` and the schema.
+STICKY with `entryBucketDispatch` and the segment's boundary list in `hashRanges`, *key-shared* §4; for the classic
+consumer, Failover, and `Key_Shared` by key, [9](9-classic-api.md) §6.2), the initial position, `read_compacted`,
+`replicate_subscription_state` and the schema.
 
 **Flow control.** The consumer grants the broker permits up to its receiver queue size (`CommandFlow`), and
 grants more as the application takes messages, once half the queue is free. A message the consumer leaves out
@@ -164,9 +165,9 @@ carries its segment id up to the scalable layer, which uses it to route acks.
   position acknowledged, inside a batch with the later indexes left in its ack set, as Java writes it. One at or
   before an ack that went out already on the registration adds nothing; a new registration forgets them, since the
   broker may deliver again what they covered and may never have had them. A `Key_Shared` subscription forbids
-  cumulative acks: there the consumer acknowledges one by one each message it gave the application up to the one at
-  the position, in the order it gave them, since a redelivery can come after messages further on in the segment
-  ([spec gap 27](../DESIGN.md#spec-gaps-to-raise-upstream)).
+  cumulative acks: by entry bucket, the consumer acknowledges one by one each message it gave the application up to
+  the one at the position, in the order it gave them, since a redelivery can come after messages further on in the
+  segment ([spec gap 27](../DESIGN.md#spec-gaps-to-raise-upstream)).
 - Negative acks collect for a redelivery delay (60 s by default, as in Java), then go out as
   `CommandRedeliverUnacknowledgedMessages`, a thousand entries at most per command. It names entries, so a negative
   ack of one message of a batch brings the batch back, less the indexes acknowledged meanwhile, as in Java. The
@@ -175,8 +176,8 @@ carries its segment id up to the scalable layer, which uses it to route acks.
 
 **Draining.** For the Stream consumer's mode flips and segment releases (*key-shared* §4), the consumer can
 stop delivering new messages and report when every message it delivered has been acknowledged: each one on a
-`Key_Shared` subscription, and on an Exclusive one the last one given, against the highest cumulative ack. It never
-acknowledges anything to get there.
+`Key_Shared` subscription by entry bucket, and on an Exclusive one the last one given, against the highest
+cumulative ack. It never acknowledges anything to get there.
 
 **The end of a segment.** The broker tells the consumers of a terminated segment once their subscription has
 acknowledged everything there (`CommandReachedEndOfTopic`). A consumer is then drained when it has nothing left to

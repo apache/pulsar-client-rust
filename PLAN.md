@@ -323,6 +323,16 @@ sends them to, with either hashing scheme; ids pass between the clients as bytes
 **Checks:** a Java v4 producer and a Rust consumer on each subscription type, and Java and Rust consumers on one
 subscription. Failover moves the active consumer when it closes. Seek works by id and by time.
 
+In progress, in seven parts: Failover and `Key_Shared` by key, in the engine; acks and redelivery, then seek,
+unsubscribe and permits, in the engine, in two; the classic consumer's machine, and one consumer task in core; the
+classic crate's consumer on a topic that isn't partitioned, and its checks against real brokers, in two; and partitioned
+topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first is in.
+`SegmentConsumer` subscribes Failover, and passes on what the broker says of the active consumer for its current
+subscription; it subscribes `Key_Shared` by key, auto-split, Java's default, or with sticky ranges, checked as Java's
+`KeySharedPolicy` checks them, beside the Stream consumer's entry buckets. The simulated broker picks Failover's active
+consumer as 4.0 and 5.0 do, tells each consumer, and gives the next one what the one before didn't acknowledge; it
+hashes `Key_Shared` messages to consumers by key, and refuses sticky ranges that overlap another consumer's.
+
 ### 4. Several topics, and the reader
 
 - Consumers on a list of topics or on a pattern, with the topic-list watch ([9](docs/9-classic-api.md) §6.3).
@@ -335,6 +345,9 @@ latest and a stored id, inclusive or not.
 
 - The client scenarios of Java's v4 tests, mapped as `tests/PORTING.md` maps the V5 ones, and those in scope
   ported ([9](docs/9-classic-api.md) §9).
+
+The consumer's come with step 3: `tests/PORTING-classic.md` maps them, with the Go client's where Go has the cleaner
+test, to the part of step 3 that ports them.
 
 Whatever the order, the capabilities in the list above are built once, in the shared engine, for both crates. The
 bindings come after the classic API ([9](docs/9-classic-api.md) §11).

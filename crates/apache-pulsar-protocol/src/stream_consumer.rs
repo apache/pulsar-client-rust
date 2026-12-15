@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 
 use crate::assignment::{self, Assignment, AssignmentSession, Outcome};
 use crate::backoff::{Backoff, Jitter};
-use crate::consumer::{self, ConsumerOptions, SegmentConsumer};
+use crate::consumer::{self, ConsumerOptions, KeyShared, SegmentConsumer};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::message_id::{MessageId, SegmentVector};
@@ -446,11 +446,13 @@ impl StreamConsumer {
             options.sub_type = SubType::Exclusive;
         } else {
             options.sub_type = SubType::Key_Shared;
-            options.bucket_ranges = assigned
-                .bucket_ranges
-                .iter()
-                .map(|&(start, end)| IntRange { start, end, ..Default::default() })
-                .collect();
+            options.key_shared = KeyShared::Buckets(
+                assigned
+                    .bucket_ranges
+                    .iter()
+                    .map(|&(start, end)| IntRange { start, end, ..Default::default() })
+                    .collect(),
+            );
         }
         if !self.initial.contains(&id) {
             options.initial_position = InitialPosition::Earliest;

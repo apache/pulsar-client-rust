@@ -15,10 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The subscription types besides Shared, as the 5.0.1 broker's dispatchers serve them.
+//! The subscription types besides Shared, as the 4.0.14 and 5.0.1 brokers' dispatchers serve them.
 //!
-//! - **Exclusive:** one consumer at a time; another's subscribe fails with `ConsumerBusy`. Only an Exclusive
-//!   subscription takes cumulative acks: the broker ignores them on the others.
+//! - **Exclusive:** one consumer at a time; another's subscribe fails with `ConsumerBusy`. Exclusive and Failover
+//!   subscriptions take cumulative acks: the broker ignores them on the others.
+//! - **Failover:** the broker makes one consumer active, as `AbstractDispatcherSingleActiveConsumer` picks it: of the
+//!   consumers sorted by priority level, then name, those of the highest level; on a partition, the one at the
+//!   partition's index modulo their count; on another topic, the one whose points on a hash ring of their names come
+//!   first at or after the hash of the topic's name. Only the active consumer gets entries. A consumer that joins
+//!   without changing the active one is told, before the answer to its subscribe, that it isn't. When a consumer
+//!   comes or goes and the active one changes, the subscription starts again from its first entry not acked, for the
+//!   new active consumer, and every consumer is told whether it is the active one.
+//! - **`Key_Shared` by key** (Java v4's): an entry goes whole to the consumer of its sticky key's hash, as the broker
+//!   makes it: the ordering key of the entry's metadata, else its partition key, else `producerName-sequenceId`. On a
+//!   sticky subscription, each consumer declares the hash ranges it takes; one declaring ranges that overlap its own or
+//!   another consumer's fails with `ConsumerAssignError`, and an entry whose hash no consumer takes waits. On an
+//!   auto-split one, the hashes are split evenly over the consumers sorted by name, then id. An entry whose consumer
+//!   has no permits waits, and so do the later ones of its key.
 //! - **`Key_Shared` by entry bucket** (*key-shared* §4): every consumer declares the segment's bucket boundaries,
 //!   which the first one's fix for the subscription, and one declaring others fails with `ConsumerAssignError`. The
 //!   buckets are spread over the consumers sorted by name, then id, consumer `j` of `k` owning the slice
@@ -27,12 +40,20 @@
 //!   held back from its new owner while another consumer still has entries of it to acknowledge, and the entries
 //!   after a held one in its bucket wait with it, which keeps each key in order.
 //! - A consumer of another type than the subscription's consumers fails with `ConsumerBusy`, as the broker's
-//!   "subscription is of different type" does. Failover, and `Key_Shared` by key, are not simulated.
+//!   "subscription is of different type" does; on `Key_Shared`, one of another mode, or that allows out-of-order
+//!   delivery where they don't or the other way round, too. A subscription without consumers takes any.
+//!
+//! Unlike the broker, the world switches a Failover subscription's active consumer at once, where a stock broker waits
+//! `activeConsumerFailoverDelayTimeMillis`, a second: the notices and the entries for the new active consumer come
+//! right after the answer to the subscribe that changed it. An auto-split `Key_Shared` subscription splits the hashes
+//! evenly, where the broker places each consumer at 100 points of a consistent-hash ring; a key that moves to another
+//! consumer is not held back while the consumer it left has its messages unacknowledged, as the broker's in-order
+//! delivery does; and a partition key in base64 isn't decoded.
 //!
 //! [`World::rewind`] moves a subscription back to the start of a segment, as a reset of its cursor does.
 
-use apache_pulsar_protocol::hash::KeyHash;
-use apache_pulsar_protocol::proto::{CommandAck, CommandSubscribe};
+use apache_pulsar_protocol::hash::{KeyHash, murmur3_32};
+use apache_pulsar_protocol::proto::{CommandAck, CommandActiveConsumerChange, CommandSubscribe, KeySharedMode};
 
 use super::*;
 
@@ -42,26 +63,77 @@ pub(super) enum Kind {
     #[default]
     Shared,
     Exclusive,
+    Failover,
+    /// `Key_Shared` by key: sticky or auto-split, and whether out-of-order delivery is allowed.
+    ByKey {
+        sticky: bool,
+        out_of_order: bool,
+    },
     /// `Key_Shared` by entry bucket, with the buckets' inclusive hash ranges.
     Buckets(Vec<(u32, u32)>),
 }
 
 impl World {
-    /// Why the broker refuses a consumer on a segment, if it does: it is of a type the world doesn't simulate, or that
-    /// the subscription's consumers don't let in.
+    /// Why the broker refuses a consumer on a segment, if it does: it is of a type the subscription's consumers don't
+    /// let in, or declares hash ranges the broker refuses.
     pub(super) fn refusal(&self, topic: &str, segment: u64, subscribe: &CommandSubscribe) -> Option<ServerError> {
         let kind = match kind_of(subscribe) {
             Ok(kind) => kind,
             Err(error) => return Some(error),
         };
         let subscription = self.topics[topic].segments[&segment].subscriptions.get(&subscribe.subscription)?;
+        if subscription.consumers.is_empty() {
+            return None;
+        }
         match (&subscription.kind, &kind) {
-            _ if subscription.consumers.is_empty() => None,
             (Kind::Buckets(fixed), Kind::Buckets(declared)) if fixed != declared => {
                 Some(ServerError::ConsumerAssignError)
             }
-            (Kind::Shared, Kind::Shared) | (Kind::Buckets(_), Kind::Buckets(_)) => None,
-            _ => Some(ServerError::ConsumerBusy),
+            (Kind::Exclusive, _) => Some(ServerError::ConsumerBusy),
+            (fixed, declared) if fixed != declared => Some(ServerError::ConsumerBusy),
+            (Kind::ByKey { sticky: true, .. }, _) if subscription.takes_any_of(&hash_ranges(subscribe)) => {
+                Some(ServerError::ConsumerAssignError)
+            }
+            _ => None,
+        }
+    }
+
+    /// Elects a Failover subscription's active consumer after a consumer came or went, as the broker does: whether
+    /// the active one changed, or `None` if the subscription isn't a Failover one with consumers. A change starts the
+    /// subscription again from its first entry not acked, for the new active consumer.
+    pub(super) fn elect(&mut self, topic: &str, segment: u64, name: &str) -> Option<bool> {
+        let seg = self.topic_mut(topic).segments.get_mut(&segment).expect("the consumer's segment");
+        let partition = partition_index(&seg.name);
+        let hash = murmur3_32(seg.name.as_bytes()) & 0x7fff_ffff;
+        let sub = seg.subscriptions.get_mut(name).filter(|sub| sub.kind == Kind::Failover)?;
+        let Some(at) = sub.elected(partition, hash) else {
+            sub.active = None;
+            return None;
+        };
+        let elected = (sub.consumers[at].conn, sub.consumers[at].id);
+        if sub.active == Some(elected) {
+            return Some(false);
+        }
+        sub.active = Some(elected);
+        // The broker rewinds the cursor: everything not acked goes to the new active consumer, in order.
+        sub.read = 0;
+        sub.redeliver.clear();
+        for consumer in &mut sub.consumers {
+            consumer.pending.clear();
+        }
+        Some(true)
+    }
+
+    /// Tells each consumer of a Failover subscription whether it is the active one.
+    pub(super) fn notify_active(&mut self, topic: &str, segment: u64, name: &str) {
+        let sub = &self.topics[topic].segments[&segment].subscriptions[name];
+        let notices: Vec<(ConnId, BaseCommand)> = sub
+            .consumers
+            .iter()
+            .map(|c| (c.conn, active_consumer_change(c.id, sub.active == Some((c.conn, c.id)))))
+            .collect();
+        for (conn, notice) in notices {
+            self.push(conn, notice);
         }
     }
 
@@ -85,13 +157,13 @@ impl World {
         self.dispatch(topic, segment);
     }
 
-    /// A cumulative ack: everything up to its position, on an Exclusive subscription.
+    /// A cumulative ack: everything up to its position, on an Exclusive or Failover subscription.
     pub(super) fn ack_cumulative(&mut self, conn: ConnId, ack: &CommandAck) {
         let Some((topic, segment, name)) = self.consumer(conn, ack.consumer_id) else { return };
         let ledger = self.topic(&topic).segments[&segment].ledger_id;
         let sub = self.subscription(&topic, segment, &name);
-        let exclusive = sub.kind == Kind::Exclusive;
-        let Some(id) = ack.message_id.first().filter(|id| exclusive && id.ledgerId == ledger) else { return };
+        let cumulative = matches!(sub.kind, Kind::Exclusive | Kind::Failover);
+        let Some(id) = ack.message_id.first().filter(|id| cumulative && id.ledgerId == ledger) else { return };
         let before: Vec<u64> = sub.unacked.range(..id.entryId).map(|(entry, _)| *entry).collect();
         for entry in before {
             sub.ack(entry, None);
@@ -109,15 +181,83 @@ impl Subscription {
         }
     }
 
-    /// The next entry to dispatch and the consumer it goes to: by bucket on a `Key_Shared` subscription, and as on a
-    /// Shared one otherwise, an Exclusive subscription having a single consumer.
+    /// The next entry to dispatch and the consumer it goes to: to the active consumer on a Failover subscription, by
+    /// key or by bucket on a `Key_Shared` one, and as on a Shared one otherwise, an Exclusive subscription having a
+    /// single consumer.
     pub(super) fn next(&mut self, entries: &[Stored]) -> Option<(usize, u64)> {
-        let Kind::Buckets(buckets) = &self.kind else { return self.next_delivery() };
-        let (at, entry) = self.next_by_bucket(buckets, entries)?;
+        let (at, entry) = match &self.kind {
+            Kind::Shared | Kind::Exclusive => return self.next_delivery(),
+            Kind::Failover => return self.next_to_active(),
+            Kind::ByKey { sticky, .. } => self.next_by_key(*sticky, entries)?,
+            Kind::Buckets(buckets) => self.next_by_bucket(buckets, entries)?,
+        };
         // The entries read past, held back, go first next time, as in the broker's replay set.
         let skipped: Vec<u64> = self.unacked.range(self.read..entry.max(self.read)).map(|(entry, _)| *entry).collect();
         self.redeliver.extend(skipped);
         Some((at, entry))
+    }
+
+    /// The consumer the broker makes active, as `AbstractDispatcherSingleActiveConsumer.pickAndScheduleActiveConsumer`
+    /// picks it at 4.0.14 and 5.0.1: of the consumers sorted by priority level, then name, those of the highest level;
+    /// on a partition, the one at its index modulo their count; on another topic, the one with the first point at or
+    /// after the topic name's `hash`, round a ring with 100 points per consumer, at the hashes of its name followed
+    /// by 0 to 99, a later consumer taking a point an earlier one has.
+    fn elected(&self, partition: Option<usize>, hash: u32) -> Option<usize> {
+        let mut sorted: Vec<usize> = (0..self.consumers.len()).collect();
+        sorted.sort_by_key(|&at| (self.consumers[at].priority, &self.consumers[at].name));
+        let highest = self.consumers[*sorted.first()?].priority;
+        let count = sorted.iter().take_while(|&&at| self.consumers[at].priority == highest).count();
+        let index = match partition {
+            Some(partition) => partition % count,
+            None => {
+                let mut ring = BTreeMap::new();
+                for (index, &at) in sorted[..count].iter().enumerate() {
+                    for point in 0..100 {
+                        let name = format!("{}{point}", self.consumers[at].name);
+                        ring.insert(murmur3_32(name.as_bytes()) & 0x7fff_ffff, index);
+                    }
+                }
+                let after = ring.range(hash..).next();
+                *after.or(ring.first_key_value()).expect("a point per consumer").1
+            }
+        };
+        Some(sorted[index])
+    }
+
+    /// The first entry, the ones to redeliver first, for a Failover subscription's active consumer, if it has
+    /// permits.
+    fn next_to_active(&self) -> Option<(usize, u64)> {
+        let at = self.consumers.iter().position(|c| self.active == Some((c.conn, c.id)))?;
+        let unread = self.unacked.range(self.read..).next().map(|(entry, _)| entry);
+        let entry = *self.redeliver.first().or(unread)?;
+        (self.consumers[at].permits > 0).then_some((at, entry))
+    }
+
+    /// The first entry, the ones to redeliver first, whose key's consumer has permits: on a sticky subscription, the
+    /// one whose ranges hold its hash, if one does; on an auto-split one, the one of the consumers, sorted by name,
+    /// then id, whose even share of the hashes holds it.
+    fn next_by_key(&self, sticky: bool, entries: &[Stored]) -> Option<(usize, u64)> {
+        let mut order: Vec<usize> = (0..self.consumers.len()).collect();
+        order.sort_by_key(|&at| (&self.consumers[at].name, self.consumers[at].id));
+        let consumer_of = |hash: u32| {
+            if sticky {
+                let takes = |c: &Consumer| c.ranges.iter().any(|&(start, end)| (start..=end).contains(&hash));
+                self.consumers.iter().position(takes)
+            } else {
+                order.get(hash as usize * order.len() / 0x1_0000).copied()
+            }
+        };
+        let unread = self.unacked.range(self.read..).map(|(entry, _)| *entry);
+        self.redeliver.iter().copied().chain(unread).find_map(|entry| {
+            let at = consumer_of(sticky_hash(&entries[entry as usize], sticky))?;
+            (self.consumers[at].permits > 0).then_some((at, entry))
+        })
+    }
+
+    /// Whether a consumer of the subscription takes a hash of `ranges`.
+    fn takes_any_of(&self, ranges: &[(u32, u32)]) -> bool {
+        let taken = || self.consumers.iter().flat_map(|c| &c.ranges);
+        ranges.iter().any(|&(start, end)| taken().any(|&(from, to)| start.max(from) <= end.min(to)))
     }
 
     /// The first entry, the ones to redeliver first, whose bucket's owner has permits and no other consumer still has
@@ -151,19 +291,31 @@ impl Subscription {
     }
 }
 
-/// The type a consumer subscribes with, or why the world refuses it.
+/// The hash ranges a `Key_Shared` consumer declares, inclusive.
+pub(super) fn hash_ranges(subscribe: &CommandSubscribe) -> Vec<(u32, u32)> {
+    let ranges = subscribe.keySharedMeta.as_option().into_iter().flat_map(|meta| &meta.hashRanges);
+    ranges.map(|r| (r.start as u32, r.end as u32)).collect()
+}
+
+/// The type a consumer subscribes with, or why the broker refuses it.
 fn kind_of(subscribe: &CommandSubscribe) -> Result<Kind, ServerError> {
+    let meta = subscribe.keySharedMeta.as_option();
+    let ranges = hash_ranges(subscribe);
     match subscribe.subType {
         SubType::Shared => Ok(Kind::Shared),
         SubType::Exclusive => Ok(Kind::Exclusive),
-        // Key_Shared by entry bucket; Failover and Key_Shared by key are not simulated.
-        _ => {
-            let meta = subscribe.keySharedMeta.as_option();
-            let by_bucket =
-                meta.filter(|meta| subscribe.subType == SubType::Key_Shared && meta.entryBucketDispatch == Some(true));
-            let meta = by_bucket.ok_or(ServerError::NotAllowedError)?;
-            let ranges: Vec<(u32, u32)> = meta.hashRanges.iter().map(|r| (r.start as u32, r.end as u32)).collect();
+        SubType::Failover => Ok(Kind::Failover),
+        SubType::Key_Shared if meta.is_some_and(|meta| meta.entryBucketDispatch == Some(true)) => {
             if tiles_the_ring(&ranges) { Ok(Kind::Buckets(ranges)) } else { Err(ServerError::ConsumerAssignError) }
+        }
+        // Without metadata, auto-split, in order.
+        SubType::Key_Shared => {
+            let sticky = meta.is_some_and(|meta| meta.keySharedMode == KeySharedMode::STICKY);
+            let out_of_order = meta.is_some_and(|meta| meta.allowOutOfOrderDelivery == Some(true));
+            if sticky && !apart(&ranges) {
+                return Err(ServerError::ConsumerAssignError);
+            }
+            Ok(Kind::ByKey { sticky, out_of_order })
         }
     }
 }
@@ -180,6 +332,14 @@ fn tiles_the_ring(ranges: &[(u32, u32)]) -> bool {
     next == 0x1_0000
 }
 
+/// Whether a sticky consumer's ranges are as the broker takes them: at least one, none empty, no two sharing a hash.
+fn apart(ranges: &[(u32, u32)]) -> bool {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let ordered = sorted.iter().all(|&(start, end)| start <= end);
+    !sorted.is_empty() && ordered && sorted.windows(2).all(|pair| pair[0].1 < pair[1].0)
+}
+
 /// The bucket hash an entry is dispatched by: its stamp, else its first message's key's, else 0.
 fn entry_hash(stored: &Stored) -> u32 {
     match (stored.metadata.entry_hash_min, &stored.key) {
@@ -192,4 +352,37 @@ fn entry_hash(stored: &Stored) -> u32 {
 /// The bucket whose range holds `hash`.
 fn bucket_of(buckets: &[(u32, u32)], hash: u32) -> usize {
     buckets.iter().position(|&(start, end)| (start..=end).contains(&hash)).expect("buckets tile the ring")
+}
+
+/// The hash of an entry's sticky key, as the broker's selectors make it: modulo the size of their range, `0..=65535` on
+/// a sticky subscription and `1..=65535` on an auto-split one, with 1 for 0, which the broker keeps for no hash.
+fn sticky_hash(stored: &Stored, sticky: bool) -> u32 {
+    let hash = murmur3_32(&sticky_key(&stored.metadata)) & 0x7fff_ffff;
+    let hash = if sticky { hash % 0x1_0000 } else { hash % 0xffff + 1 };
+    hash.max(1)
+}
+
+/// An entry's sticky key, as the broker's `Commands.peekStickyKey` takes it from the entry's metadata: its ordering
+/// key, else its partition key, else `producerName-sequenceId`.
+fn sticky_key(metadata: &MessageMetadata) -> Vec<u8> {
+    match (&metadata.ordering_key, &metadata.partition_key) {
+        (Some(key), _) => key.clone(),
+        (None, Some(key)) => key.clone().into_bytes(),
+        (None, None) => format!("{}-{}", metadata.producer_name, metadata.sequence_id).into_bytes(),
+    }
+}
+
+/// A partition's index, from its name, as the broker's `TopicName.getPartitionIndex` finds it.
+fn partition_index(name: &str) -> Option<usize> {
+    name.rsplit_once("-partition-").and_then(|(_, index)| index.parse().ok())
+}
+
+/// Tells a consumer whether it is its Failover subscription's active consumer.
+pub(super) fn active_consumer_change(consumer_id: u64, active: bool) -> BaseCommand {
+    let change = CommandActiveConsumerChange { consumer_id, is_active: Some(active), ..Default::default() };
+    BaseCommand {
+        r#type: Type::ACTIVE_CONSUMER_CHANGE.into(),
+        active_consumer_change: change.into(),
+        ..Default::default()
+    }
 }

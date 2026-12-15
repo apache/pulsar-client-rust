@@ -505,8 +505,6 @@ fn subscribes_fail_or_wait_as_told() {
     let conn = connected(&mut world);
     let unknown = CommandSubscribe { topic: "segment://acme/orders/events/0000-ffff-9".into(), ..shared(SUB, 1) };
     assert_eq!(subscribe(&mut world, conn, unknown)[0].error.error, ServerError::TopicNotFound);
-    let failover = CommandSubscribe { subType: SubType::Failover, ..shared(SUB, 1) };
-    assert_eq!(subscribe(&mut world, conn, failover)[0].error.error, ServerError::NotAllowedError);
     world.fail_subscribes.push_back(ServerError::ServiceNotReady);
     let refused = subscribe(&mut world, conn, shared(SUB, 1));
     assert_eq!((refused[0].error.request_id, refused[0].error.error), (101, ServerError::ServiceNotReady));
@@ -664,18 +662,18 @@ fn a_key_shared_subscription_takes_consumers_declaring_the_same_buckets() {
     world.create_topic(TOPIC, 1);
     let conn = connected(&mut world);
     let refused = |world: &mut World, command| subscribe(world, conn, command)[0].error.error;
-    // By key, or with ranges that don't tile the ring.
-    let by_key = CommandSubscribe { keySharedMeta: KeySharedMeta::default().into(), ..by_bucket("a", 1, &FOUR) };
-    assert_eq!(refused(&mut world, by_key), ServerError::NotAllowedError);
+    // Ranges that don't tile the ring.
     assert_eq!(
         refused(&mut world, by_bucket("a", 1, &[(0, 0x7fff), (0x8001, 0xffff)])),
         ServerError::ConsumerAssignError
     );
     assert_eq!(refused(&mut world, by_bucket("a", 1, &[(0, 0x7fff)])), ServerError::ConsumerAssignError);
     assert_eq!(types(&subscribe(&mut world, conn, by_bucket("a", 1, &FOUR))), [Type::SUCCESS]);
-    // Others must declare the same buckets, and be Key_Shared.
+    // Others must declare the same buckets, and be Key_Shared by bucket.
     assert_eq!(refused(&mut world, by_bucket("b", 2, &[(0, 0xffff)])), ServerError::ConsumerAssignError);
     assert_eq!(refused(&mut world, exclusive(2)), ServerError::ConsumerBusy);
+    let by_key = CommandSubscribe { keySharedMeta: KeySharedMeta::default().into(), ..by_bucket("b", 2, &FOUR) };
+    assert_eq!(refused(&mut world, by_key), ServerError::ConsumerBusy);
     assert_eq!(types(&subscribe(&mut world, conn, by_bucket("b", 2, &FOUR))), [Type::SUCCESS]);
 }
 
@@ -749,6 +747,88 @@ fn a_rewind_delivers_everything_again() {
     subscribe(&mut world, conn, exclusive(3));
     flow(&mut world, conn, 3, 10);
     assert_eq!(delivered(&mut world, conn), [(3, 0, 0), (3, 1, 0)]);
+}
+
+fn failover(name: &str, consumer_id: u64, priority: i32) -> CommandSubscribe {
+    CommandSubscribe {
+        subType: SubType::Failover,
+        consumer_name: Some(name.into()),
+        priority_level: Some(priority),
+        ..shared(SUB, consumer_id)
+    }
+}
+
+/// What a Failover subscription told its consumers, in order: `(consumer id, whether it is the active one)`.
+fn notices(commands: &[BaseCommand]) -> Vec<(u64, bool)> {
+    let notices = commands.iter().filter(|c| c.r#type == EnumValue::Known(Type::ACTIVE_CONSUMER_CHANGE));
+    notices.map(|c| (c.active_consumer_change.consumer_id, c.active_consumer_change.is_active == Some(true))).collect()
+}
+
+/// A Failover subscription feeds its active consumer alone. A consumer that joins without changing it hears so before
+/// the answer to its subscribe; a change, every consumer hears after it, and the new active consumer gets everything
+/// not acknowledged, what the one before had in flight included. The active consumer acknowledges cumulatively.
+#[test]
+fn a_failover_subscription_feeds_its_active_consumer() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    let answer = subscribe(&mut world, conn, failover("b", 1, 1));
+    assert_eq!(
+        (types(&answer), notices(&answer)),
+        (vec![Type::SUCCESS, Type::ACTIVE_CONSUMER_CHANGE], vec![(1, true)])
+    );
+    flow(&mut world, conn, 1, 10);
+    for value in ["a", "b", "c"] {
+        publish(&mut world, &[value]);
+    }
+    assert_eq!(delivered(&mut world, conn), [(1, 0, 0), (1, 1, 0), (1, 2, 0)]);
+    ack(&mut world, conn, CommandAck { ack_type: AckType::Cumulative, ..acks(1, vec![id(0)]) });
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 2);
+    // One of a higher level takes over.
+    let answer = subscribe(&mut world, conn, failover("a", 2, 0));
+    assert_eq!((types(&answer)[0], notices(&answer)), (Type::SUCCESS, vec![(1, false), (2, true)]));
+    flow(&mut world, conn, 2, 10);
+    assert_eq!(delivered(&mut world, conn), [(2, 1, 0), (2, 2, 0)]);
+    // One of a lower level changes nothing.
+    let answer = subscribe(&mut world, conn, failover("c", 3, 2));
+    assert_eq!(
+        (types(&answer), notices(&answer)),
+        (vec![Type::ACTIVE_CONSUMER_CHANGE, Type::SUCCESS], vec![(3, false)])
+    );
+    ack(&mut world, conn, CommandAck { ack_type: AckType::Cumulative, ..acks(2, vec![id(2)]) });
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 0);
+    // When the active one goes, the next takes over; the last one goes without a word, and the next to come is active.
+    assert_eq!(notices(&close(&mut world, conn, 2)), [(1, true), (3, false)]);
+    assert_eq!(notices(&close(&mut world, conn, 1)), [(3, true)]);
+    assert_eq!(types(&close(&mut world, conn, 3)), [Type::SUCCESS]);
+    assert_eq!(notices(&subscribe(&mut world, conn, failover("d", 4, 5))), [(4, true)]);
+}
+
+/// A sticky consumer's own ranges are checked as the broker checks them: at least one, none empty, none sharing a
+/// hash. A `Key_Shared` subscribe without metadata is auto-split, in order.
+#[test]
+fn a_key_shared_consumer_by_key_declares_its_mode() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    let sticky = |consumer_id, ranges: &[(i32, i32)]| {
+        let ranges = ranges.iter().map(|&(start, end)| IntRange { start, end, ..Default::default() }).collect();
+        let meta = KeySharedMeta { keySharedMode: KeySharedMode::STICKY, hashRanges: ranges, ..Default::default() };
+        CommandSubscribe { subType: SubType::Key_Shared, keySharedMeta: meta.into(), ..shared(SUB, consumer_id) }
+    };
+    for ranges in [&[][..], &[(5, 4)], &[(0, 10), (10, 20)]] {
+        assert_eq!(subscribe(&mut world, conn, sticky(1, ranges))[0].error.error, ServerError::ConsumerAssignError);
+    }
+    let auto_split = CommandSubscribe { subType: SubType::Key_Shared, ..shared(SUB, 1) };
+    assert_eq!(types(&subscribe(&mut world, conn, auto_split.clone())), [Type::SUCCESS]);
+    assert_eq!(subscribe(&mut world, conn, sticky(2, &[(0, 0xffff)]))[0].error.error, ServerError::ConsumerBusy);
+    let meta = KeySharedMeta {
+        keySharedMode: KeySharedMode::AUTO_SPLIT,
+        allowOutOfOrderDelivery: Some(false),
+        ..Default::default()
+    };
+    let declared = CommandSubscribe { consumer_id: 3, request_id: 103, keySharedMeta: meta.into(), ..auto_split };
+    assert_eq!(types(&subscribe(&mut world, conn, declared)), [Type::SUCCESS]);
 }
 
 /// Registers a member named `name` in a group of [`SUB`] on `topic`, and returns what the broker sent since.

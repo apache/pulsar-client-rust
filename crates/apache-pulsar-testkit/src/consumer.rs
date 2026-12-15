@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Drives a [`SegmentConsumer`] against a simulated [`World`], doing what the driver does for each [`Action`], on a
-//! clock the test moves by hand. Deterministic: no sockets, no sleeps.
+//! Drives [`SegmentConsumer`]s against a simulated [`World`], doing what the driver does for each [`Action`], on a
+//! clock the test moves by hand. Each consumer has its own connection. Deterministic: no sockets, no sleeps.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apache_pulsar_protocol::consumer::{Action, ConsumerOptions, SegmentConsumer};
 use apache_pulsar_protocol::entry::ReceivedMessage;
@@ -38,8 +38,15 @@ use crate::scalable::{ConnId, World};
 #[derive(Debug)]
 pub struct ConsumerHarness {
     pub world: World,
-    pub consumer: SegmentConsumer,
     pub clock: Clock,
+    /// The consumers, in the order they came.
+    pub members: Vec<Member>,
+}
+
+/// A consumer of the harness, and what its driver keeps.
+#[derive(Debug)]
+pub struct Member {
+    pub consumer: SegmentConsumer,
     conn: ConnId,
     next_id: u64,
     /// Subscribes waiting for an answer: request id to `(generation, consumer id)`.
@@ -51,18 +58,25 @@ pub struct ConsumerHarness {
     /// How the first subscribe went.
     pub subscribed: Option<Result<(), RegisterError>>,
     pub closed: bool,
+    /// Each time the broker told it whether it is its Failover subscription's active consumer, what it said.
+    pub active: Vec<bool>,
 }
 
 impl ConsumerHarness {
     /// A consumer of segment `segment`, whose topic is `segment_topic`, subscribing now.
-    pub fn new(mut world: World, segment_topic: &str, segment: u64, options: ConsumerOptions) -> ConsumerHarness {
-        let conn = world.connect();
-        let clock = Clock::default();
-        let consumer = SegmentConsumer::new(options, segment as i64, segment_topic.to_string(), clock.now());
-        let mut harness = ConsumerHarness {
-            world,
+    pub fn new(world: World, segment_topic: &str, segment: u64, options: ConsumerOptions) -> ConsumerHarness {
+        let mut harness = ConsumerHarness { world, clock: Clock::default(), members: Vec::new() };
+        harness.join(segment_topic, segment, options);
+        harness
+    }
+
+    /// Another consumer, on a connection of its own, subscribing now. Returns its index.
+    pub fn join(&mut self, segment_topic: &str, segment: u64, options: ConsumerOptions) -> usize {
+        let conn = self.world.connect();
+        handshake(&mut self.world, conn);
+        let consumer = SegmentConsumer::new(options, segment as i64, segment_topic.to_string(), self.clock.now());
+        self.members.push(Member {
             consumer,
-            clock,
             conn,
             next_id: 1,
             subscribing: HashMap::new(),
@@ -70,102 +84,103 @@ impl ConsumerHarness {
             closing: HashMap::new(),
             subscribed: None,
             closed: false,
-        };
-        harness.handshake();
-        harness.pump();
-        harness
+            active: Vec::new(),
+        });
+        self.pump();
+        self.members.len() - 1
     }
 
-    /// Every message in, as the application takes them, after what the world has for the consumer.
-    pub fn take(&mut self) -> Vec<ReceivedMessage> {
+    /// Every message the member has in, as the application takes them, after what the world has for it.
+    pub fn take(&mut self, member: usize) -> Vec<ReceivedMessage> {
         self.pump();
-        let taken = std::iter::from_fn(|| self.consumer.next_message()).collect();
+        let consumer = &mut self.members[member].consumer;
+        let taken = std::iter::from_fn(|| consumer.next_message()).collect();
         self.pump();
         taken
     }
 
-    /// The values of every message in, as text.
-    pub fn take_values(&mut self) -> Vec<String> {
-        self.take().iter().map(|m| String::from_utf8(m.payload.to_vec()).unwrap()).collect()
+    /// The values of every message the member has in, as text.
+    pub fn take_values(&mut self, member: usize) -> Vec<String> {
+        self.take(member).iter().map(|m| String::from_utf8(m.payload.to_vec()).unwrap()).collect()
     }
 
-    pub fn ack(&mut self, id: &MessageId) {
-        self.consumer.acknowledge(&id.entry, self.clock.now());
+    pub fn ack(&mut self, member: usize, id: &MessageId) {
+        self.members[member].consumer.acknowledge(&id.entry, self.clock.now());
         self.pump();
     }
 
-    pub fn ack_cumulative(&mut self, id: &MessageId) {
-        self.consumer.acknowledge_cumulative(&id.entry, self.clock.now());
+    pub fn ack_cumulative(&mut self, member: usize, id: &MessageId) {
+        self.members[member].consumer.acknowledge_cumulative(&id.entry, self.clock.now());
         self.pump();
     }
 
-    pub fn nack(&mut self, id: &MessageId) {
-        self.consumer.negative_acknowledge(&id.entry, self.clock.now());
+    pub fn nack(&mut self, member: usize, id: &MessageId) {
+        self.members[member].consumer.negative_acknowledge(&id.entry, self.clock.now());
         self.pump();
     }
 
-    pub fn close(&mut self) {
-        self.consumer.close();
+    pub fn close(&mut self, member: usize) {
+        self.members[member].consumer.close();
         self.pump();
     }
 
-    /// Moves the clock, lets the consumer act on every deadline that passes, in order, and pumps.
+    /// Moves the clock, lets every member act on each deadline that passes, in order, and pumps.
     pub fn advance(&mut self, by: Duration) {
         let until = self.clock.now() + by;
-        while let Some(at) = self.consumer.poll_timeout().filter(|at| *at <= until) {
-            self.clock.advance(at.saturating_duration_since(self.clock.now()));
-            self.consumer.handle_timeout(self.clock.now());
+        loop {
+            let next = self.members.iter().filter_map(|m| m.consumer.poll_timeout()).min().filter(|at| *at <= until);
+            self.clock.advance(next.unwrap_or(until).saturating_duration_since(self.clock.now()));
+            for member in &mut self.members {
+                member.consumer.handle_timeout(self.clock.now());
+            }
             self.pump();
+            if next.is_none() {
+                return;
+            }
         }
-        self.clock.advance(until.saturating_duration_since(self.clock.now()));
-        self.consumer.handle_timeout(self.clock.now());
+    }
+
+    /// Drops a member's connection, as a network failure would.
+    pub fn drop_connection(&mut self, member: usize) {
+        self.world.kill(self.members[member].conn);
         self.pump();
     }
 
-    /// Drops the connection, as a network failure would.
-    pub fn drop_connection(&mut self) {
-        self.world.kill(self.conn);
-        self.pump();
-    }
-
-    /// Does what the consumer and the world ask until neither has anything left to do.
+    /// Does what the members and the world ask until none has anything left to do.
     pub fn pump(&mut self) {
+        let now = self.clock.now();
         loop {
             let mut progressed = false;
-            while let Some(action) = self.consumer.poll_action() {
-                progressed = true;
-                self.act(action);
-            }
-            let output = self.world.output(self.conn);
-            if !output.is_empty() {
-                progressed = true;
-                self.answer(&output);
-            }
-            // The world closed the connection, or the test did: connect again.
-            if !self.world.is_open(self.conn) {
-                progressed = true;
-                self.reconnect();
+            for member in &mut self.members {
+                while let Some(action) = member.consumer.poll_action() {
+                    progressed = true;
+                    member.act(&mut self.world, action);
+                }
+                let output = self.world.output(member.conn);
+                if !output.is_empty() {
+                    progressed = true;
+                    member.answer(&output, now);
+                }
+                // The world closed the connection, or the test did: connect again.
+                if !self.world.is_open(member.conn) {
+                    progressed = true;
+                    member.reconnect(&mut self.world, now);
+                }
             }
             if !progressed {
                 return;
             }
         }
     }
+}
 
-    fn handshake(&mut self) {
-        let connect =
-            CommandConnect { client_version: "testkit".into(), protocol_version: Some(21), ..Default::default() };
-        self.write(&BaseCommand { r#type: Type::CONNECT.into(), connect: connect.into(), ..Default::default() });
-        let _connected = self.world.output(self.conn);
-    }
-
-    fn reconnect(&mut self) {
-        self.world.disconnected(self.conn);
-        self.conn = self.world.connect();
-        self.handshake();
+impl Member {
+    fn reconnect(&mut self, world: &mut World, now: Instant) {
+        world.disconnected(self.conn);
+        self.conn = world.connect();
+        handshake(world, self.conn);
         // What was registered or subscribing on the old connection is gone with it, a consumer being closed too.
         self.closing.clear();
-        let now = self.clock.now();
         for (_, generation) in std::mem::take(&mut self.registered) {
             self.consumer.on_disconnected(generation, now);
         }
@@ -174,7 +189,7 @@ impl ConsumerHarness {
         }
     }
 
-    fn act(&mut self, action: Action) {
+    fn act(&mut self, world: &mut World, action: Action) {
         match action {
             Action::Connect { generation } => {
                 let (consumer_id, request_id) = (self.next_id, self.next_id + 1);
@@ -182,9 +197,9 @@ impl ConsumerHarness {
                 let mut command = self.consumer.subscribe_command(consumer_id);
                 command.subscribe.get_or_insert_default().request_id = request_id;
                 self.subscribing.insert(request_id, (generation, consumer_id));
-                self.write(&command);
+                write(world, self.conn, &command);
             }
-            Action::Send(command) => self.write(&command),
+            Action::Send(command) => write(world, self.conn, &command),
             Action::CloseConsumer { generation } => {
                 let registered = self.registered.iter().find(|(_, g)| **g == generation);
                 let (&consumer_id, _) = registered.expect("a registered consumer to close");
@@ -192,21 +207,21 @@ impl ConsumerHarness {
                 self.next_id += 1;
                 self.closing.insert(request_id, consumer_id);
                 let close = CommandCloseConsumer { consumer_id, request_id, ..Default::default() };
-                self.write(&BaseCommand {
+                let close = BaseCommand {
                     r#type: Type::CLOSE_CONSUMER.into(),
                     close_consumer: close.into(),
                     ..Default::default()
-                });
+                };
+                write(world, self.conn, &close);
             }
             Action::Subscribed(result) => self.subscribed = Some(result),
             Action::Closed => self.closed = true,
         }
     }
 
-    fn answer(&mut self, output: &[u8]) {
+    fn answer(&mut self, output: &[u8], now: Instant) {
         let decoder = FrameDecoder::default();
         let mut buf = BytesMut::from(output);
-        let now = self.clock.now();
         while let Some(frame) = decoder.decode(&mut buf).expect("the world sent a bad frame") {
             let command = BaseCommand::decode_from_slice(&frame.command).expect("undecodable command");
             let EnumValue::Known(kind) = command.r#type else { panic!("unknown command {command:?}") };
@@ -235,6 +250,15 @@ impl ConsumerHarness {
                     let section = frame.payload.as_ref().expect("a message without a payload");
                     self.consumer.on_message(generation, &command.message, section);
                 }
+                // The consumer is registered, or still subscribing: the broker can tell it before it answers.
+                Type::ACTIVE_CONSUMER_CHANGE => {
+                    let change = &command.active_consumer_change;
+                    let subscribing = self.subscribing.values().find(|(_, id)| *id == change.consumer_id);
+                    let generation = self.registered.get(&change.consumer_id).or(subscribing.map(|(g, _)| g));
+                    let generation = *generation.expect("news for a consumer of the connection");
+                    let active = self.consumer.on_active_consumer_change(generation, change.is_active == Some(true));
+                    self.active.extend(active);
+                }
                 Type::REACHED_END_OF_TOPIC => {
                     let generation = self.registered[&command.reachedEndOfTopic.consumer_id];
                     self.consumer.on_reached_end_of_topic(generation);
@@ -248,10 +272,16 @@ impl ConsumerHarness {
             }
         }
     }
+}
 
-    fn write(&mut self, command: &BaseCommand) {
-        let mut buf = BytesMut::new();
-        encode_command(command, &mut buf).unwrap();
-        self.world.input(self.conn, &buf);
-    }
+fn handshake(world: &mut World, conn: ConnId) {
+    let connect = CommandConnect { client_version: "testkit".into(), protocol_version: Some(21), ..Default::default() };
+    write(world, conn, &BaseCommand { r#type: Type::CONNECT.into(), connect: connect.into(), ..Default::default() });
+    let _connected = world.output(conn);
+}
+
+fn write(world: &mut World, conn: ConnId, command: &BaseCommand) {
+    let mut buf = BytesMut::new();
+    encode_command(command, &mut buf).unwrap();
+    world.input(conn, &buf);
 }

@@ -47,7 +47,7 @@
 //! `dispatcherMaxRoundRobinBatchSize`; and tells a consumer the topic ended once, where the broker tells it again on
 //! later acks and reads.
 //!
-//! Exclusive subscriptions and `Key_Shared` ones by entry bucket, and rewinds, are in the `subscriptions` module; the
+//! Exclusive, Failover and `Key_Shared` subscriptions, and rewinds, are in the `subscriptions` module; the
 //! controller, which registers Stream and Checkpoint consumers and assigns them segments, in [`controller`].
 
 pub mod controller;
@@ -156,6 +156,8 @@ struct Subscription {
     next: usize,
     /// Its type, which the first of its consumers sets.
     kind: subscriptions::Kind,
+    /// A Failover subscription's active consumer: `(connection, consumer id)`.
+    active: Option<(ConnId, u64)>,
 }
 
 #[derive(Debug)]
@@ -174,6 +176,8 @@ struct Consumer {
     /// Whether its schema is `AUTO_CONSUME`'s, which the broker doesn't count as a consumer of the segment when it
     /// checks a schema.
     auto_consume: bool,
+    /// The hash ranges it declared on a `Key_Shared` subscription: on a sticky one, the hashes it takes.
+    ranges: Vec<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -1295,10 +1299,20 @@ impl World {
             pending: BTreeSet::new(),
             ended: false,
             auto_consume: subscribe.schema.as_option().is_some_and(|schema| schema.r#type == SchemaKind::AutoConsume),
+            ranges: subscriptions::hash_ranges(subscribe),
         });
         let place = (topic.clone(), segment, subscribe.subscription.clone());
         self.conn(conn).consumers.insert(id, place);
+        let elected = self.elect(&topic, segment, &subscribe.subscription);
+        // A consumer that joins a Failover subscription without changing its active consumer learns it isn't the
+        // active one before the answer to its subscribe.
+        if elected == Some(false) {
+            self.push(conn, subscriptions::active_consumer_change(id, false));
+        }
         self.push(conn, reply::success(request_id));
+        if elected == Some(true) {
+            self.notify_active(&topic, segment, &subscribe.subscription);
+        }
         // A consumer that joins a subscription at the end of a terminated segment learns it right away.
         self.dispatch(&topic, segment);
     }
@@ -1362,7 +1376,8 @@ impl World {
     }
 
     /// Takes a consumer off its subscription: the entries it had pending wait to go out again. As in the broker,
-    /// that is no redelivery to count, and the counts go once the last consumer goes.
+    /// that is no redelivery to count, and the counts go once the last consumer goes. A Failover subscription elects
+    /// its active consumer again.
     fn remove_consumer(&mut self, conn: ConnId, id: u64, (topic, segment, name): &(String, u64, String)) {
         let sub = self.subscription(topic, *segment, name);
         let consumer = sub.consumers.remove(sub.position(conn, id));
@@ -1374,6 +1389,9 @@ impl World {
                 let seg = self.topics.get_mut(topic).unwrap().segments.get_mut(segment).unwrap();
                 seg.subscriptions.remove(name);
             }
+        }
+        if self.elect(topic, *segment, name) == Some(true) {
+            self.notify_active(topic, *segment, name);
         }
     }
 
