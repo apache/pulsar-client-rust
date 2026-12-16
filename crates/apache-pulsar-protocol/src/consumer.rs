@@ -25,14 +25,18 @@
 //!
 //! - **Flow control.** Once subscribed, it grants the broker the receiver queue size in permits, then grants more,
 //!   in one `CommandFlow`, each time the application has taken half as many messages. A message it leaves out
-//!   (acknowledged already in its batch, compacted out, or in an entry it can't read) counts as taken.
+//!   (a duplicate, compacted out, or in an entry it can't read) counts as taken. Those the broker says are acknowledged
+//!   already, in a batch it delivers again, don't: it counts no permit for them.
 //! - **Acknowledgments** are grouped: those made within the ack group time go out in one `CommandAck`, or at once
-//!   when the group reaches its maximum size. An ack of a message in a batch acknowledges its index, and the broker
-//!   drops the entry once every index is acknowledged. Acks are fire and forget: nothing waits for the broker.
+//!   when the group reaches its maximum size. A batch is acknowledged whole once every message of it is. Until then,
+//!   with batch-index acks, an ack of it names the messages left, the only ones the broker delivers again: if it keeps
+//!   track of them, which 4.0's doesn't by default. Acks are fire and forget: nothing waits for the broker.
+//! - **Duplicates.** A message that the broker delivers again while its ack still waits to go out, or at or before the
+//!   last cumulative ack, is dropped.
 //! - **Cumulative acks** acknowledge every message up to a position. On an Exclusive or Failover subscription one
-//!   `CommandAck` carries it. A `Key_Shared` subscription by entry bucket forbids them: the consumer acknowledges one by
-//!   one every message it gave the application up to the one at the position, in the order it gave them
-//!   (*key-shared* §4).
+//!   `CommandAck` carries it; at a message of a batch not acknowledged whole, without batch-index acks, it goes up to
+//!   the entry before. A `Key_Shared` subscription by entry bucket forbids them: the consumer acknowledges one by one
+//!   every message it gave the application up to the one at the position, in the order it gave them (*key-shared* §4).
 //! - **`Key_Shared`** subscriptions take keys by entry bucket, the V5 consumers' way, or by key, Java v4's: the broker
 //!   splits the key hashes over the consumers, or each consumer takes the hash ranges it names ([`KeyShared`]).
 //! - **Failover.** The broker tells each consumer whether it is the active one. The consumer passes that on
@@ -41,9 +45,19 @@
 //!   tells when the application has acknowledged everything it was given. It never acknowledges anything itself. The
 //!   Stream consumer drains a segment before it lets go of it (*key-shared* §4).
 //! - **Negative acks** wait out the negative ack delay, then go out together as one
-//!   `CommandRedeliverUnacknowledgedMessages` per thousand entries. A batch comes back whole, as in Java.
+//!   `CommandRedeliverUnacknowledgedMessages` per thousand entries. A batch comes back whole, as in Java: the consumer
+//!   drops what the application hasn't taken of it yet.
+//! - **The ack timeout**, if there is one, asks in the same way for the entries the application took and didn't
+//!   acknowledge in time. Java's tracks the messages the same way: by entry, from the first message of it taken.
+//! - **Asking for everything again.** An Exclusive or Failover subscription is delivered in order, so asking for an entry
+//!   again asks for every message not acknowledged, as [`SegmentConsumer::redeliver_unacknowledged`] does on any. The
+//!   consumer drops the messages it has in, and starts a new epoch, which the broker puts on the messages it delivers
+//!   from then on. One of an earlier epoch was on its way already: it comes again, so it is dropped.
+//! - **Non-persistent topics** keep no message to deliver again, and give each one the id `0:0`. There, as in Java, acks
+//!   and the ack timeout do nothing, nor do negative acks here.
 //! - **Reconnecting.** After a connection loss it drops the messages the application hasn't taken, since the broker
-//!   delivers them again, and subscribes again with backoff. The acks made meanwhile go out before the new permits.
+//!   delivers them again, and subscribes again with backoff. The acks made meanwhile go out before the new permits. The
+//!   negative acks and the ack timeouts still waiting are dropped: the broker delivers their messages again at once.
 //! - **The end of the topic.** The broker sends `CommandReachedEndOfTopic` to the consumers of a terminated segment
 //!   once their subscription has acknowledged everything there. [`SegmentConsumer::is_drained`] then tells the layer
 //!   above that it can let the segment go.
@@ -58,6 +72,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
+use crate::ack_timeout::AckTimeout;
 use crate::backoff::{Backoff, Jitter};
 use crate::entry::{self, ReceivedMessage};
 use crate::frame::PayloadSection;
@@ -73,6 +88,13 @@ use crate::proto::{
 
 /// How many entries one `CommandRedeliverUnacknowledgedMessages` names at most, as in Java.
 const REDELIVER_CHUNK: usize = 1000;
+
+/// How many batches acknowledged only in part the consumer keeps track of at most: as many as the messages the broker
+/// leaves unacknowledged on a consumer, by default.
+const MAX_PARTIAL_BATCHES: usize = 50_000;
+
+/// How long a negative ack waits at least, as in Java.
+const MIN_NEGATIVE_ACK_DELAY: Duration = Duration::from_millis(100);
 
 const RECONNECT_BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(60));
 
@@ -91,8 +113,18 @@ pub struct ConsumerOptions {
     pub ack_group_time: Duration,
     /// How many acks go out at once, whatever the time.
     pub max_ack_group_size: usize,
-    /// How long a negatively acknowledged message waits before the broker is asked to deliver it again.
+    /// Whether the broker hears of the messages acknowledged in a batch not acknowledged whole yet. It then delivers
+    /// only the others again, if it keeps track of them: 4.0's doesn't by default, and ignores such an ack.
+    pub batch_index_acks: bool,
+    /// How long a negatively acknowledged message waits before the broker is asked to deliver it again: 100 ms at
+    /// least.
     pub negative_ack_delay: Duration,
+    /// How long the application has to acknowledge a message it took before the broker is asked to deliver it again.
+    /// Zero for as long as it wants.
+    pub ack_timeout: Duration,
+    /// How often the consumer looks for messages past the ack timeout, which can thus come that much later. The ack
+    /// timeout itself, if that is shorter.
+    pub ack_timeout_tick: Duration,
     pub priority_level: Option<i32>,
     /// The subscription's properties, set when it is created.
     pub subscription_properties: Vec<(String, String)>,
@@ -174,7 +206,10 @@ impl Default for ConsumerOptions {
             receiver_queue_size: 1000,
             ack_group_time: Duration::from_millis(100),
             max_ack_group_size: 1000,
+            batch_index_acks: true,
             negative_ack_delay: Duration::from_secs(60),
+            ack_timeout: Duration::ZERO,
+            ack_timeout_tick: Duration::from_secs(1),
             priority_level: None,
             subscription_properties: Vec::new(),
             properties: Vec::new(),
@@ -228,7 +263,11 @@ enum Link {
 }
 
 /// An entry, by ledger and entry id.
-type EntryKey = (u64, u64);
+pub(crate) type EntryKey = (i64, i64);
+
+fn entry_key(id: &EntryId) -> EntryKey {
+    (id.ledger_id, id.entry_id)
+}
 
 /// See the module documentation.
 #[derive(Debug)]
@@ -236,6 +275,8 @@ pub struct SegmentConsumer {
     options: ConsumerOptions,
     segment_id: i64,
     topic: String,
+    /// Whether the topic keeps its messages, and gives each entry an id.
+    persistent: bool,
     link: Link,
     generation: u64,
     subscribed_once: bool,
@@ -246,10 +287,13 @@ pub struct SegmentConsumer {
     incoming: VecDeque<ReceivedMessage>,
     /// Messages taken, or left out, since the last permits went out.
     taken: u32,
-    /// Acks waiting to go out: whole entries, and the batches with only some indexes acknowledged, as the bitset of
-    /// their indexes still unacknowledged.
+    /// Acks waiting to go out: of whole entries, and of a part of a batch, whatever `unacked` doesn't have of it.
     acks: BTreeSet<EntryKey>,
-    batch_acks: BTreeMap<EntryKey, Vec<u64>>,
+    batch_acks: BTreeSet<EntryKey>,
+    /// What is left to acknowledge of the batches that the application acknowledged, or was given, only in part,
+    /// whether the ack of that part is out or not. Once nothing is, the batch is acknowledged whole. Losing track of one
+    /// is safe, since the broker may then deliver it again: past [`MAX_PARTIAL_BATCHES`], the first ones go.
+    unacked: BTreeMap<EntryKey, AckSet>,
     /// The cumulative ack waiting to go out.
     cumulative: Option<EntryId>,
     /// The last cumulative ack that went out on this registration: one at or before it adds nothing. The next
@@ -258,6 +302,9 @@ pub struct SegmentConsumer {
     ack_deadline: Option<Instant>,
     /// Negatively acknowledged entries, and when to ask for them again.
     nacks: BTreeMap<EntryKey, Instant>,
+    ack_timeout: AckTimeout,
+    /// How many times everything was asked for again, on an Exclusive or Failover subscription.
+    epoch: u64,
     /// On a `Key_Shared` subscription by entry bucket, the messages given to the application and not acknowledged
     /// yet, in the order given, which a redelivery takes out of the segment's order. A message given again keeps its
     /// place.
@@ -283,10 +330,14 @@ impl SegmentConsumer {
     /// A consumer of segment `segment_id`, whose topic is `topic`, subscribing now.
     pub fn new(options: ConsumerOptions, segment_id: i64, topic: String, now: Instant) -> Self {
         let first_deadline = now + options.operation_timeout;
+        let persistent = !topic.starts_with("non-persistent://");
+        let ack_timeout = if persistent { options.ack_timeout } else { Duration::ZERO };
         let mut consumer = Self {
+            ack_timeout: AckTimeout::new(ack_timeout, options.ack_timeout_tick, now),
             options,
             segment_id,
             topic,
+            persistent,
             link: Link::Connecting { generation: 1 },
             generation: 1,
             subscribed_once: false,
@@ -296,11 +347,13 @@ impl SegmentConsumer {
             incoming: VecDeque::new(),
             taken: 0,
             acks: BTreeSet::new(),
-            batch_acks: BTreeMap::new(),
+            batch_acks: BTreeSet::new(),
+            unacked: BTreeMap::new(),
             cumulative: None,
             cumulative_sent: None,
             ack_deadline: None,
             nacks: BTreeMap::new(),
+            epoch: 0,
             given: VecDeque::new(),
             given_ids: BTreeSet::new(),
             last_given: None,
@@ -370,6 +423,7 @@ impl SegmentConsumer {
             // A reader's subscription lasts as long as its consumer, and starts after its position.
             durable: self.position.map(|_| false),
             start_message_id: self.position.map(|position| position.to_proto()).into(),
+            consumer_epoch: Some(self.epoch),
             ..Default::default()
         };
         BaseCommand { r#type: Type::SUBSCRIBE.into(), subscribe: subscribe.into(), ..Default::default() }
@@ -434,8 +488,11 @@ impl SegmentConsumer {
         if !std::mem::replace(&mut self.subscribed_once, true) {
             self.actions.push_back(Action::Subscribed(Ok(())));
         }
-        // The acks made while subscribing go first, as in Java.
+        // The acks made while subscribing go first, as in Java. The broker delivers again all that they leave: nothing
+        // waits to be asked for.
         self.flush_acks();
+        self.nacks.clear();
+        self.ack_timeout.clear();
         self.taken = 0;
         self.send(flow(consumer_id, self.options.receiver_queue_size));
     }
@@ -474,25 +531,55 @@ impl SegmentConsumer {
         match entry::decode(self.segment_id, message, section) {
             Ok(decoded) => {
                 self.taken += decoded.skipped;
-                for message in decoded.messages {
-                    // A reader leaves out what it read before it subscribed.
-                    if self.position.is_some_and(|position| reached(&position, &message.id.entry)) {
-                        self.taken += 1;
-                    } else {
-                        self.incoming.push_back(message);
-                    }
+                if message.consumer_epoch.is_some_and(|epoch| epoch < self.epoch) {
+                    // On its way since before everything was asked for again.
+                    self.taken += decoded.messages.len() as u32;
+                } else {
+                    self.receive(decoded.messages);
                 }
             }
             Err(error) => {
                 // A corrupt entry is dropped with the reason; one this client can't read stays unacknowledged.
-                let id = &message.message_id;
                 if let Some(validation) = error.validation_error() {
-                    self.send(ack(consumer_id, vec![entry_id(id.ledgerId, id.entryId)], Some(validation)));
+                    let key = entry_key(&EntryId::from_proto(&message.message_id));
+                    self.send(ack(consumer_id, vec![entry_id(key)], Some(validation)));
                 }
                 self.taken += 1;
             }
         }
         self.grant_permits();
+    }
+
+    /// Queues the messages of an entry for the application, less those a reader read before it subscribed, and the
+    /// duplicates of messages acknowledged already. They count as taken.
+    fn receive(&mut self, messages: Vec<ReceivedMessage>) {
+        let Some(EntryId { batch_size, .. }) = messages.first().map(|message| message.id.entry) else { return };
+        let key = entry_key(&messages[0].id.entry);
+        let whole = self.acks.contains(&key);
+        let part = if self.batch_acks.contains(&key) { self.unacked.get(&key) } else { None };
+        let queued = self.incoming.len();
+        for message in messages {
+            let id = &message.id.entry;
+            let read = self.position.is_some_and(|position| reached(&position, id));
+            let acknowledged = whole
+                || self.is_covered(id)
+                || part.zip(index_in_batch(id)).is_some_and(|(left, index)| !left.contains(index));
+            if read || acknowledged {
+                self.taken += 1;
+            } else {
+                self.incoming.push_back(message);
+            }
+        }
+        // What is queued is what there is to acknowledge, whatever was acknowledged of the batch before. A reader
+        // acknowledges none.
+        let given = self.incoming.range(queued..);
+        if given.len() == batch_size as usize {
+            self.unacked.remove(&key);
+        } else if given.len() > 0 && batch_size > 1 && self.position.is_none() {
+            let mut left = AckSet::none(batch_size);
+            given.filter_map(|message| index_in_batch(&message.id.entry)).for_each(|index| left.insert(index));
+            *self.left_of(key, batch_size) = left;
+        }
     }
 
     /// The broker says, for the consumer of `generation`, whether it is the active consumer of its Failover
@@ -550,6 +637,7 @@ impl SegmentConsumer {
         if let Some(position) = &mut self.position {
             *position = message.id.entry;
         }
+        self.ack_timeout.hold(entry_key(&message.id.entry));
         self.taken += 1;
         self.grant_permits();
         if self.by_bucket() {
@@ -569,6 +657,9 @@ impl SegmentConsumer {
 
     /// Acknowledges a message this consumer delivered.
     pub fn acknowledge(&mut self, id: &EntryId, now: Instant) {
+        if !self.persistent {
+            return;
+        }
         if self.given_ids.remove(id) {
             self.given.retain(|given| given != id);
         }
@@ -578,13 +669,18 @@ impl SegmentConsumer {
 
     /// Acknowledges every message up to and including `position` (*client-behavior* §6). On an Exclusive or Failover
     /// subscription, one cumulative ack carries it, unless one at or after it went out already on this registration.
+    ///
     /// A `Key_Shared` subscription by entry bucket forbids cumulative acks: every message given to the application up
     /// to the one at `position`, in the order given, is acknowledged on its own (*key-shared* §4). Not by position, as
     /// the spec says: a redelivery, such as the messages of a member that crashed, can come after messages further on
     /// in the segment. By position, an ack of the redelivered message would leave those given before it, which a drain
     /// then waits for in vain, and an ack of one of those would cover a redelivered message the application took later.
+    ///
     /// Not for a Shared subscription, nor a `Key_Shared` one by key, where Java v4 refuses cumulative acks.
     pub fn acknowledge_cumulative(&mut self, position: &EntryId, now: Instant) {
+        if !self.persistent {
+            return;
+        }
         if self.by_bucket() {
             if self.given_ids.contains(position) {
                 while let Some(id) = self.given.pop_front() {
@@ -599,26 +695,101 @@ impl SegmentConsumer {
             return;
         }
         self.acked_up_to = self.acked_up_to.max(Some(*position));
-        if Some(*position) <= self.cumulative.max(self.cumulative_sent) {
+        if self.is_covered(position) {
             return;
         }
-        self.cumulative = Some(*position);
-        self.group_acks(now);
+        // What the ack covers: the whole entry, but for the messages left in its batch.
+        let mut ack = EntryId { batch_index: -1, batch_size: 0, ..*position };
+        if let Some(index) = index_in_batch(position) {
+            let left = self.left_of(entry_key(position), position.batch_size);
+            left.remove_up_to(index);
+            if !left.is_empty() {
+                if self.options.batch_index_acks {
+                    ack = *position;
+                } else {
+                    ack.entry_id -= 1;
+                }
+            }
+        }
+        // The first entry it doesn't cover whole.
+        let next = (ack.ledger_id, if ack.batch_index < 0 { ack.entry_id.saturating_add(1) } else { ack.entry_id });
+        self.unacked.extract_if(..next, |_, _| true).for_each(drop);
+        self.nacks.extract_if(..next, |_, _| true).for_each(drop);
+        self.ack_timeout.release_before(next);
+        if !self.is_covered(&ack) {
+            self.cumulative = Some(ack);
+            self.group_acks(now);
+        }
     }
 
-    /// Asks for a message again after the negative ack delay. The broker delivers its whole entry again.
+    /// Whether a cumulative ack waiting to go out, or the last one out on this registration, covers `id`.
+    fn is_covered(&self, id: &EntryId) -> bool {
+        self.cumulative.or(self.cumulative_sent).is_some_and(|ack| covers(&ack, id))
+    }
+
+    /// Asks for a message again after the negative ack delay. The broker delivers its whole entry again, and on an
+    /// Exclusive or Failover subscription every message not acknowledged. Another negative ack of the same entry
+    /// doesn't start the delay again.
     pub fn negative_acknowledge(&mut self, id: &EntryId, now: Instant) {
-        self.nacks.insert((id.ledger_id as u64, id.entry_id as u64), now + self.options.negative_ack_delay);
+        if !self.persistent {
+            return;
+        }
+        let key = entry_key(id);
+        self.ack_timeout.release(&key);
+        self.nacks.entry(key).or_insert(now + self.options.negative_ack_delay.max(MIN_NEGATIVE_ACK_DELAY));
+    }
+
+    /// Asks the broker to deliver again every message not acknowledged, as Java v4's
+    /// `redeliverUnacknowledgedMessages()`: on an Exclusive or Failover subscription in order, from the first one. The
+    /// messages in are dropped, and so are the negative acks and the ack timeouts waiting, since all of them come again.
+    /// While it isn't subscribed it does nothing: the broker delivers them again on its own once it is.
+    pub fn redeliver_unacknowledged(&mut self) {
+        let Link::Ready { consumer_id, .. } = self.link else { return };
+        if !self.persistent {
+            return;
+        }
+        // The broker doesn't deliver again what it knows to be acknowledged.
+        self.flush_acks();
+        self.taken += self.incoming.len() as u32;
+        self.incoming.clear();
+        self.nacks.clear();
+        self.ack_timeout.clear();
+        let epoch = self.in_order().then(|| {
+            self.epoch += 1;
+            self.epoch
+        });
+        self.send(redeliver(consumer_id, Vec::new(), epoch));
+        self.grant_permits();
+    }
+
+    /// Asks the broker to deliver entries again, as [`SegmentConsumer::redeliver_unacknowledged`] does everything.
+    fn redeliver_entries(&mut self, entries: BTreeSet<EntryKey>) {
+        let Link::Ready { consumer_id, .. } = self.link else { return };
+        if entries.is_empty() {
+            return;
+        }
+        if self.in_order() {
+            return self.redeliver_unacknowledged();
+        }
+        self.flush_acks();
+        for key in &entries {
+            self.nacks.remove(key);
+            self.ack_timeout.release(key);
+        }
+        let queued = self.incoming.len();
+        self.incoming.retain(|message| !entries.contains(&entry_key(&message.id.entry)));
+        self.taken += (queued - self.incoming.len()) as u32;
+        let ids: Vec<MessageIdData> = entries.into_iter().map(entry_id).collect();
+        for chunk in ids.chunks(REDELIVER_CHUNK) {
+            self.send(redeliver(consumer_id, chunk.to_vec(), None));
+        }
+        self.grant_permits();
     }
 
     /// Whether the segment is done for this consumer: its topic is terminated, the subscription acknowledged
     /// everything there, and this consumer has nothing left to deliver or to acknowledge.
     pub fn is_drained(&self) -> bool {
-        self.end_of_topic
-            && self.incoming.is_empty()
-            && self.acks.is_empty()
-            && self.batch_acks.is_empty()
-            && self.cumulative.is_none()
+        self.end_of_topic && self.incoming.is_empty() && !self.acks_waiting()
     }
 
     /// Stops giving the application messages, to drain the consumer before it closes: the messages in stay for the
@@ -633,6 +804,11 @@ impl SegmentConsumer {
         self.given.is_empty() && self.last_given <= self.acked_up_to
     }
 
+    /// Whether the broker delivers the subscription in order, to one consumer at a time.
+    fn in_order(&self) -> bool {
+        matches!(self.options.sub_type, SubType::Exclusive | SubType::Failover)
+    }
+
     /// Whether it is a `Key_Shared` consumer by entry bucket, which keeps what it gave the application in order.
     fn by_bucket(&self) -> bool {
         self.options.sub_type == SubType::Key_Shared && matches!(self.options.key_shared, KeyShared::Buckets(_))
@@ -645,11 +821,12 @@ impl SegmentConsumer {
         self.link == Link::Closed
     }
 
-    /// Closes the consumer: its acks go out first. The messages not taken yet, and the negative acks still
-    /// waiting, are dropped: the broker delivers those messages again. Can be called again.
+    /// Closes the consumer: its acks go out first. The messages not taken yet, and the negative acks and ack timeouts
+    /// still waiting, are dropped: the broker delivers those messages again. Can be called again.
     pub fn close(&mut self) {
         self.incoming.clear();
         self.nacks.clear();
+        self.ack_timeout.clear();
         match self.link {
             Link::Ready { generation, .. } => {
                 self.flush_acks();
@@ -668,31 +845,24 @@ impl SegmentConsumer {
         }
     }
 
-    /// When the consumer next has something to do: send its acks, ask for negatively acknowledged messages, or
-    /// subscribe again.
+    /// When the consumer next has something to do: send its acks, ask for messages negatively acknowledged or past
+    /// their ack timeout, or subscribe again.
     pub fn poll_timeout(&self) -> Option<Instant> {
         let retry = match self.link {
             Link::Idle { retry_at } => Some(retry_at),
             _ => None,
         };
-        [retry, self.ack_deadline, self.nacks.values().min().copied()].into_iter().flatten().min()
+        let nack = self.nacks.values().min().copied();
+        [retry, self.ack_deadline, nack, self.ack_timeout.next_tick()].into_iter().flatten().min()
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.ack_deadline.is_some_and(|deadline| deadline <= now) {
             self.flush_acks();
         }
-        let due: Vec<EntryKey> = self.nacks.iter().filter(|(_, at)| **at <= now).map(|(key, _)| *key).collect();
-        for key in &due {
-            self.nacks.remove(key);
-        }
-        // Not subscribed: the broker delivers everything unacknowledged again on its own.
-        if let Link::Ready { consumer_id, .. } = self.link {
-            for chunk in due.chunks(REDELIVER_CHUNK) {
-                let ids = chunk.iter().map(|(ledger, entry)| entry_id(*ledger, *entry)).collect();
-                self.send(redeliver(consumer_id, ids));
-            }
-        }
+        let mut due = self.ack_timeout.expire(now);
+        due.extend(self.nacks.extract_if(.., |_, at| *at <= now).map(|(key, _)| key));
+        self.redeliver_entries(due);
         if let Link::Idle { retry_at } = self.link
             && retry_at <= now
         {
@@ -726,31 +896,47 @@ impl SegmentConsumer {
         }
     }
 
-    /// Takes note of an individual ack: a whole entry, or one index of a batch.
+    /// Takes note of an individual ack: of a whole entry, or of one message of a batch, which is the whole entry once no
+    /// other is left. Nothing asks for an entry again once it is acknowledged whole.
     fn record_ack(&mut self, id: &EntryId) {
-        let key = (id.ledger_id as u64, id.entry_id as u64);
-        self.nacks.remove(&key);
-        if id.batch_index < 0 || id.batch_size <= 1 {
-            self.batch_acks.remove(&key);
-            self.acks.insert(key);
-        } else {
-            let unacked = self.batch_acks.entry(key).or_insert_with(|| all_set(id.batch_size as usize));
-            let index = id.batch_index as usize;
-            unacked[index / 64] &= !(1 << (index % 64));
-            if unacked.iter().all(|word| *word == 0) {
-                self.batch_acks.remove(&key);
-                self.acks.insert(key);
+        let key = entry_key(id);
+        if let Some(index) = index_in_batch(id) {
+            let left = self.left_of(key, id.batch_size);
+            left.remove(index);
+            if !left.is_empty() {
+                if self.options.batch_index_acks {
+                    self.batch_acks.insert(key);
+                }
+                return;
             }
         }
+        self.unacked.remove(&key);
+        self.batch_acks.remove(&key);
+        self.nacks.remove(&key);
+        self.ack_timeout.release(&key);
+        self.acks.insert(key);
     }
 
-    /// Sends the acks waiting at once if the group is full or there is no grouping, else at the ack group time.
+    /// What is left to acknowledge of a batch, to change it: all of it, if nothing is known of it.
+    fn left_of(&mut self, key: EntryKey, batch_size: i32) -> &mut AckSet {
+        if self.unacked.len() >= MAX_PARTIAL_BATCHES && !self.unacked.contains_key(&key) {
+            self.unacked.pop_first();
+        }
+        self.unacked.entry(key).or_insert_with(|| AckSet::all(batch_size))
+    }
+
+    fn acks_waiting(&self) -> bool {
+        !self.acks.is_empty() || !self.batch_acks.is_empty() || self.cumulative.is_some()
+    }
+
+    /// Sends the acks waiting, if any, at once if the group is full or there is no grouping, else at the ack group
+    /// time.
     fn group_acks(&mut self, now: Instant) {
         if self.options.ack_group_time.is_zero()
             || self.acks.len() + self.batch_acks.len() >= self.options.max_ack_group_size
         {
             self.flush_acks();
-        } else {
+        } else if self.acks_waiting() {
             self.ack_deadline.get_or_insert(now + self.options.ack_group_time);
         }
     }
@@ -763,18 +949,14 @@ impl SegmentConsumer {
             self.cumulative_sent = Some(position);
             self.send(cumulative_ack(consumer_id, &position));
         }
-        if self.acks.is_empty() && self.batch_acks.is_empty() {
-            return;
+        // Whole entries first, then batch indexes, as Java writes them. A batch not tracked any more is under the
+        // cumulative ack, or too old to matter.
+        let part = |key| Some(MessageIdData { ack_set: self.unacked.get(&key)?.words(), ..entry_id(key) });
+        let parts = std::mem::take(&mut self.batch_acks).into_iter().filter_map(part);
+        let ids: Vec<MessageIdData> = std::mem::take(&mut self.acks).into_iter().map(entry_id).chain(parts).collect();
+        if !ids.is_empty() {
+            self.send(ack(consumer_id, ids, None));
         }
-        // Whole entries first, then batch indexes, as Java writes them.
-        let mut ids: Vec<MessageIdData> =
-            std::mem::take(&mut self.acks).into_iter().map(|(ledger, entry)| entry_id(ledger, entry)).collect();
-        for ((ledger, entry), unacked) in std::mem::take(&mut self.batch_acks) {
-            let mut id = entry_id(ledger, entry);
-            id.ack_set = unacked.into_iter().map(|word| word as i64).collect();
-            ids.push(id);
-        }
-        self.send(ack(consumer_id, ids, None));
     }
 
     fn send(&mut self, command: BaseCommand) {
@@ -793,17 +975,64 @@ pub fn reached(position: &EntryId, id: &EntryId) -> bool {
     }
 }
 
-/// The bitset of a batch of `size` messages with every index set, in `u64` words.
-fn all_set(size: usize) -> Vec<u64> {
-    let mut words = vec![u64::MAX; size.div_ceil(64)];
-    if !size.is_multiple_of(64) {
-        words[size / 64] = (1 << (size % 64)) - 1;
-    }
-    words
+/// Whether a cumulative ack at `ack` covers the message `id`, as Java's `LastCumulativeAck` compares them: one at a whole
+/// entry covers every message of it, and one at a message of a batch those up to it.
+fn covers(ack: &EntryId, id: &EntryId) -> bool {
+    let index = |id: &EntryId| if id.batch_index < 0 { i32::MAX } else { id.batch_index };
+    (entry_key(id), index(id)) <= (entry_key(ack), index(ack))
 }
 
-fn entry_id(ledger: u64, entry: u64) -> MessageIdData {
-    MessageIdData { ledgerId: ledger, entryId: entry, ..Default::default() }
+/// A message's index in its batch, or `None` if it is a whole entry: in no batch, or alone in one.
+fn index_in_batch(id: &EntryId) -> Option<usize> {
+    (id.batch_size > 1).then_some(id.batch_index)?.try_into().ok()
+}
+
+/// The messages left to acknowledge in a batch, laid out as an ack's `ack_set`: a Java `BitSet`, in 64-bit words, with a
+/// bit set for each of them. Like a `BitSet`, it takes an index past its end for one not in it.
+#[derive(Debug)]
+struct AckSet(Vec<u64>);
+
+impl AckSet {
+    fn none(batch_size: i32) -> Self {
+        Self(vec![0; (batch_size as usize).div_ceil(64)])
+    }
+
+    fn all(batch_size: i32) -> Self {
+        let word = |from: i32| u64::MAX >> (64 - (batch_size - from).min(64));
+        Self((0..batch_size).step_by(64).map(word).collect())
+    }
+
+    fn insert(&mut self, index: usize) {
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+
+    fn remove(&mut self, index: usize) {
+        if let Some(word) = self.0.get_mut(index / 64) {
+            *word &= !(1 << (index % 64));
+        }
+    }
+
+    fn remove_up_to(&mut self, index: usize) {
+        for (word, from) in self.0.iter_mut().zip((0..).step_by(64)) {
+            *word &= u64::MAX.unbounded_shl((index + 1).saturating_sub(from) as u32);
+        }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.0.get(index / 64).is_some_and(|word| word >> (index % 64) & 1 == 1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
+    fn words(&self) -> Vec<i64> {
+        self.0.iter().map(|word| *word as i64).collect()
+    }
+}
+
+fn entry_id((ledger, entry): EntryKey) -> MessageIdData {
+    MessageIdData { ledgerId: ledger as u64, entryId: entry as u64, ..Default::default() }
 }
 
 fn int_range(range: &RangeInclusive<u16>) -> IntRange {
@@ -829,21 +1058,24 @@ fn ack(consumer_id: u64, ids: Vec<MessageIdData>, validation_error: Option<Valid
 /// A cumulative ack up to `position`. Inside a batch, the indexes after it stay unacknowledged: they are the bits its
 /// ack set keeps, as Java writes them.
 fn cumulative_ack(consumer_id: u64, position: &EntryId) -> BaseCommand {
-    let mut id = entry_id(position.ledger_id as u64, position.entry_id as u64);
-    let index = position.batch_index;
-    if index >= 0 && index < position.batch_size - 1 {
-        let mut unacked = all_set(position.batch_size as usize);
-        for acked in 0..=index as usize {
-            unacked[acked / 64] &= !(1 << (acked % 64));
-        }
-        id.ack_set = unacked.into_iter().map(|word| word as i64).collect();
+    let mut id = entry_id(entry_key(position));
+    if let Some(index) = index_in_batch(position) {
+        let mut left = AckSet::all(position.batch_size);
+        left.remove_up_to(index);
+        id.ack_set = left.words();
     }
     let ack = CommandAck { consumer_id, ack_type: AckType::Cumulative, message_id: vec![id], ..Default::default() };
     BaseCommand { r#type: Type::ACK.into(), ack: ack.into(), ..Default::default() }
 }
 
-fn redeliver(consumer_id: u64, ids: Vec<MessageIdData>) -> BaseCommand {
-    let redeliver = CommandRedeliverUnacknowledgedMessages { consumer_id, message_ids: ids, ..Default::default() };
+/// Asks for entries again, or for every message not acknowledged if it names none, from `epoch` on.
+fn redeliver(consumer_id: u64, ids: Vec<MessageIdData>, epoch: Option<u64>) -> BaseCommand {
+    let redeliver = CommandRedeliverUnacknowledgedMessages {
+        consumer_id,
+        message_ids: ids,
+        consumer_epoch: epoch,
+        ..Default::default()
+    };
     BaseCommand {
         r#type: Type::REDELIVER_UNACKNOWLEDGED_MESSAGES.into(),
         redeliverUnacknowledgedMessages: redeliver.into(),

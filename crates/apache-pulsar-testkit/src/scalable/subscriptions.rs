@@ -19,6 +19,10 @@
 //!
 //! - **Exclusive:** one consumer at a time; another's subscribe fails with `ConsumerBusy`. Exclusive and Failover
 //!   subscriptions take cumulative acks: the broker ignores them on the others.
+//! - **Redelivery on Exclusive and Failover:** these are delivered in order, so a request for any entry has the
+//!   subscription start again from its first entry not acked, if it comes from the active consumer. Each message
+//!   carries its consumer's epoch, which the consumer gives as it subscribes and raises with such a request, and none
+//!   says how many times it was redelivered.
 //! - **Failover:** the broker makes one consumer active, as `AbstractDispatcherSingleActiveConsumer` picks it: of the
 //!   consumers sorted by priority level, then name, those of the highest level; on a partition, the one at the
 //!   partition's index modulo their count; on another topic, the one whose points on a hash ring of their names come
@@ -115,12 +119,7 @@ impl World {
             return Some(false);
         }
         sub.active = Some(elected);
-        // The broker rewinds the cursor: everything not acked goes to the new active consumer, in order.
-        sub.read = 0;
-        sub.redeliver.clear();
-        for consumer in &mut sub.consumers {
-            consumer.pending.clear();
-        }
+        sub.start_again();
         Some(true)
     }
 
@@ -161,14 +160,18 @@ impl World {
     pub(super) fn ack_cumulative(&mut self, conn: ConnId, ack: &CommandAck) {
         let Some((topic, segment, name)) = self.consumer(conn, ack.consumer_id) else { return };
         let ledger = self.topic(&topic).segments[&segment].ledger_id;
+        let batch_index_acks = self.batch_index_acks;
         let sub = self.subscription(&topic, segment, &name);
-        let cumulative = matches!(sub.kind, Kind::Exclusive | Kind::Failover);
-        let Some(id) = ack.message_id.first().filter(|id| cumulative && id.ledgerId == ledger) else { return };
+        // The entry before the first one, -1 as the broker reads it, acknowledges nothing.
+        let acks = |id: &&MessageIdData| id.ledgerId == ledger && id.entryId != u64::MAX;
+        let Some(id) = ack.message_id.first().filter(acks).filter(|_| sub.in_order()) else { return };
         let before: Vec<u64> = sub.unacked.range(..id.entryId).map(|(entry, _)| *entry).collect();
         for entry in before {
             sub.ack(entry, None);
         }
-        sub.ack(id.entryId, (!id.ack_set.is_empty()).then_some(&id.ack_set[..]));
+        if batch_index_acks || id.ack_set.is_empty() {
+            sub.ack(id.entryId, (!id.ack_set.is_empty()).then_some(&id.ack_set[..]));
+        }
         self.dispatch(&topic, segment);
     }
 }
@@ -178,6 +181,32 @@ impl Subscription {
     pub(super) fn join(&mut self, subscribe: &CommandSubscribe) {
         if self.consumers.is_empty() {
             self.kind = kind_of(subscribe).expect("a consumer the subscription let in");
+        }
+    }
+
+    /// Whether one consumer at a time gets everything, in order: on an Exclusive or Failover subscription.
+    pub(super) fn in_order(&self) -> bool {
+        matches!(self.kind, Kind::Exclusive | Kind::Failover)
+    }
+
+    /// Delivers everything not acked again, in order, as the broker does once it rewinds the cursor.
+    fn start_again(&mut self) {
+        self.read = 0;
+        self.redeliver.clear();
+        for consumer in &mut self.consumers {
+            consumer.pending.clear();
+        }
+    }
+
+    /// A redelivery request of the consumer at `at` of an Exclusive or Failover subscription, as the broker's
+    /// `PersistentDispatcherSingleActiveConsumer` takes it: the consumer's epoch goes up to the request's, and if it is
+    /// the active consumer, everything not acked is delivered again.
+    pub(super) fn redeliver_in_order(&mut self, at: usize, epoch: Option<u64>) {
+        let consumer = &mut self.consumers[at];
+        consumer.epoch = consumer.epoch.max(epoch);
+        // An Exclusive subscription's only consumer is its active one.
+        if self.active.is_none_or(|active| active == (consumer.conn, consumer.id)) {
+            self.start_again();
         }
     }
 

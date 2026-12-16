@@ -20,6 +20,7 @@
 //! This crate is an implementation detail of `apache-pulsar` and `apache-pulsar-classic`. Its API is not stable: both
 //! depend on an exact version of it.
 
+mod ack_timeout;
 pub mod assignment;
 pub mod backoff;
 pub mod checkpoint;

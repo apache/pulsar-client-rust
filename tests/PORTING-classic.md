@@ -85,47 +85,114 @@ some unacknowledged; and it hashes a key sent in base64 without decoding it.
     (`a_subscription_takes_another_key_shared_mode_once_its_consumers_are_gone`), and
     `testAllowOutOfOrderDeliveryChangedAfterAllConsumerDisconnected`
     (`a_subscription_takes_another_out_of_order_setting_once_its_consumers_are_gone`).
-  - Partly covered: `testSendAndReceiveWithHashRangeExclusiveStickyKeyConsumerSelector`
+  - Covered, with part 2a's ack timeout: `testSendAndReceiveWithHashRangeExclusiveStickyKeyConsumerSelector`
     (`sticky_ranges_take_the_keys_whose_hash_they_hold`),
     `testNoKeySendAndReceiveWithHashRangeExclusiveStickyKeyConsumerSelector`
     (`sticky_ranges_take_messages_without_a_key_by_producer_and_sequence`), and
     `testOrderingKeyWithHashRangeExclusiveStickyKeyConsumerSelector` (`sticky_ranges_go_by_the_ordering_key`): each
-    consumer gets the messages whose hash its ranges hold, each key's in order. That the half it leaves unacknowledged
-    comes again, which the ack timeout brings, waits for part 2a.
+    consumer gets the messages whose hash its ranges hold, each key's in order, and the half it leaves unacknowledged
+    comes again.
   - Their variants with batching and on non-persistent topics differ in the Java producer and the broker, not in the
     consumer.
 
 ## 2a. Acks and redelivery, in the engine
 
-Not ported yet.
+Done. The simulated broker redelivers an Exclusive or Failover subscription in order, from a new consumer epoch, as
+`PersistentDispatcherSingleActiveConsumer` does. It keeps track of the messages acknowledged in a batch, as 5.0.1 does
+by default, or ignores an ack of a part of one, as 4.0.14 does.
 
-- Grouping. Java `AcknowledgementsGroupingTrackerTest`: `testAckTracker`, `testBatchAckTracker`,
-  `testAckTrackerMultiAck`, `testBatchAckTrackerMultiAck`, `testImmediateAckingTracker`,
-  `testImmediateAcksWaitForTheSubscription`, `testFlushWithoutPendingAcksWritesNothing`,
-  `testPeriodicFlushSkipsTrackerWithoutNewAcks`, `testDoIndividualBatchAckAsync`,
-  `testDoIndividualBatchAckNeverAffectIsDuplicate`; `LastCumulativeAckTest` (3, by name). Go
-  `ack_grouping_tracker_test.go`: `TestTimedTrackerIndividualAck`, `TestTimedTrackerCumulativeAck`,
-  `TestTimedTrackerIsDuplicate`, `TestDuplicateAfterClose`, `TestCloseFlushWithoutTimer`, `TestCloseFlushWithTimer`,
-  `TestTrackerPendingAcks`, and `TestCachedTracker`'s flush at the size limit.
-- A batch acknowledged whole once all its messages are, which 4.0's brokers need: they ignore the indexes of a partial
-  ack. Go `TestAckTracker`, `TestAckingMessageIDBatchOne`, `TestAckingMessageIDBatchTwo` (`impl_message_test.go`);
-  `TestBatchMessageIDWithAckTracker` (nine acks send nothing, the tenth one entry ack),
-  `TestSingleMessageIDNoAckTracker`, `TestBatchMessageIDNoAckTracker`.
-- Duplicates. Go `TestMessageReceivedAllMessagesDuplicate` (a redelivered batch already acknowledged is dropped and its
-  permits returned); Java `ConsumerImplTest.testGetMessageAtSyncsAckSetInMessageIdWithBrokerAckSet`.
-- Negative acks. Go `TestNacksTracker`, `TestNacksWithBatchesTracker`; Java `NegativeAcksTrackerTest` (4),
-  `NegativeAcksTest.testNegativeAcksDeleteFromUnackedTracker`; Java's 100 ms floor on the delay.
-- Everything redelivered on Exclusive and Failover, with the consumer epoch. Java
-  `UnAckedMessageTrackerTest.testAckTimeoutReportsAllRedeliveredMessages`;
-  `MessageRedeliveryTest.testRedeliveryAddEpoch`, `testRedeliveryAddEpochAndPermits`.
-- The ack timeout. Java `UnAckedMessageTrackerTest.testAddAndRemove`;
-  `ConsumerImplTest.testMessagesAreNotTrackedForAckTimeoutOnNonPersistentTopic` and its persistent twin;
-  `UnAcknowledgedMessagesTimeoutTest.testCheckUnAcknowledgedMessageTimer`, `testSingleMessageBatch`.
-- Waiting on question 2: the nack precision, Go `TestNegativeAckPrecisionBitCnt` and Java
-  `testConfigureNegativeAckPrecisionBitCnt`.
-- Waiting on question 1: redelivery backoff, Java `NegativeAcksTest.testNegativeAcksWithBackoff`,
-  `UnAcknowledgedMessagesTimeoutTest.testCheckUnAcknowledgedMessageRedeliveryTimer`,
-  `UnAckedMessageRedeliveryTrackerTest`; Go `TestNackBackoffTracker`.
+The engine's own tests, [`consumer.rs`][p-consumer], have the tests named below without a file. Java's are those of
+`AcknowledgementsGroupingTrackerTest`, unless another class is named.
+
+- Grouping.
+  - Go `TestTimedTrackerIndividualAck` (covered): a group goes out full, or at its time.
+    `a_group_of_acks_goes_out_full_or_at_its_time`. Go `TestNoCacheTracker` (partly covered), there too: in a group of
+    one, an individual ack goes out at once, but a cumulative one waits for the group time, as in Java.
+  - Go `TestTimedTrackerCumulativeAck` and Java `LastCumulativeAckTest`, 3 tests (covered): the highest position goes
+    out, once. `cumulative_acks_go_out_once_a_group`, `a_cumulative_ack_covers_what_is_at_or_before_it`.
+  - Go `TestTrackerPendingAcks` (covered): a group counts entries. `a_group_of_acks_counts_entries`.
+  - Java `testFlushWithoutPendingAcksWritesNothing`, `testPeriodicFlushSkipsTrackerWithoutNewAcks` (covered): nothing
+    to send, no timer; acks made while disconnected go out on the next subscription. `nothing_goes_out_without_acks`,
+    `a_batch_finished_while_disconnected_goes_out_whole`.
+  - Java `testImmediateAckingTracker`, its list form `testImmediateBatchAckingTracker`, and
+    `testImmediateAcksWaitForTheSubscription` (covered): without grouping, at once, or on the next subscription.
+    `acks_without_grouping_wait_for_the_subscription`.
+  - Java `testDoIndividualBatchAckAsync` (covered): an ack of a part of a batch names the messages left.
+    `an_ack_of_a_part_of_a_batch_names_what_is_left`.
+  - Go `TestCloseFlushWithTimer` (covered): a close sends the acks waiting. `close`.
+- A batch acknowledged whole once all its messages are.
+  - Go `TestAckTracker`, `TestAckingMessageIDBatchOne`, `TestAckingMessageIDBatchTwo`,
+    `TestBatchMessageIDWithAckTracker`, `TestSingleMessageIDNoAckTracker`, `TestBatchMessageIDNoAckTracker` (covered):
+    `a_batch_is_acknowledged_whole_with_the_last_of_its_messages`. Simulated cluster, [`consumer.rs`][tk-consumer]:
+    `a_batch_is_acknowledged_whole_on_a_broker_without_batch_index_acks`, `a_cumulative_ack_inside_a_batch`.
+  - Java `ConsumerImplTest.testGetMessageAtSyncsAckSetInMessageIdWithBrokerAckSet` (covered): the messages delivered are
+    what is left to acknowledge. `a_batch_delivered_in_part_is_whole_with_what_was_delivered`.
+- Duplicates.
+  - Java `testAckTracker`, `testBatchAckTracker`, `testAckTrackerMultiAck`, `testBatchAckTrackerMultiAck`, and Go
+    `TestCachedTracker` (covered): `messages_acknowledged_are_duplicates`, and for the flush of a full group
+    `acks_go_out_together`.
+  - Java `testDoIndividualBatchAckNeverAffectIsDuplicate` and Go `TestTimedTrackerIsDuplicate` (covered):
+    `messages_of_a_batch_acknowledged_are_duplicates`.
+  - Go `TestMessageReceivedAllMessagesDuplicate` (covered): a batch acknowledged that comes again is dropped, and its
+    permits returned. `a_batch_acknowledged_whole_is_a_duplicate`.
+- Negative acks.
+  - Go `TestNacksTracker`, `TestNacksWithBatchesTracker` (covered):
+    `each_entry_negatively_acknowledged_is_asked_for_once`. Java's 100 ms at least:
+    `a_negative_ack_waits_a_tenth_of_a_second_at_least`.
+  - Java `NegativeAcksTest.testNegativeAcksDeleteFromUnackedTracker` (covered):
+    `a_negative_ack_takes_its_entry_out_of_the_ack_timeout`.
+- Everything again, from a new consumer epoch. Java's first two tests raise the consumer's epoch by hand; here, the
+  messages are on their way as everything is asked for again.
+  - Java `MessageRedeliveryTest.testRedeliveryAddEpoch`, `testRedeliveryAddEpochAndPermits` (covered). Simulated
+    cluster, [`consumer.rs`][tk-consumer]: `what_is_on_its_way_as_everything_is_asked_for_again_comes_once`,
+    `everything_comes_again_within_the_permits`.
+  - Java `MessageRedeliveryOwnBrokerTest.testRedeliveryWhileReconnecting` (covered), only on master:
+    `nothing_is_asked_for_again_while_not_subscribed`.
+- The ack timeout.
+  - Java `UnAckedMessageTrackerTest.testAckTimeoutReportsAllRedeliveredMessages` (covered), only on master:
+    `an_entry_times_out_at_the_first_tick_past_its_timeout`.
+  - Java `UnAckedMessageTrackerTest.testAddAndRemove` (covered), and
+    `UnAcknowledgedMessagesTimeoutTest.testSingleMessageBatch` (partly covered: its second half has a redelivery
+    backoff): `an_entry_is_held_until_it_is_acknowledged_whole`.
+  - Java `ConsumerImplTest.testMessagesAreNotTrackedForAckTimeoutOnNonPersistentTopic`,
+    `testMessagesAreStillTrackedForAckTimeoutOnPersistentTopic` (covered):
+    `a_non_persistent_topic_has_nothing_to_acknowledge_or_ask_for`.
+  - Java `UnAcknowledgedMessagesTimeoutTest.testCheckUnAcknowledgedMessageTimer` (covered). Simulated cluster,
+    [`consumer.rs`][tk-consumer]: `a_message_past_the_ack_timeout_comes_again`.
+- Not ported.
+  - Java-only: what Java does after a write that fails (`testFailedWriteCannotRestoreAcksAcrossCleanup`,
+    `testFlushRetainsPendingIndividualAckOnSendFailureWithoutAckReceipt`,
+    `testFlushFailsAckFutureOnSendFailureWithAckReceipt`, `testMixedChunkAndBatchAcksRestoreAfterWriteFailure`), where
+    here the connection is lost, and the broker delivers again what it didn't hear was acknowledged; an exception in
+    Java's flush task (`testPeriodicFlushRetriesAfterAFailure`); an ack's properties
+    (`testIndividualAckPropertiesAreCheckedAfterInterceptor`); the locks of `UnAckedMessageRedeliveryTrackerTest`, 2
+    tests.
+  - Go-only: `TestDuplicateAfterClose`, since a closed consumer takes no message here; `TestCloseFlushWithoutTimer`,
+    since a group time of zero groups nothing here, as in Java, where Go groups by size alone.
+  - Message listeners, for later: the `WithListener` twins of `ConsumerImplTest`'s two ack timeout tests.
+  - Chunks, out of scope: `UnAckedMessageTrackerTest.testTrackChunkedMessageId`,
+    `testAckTimeoutKeepsChunkMappingsOfMessagesNotTimedOut`.
+  - Redelivery backoff, for later (question 1): Java `NegativeAcksTrackerTest` (4),
+    `NegativeAcksTest.testNegativeAcksWithBackoff`,
+    `UnAcknowledgedMessagesTimeoutTest.testCheckUnAcknowledgedMessageRedeliveryTimer`,
+    `UnAckedMessageRedeliveryTrackerTest`'s other 2; Go `TestNackBackoffTracker`.
+  - The nack precision, for later (question 2): Go `TestNegativeAckPrecisionBitCnt`, Java
+    `NegativeAcksTest.testConfigureNegativeAckPrecisionBitCnt`.
+
+Where the engine differs from Java, mostly by asking for, or keeping, no more than it needs:
+
+- A new subscription drops the negative acks and the ack timeouts waiting, since the broker delivers those messages
+  again at once, and forgets the last cumulative ack, since the broker may never have had it. Java keeps them all.
+- The ack of a whole entry, or a cumulative ack past it, cancels its negative ack. A second negative ack of an entry
+  that waits already adds nothing. Java asks for the entry in the first case, and twice in the second.
+- The acks waiting go out before a request for messages, which would otherwise bring back what they acknowledge.
+- The messages of an entry asked for again are dropped wherever they are in the queue. Java drops those at its head, and
+  the others come twice.
+- Asking for everything drops the negative acks waiting. Java asks for those messages again later.
+- Asking for everything while the consumer isn't subscribed does nothing, and doesn't raise its epoch.
+- A batch that a cumulative ack covers in part stays under the ack timeout. Java stops tracking it.
+- The messages compacted out of a batch don't keep it from being acknowledged whole.
+- A negative ack on a non-persistent topic does nothing. Java sends the request, which the broker ignores.
 
 ## 2b. Seek, unsubscribe, subscribe and permits, in the engine
 
@@ -245,7 +312,8 @@ Not ported yet.
   `testFailOverConsumerPriority`; `PersistentFailoverE2ETest.testSimpleConsumerEventsWithPartition`;
   `TopicsConsumerImplTest.testConsumerDistributionInFailoverSubscriptionWhenUpdatePartitions`;
   `SubscriptionSeekTest.testSeekOnPartitionedTopic` (to the latest), `testSeekTimeOnPartitionedTopic`;
-  `UnAcknowledgedMessagesTimeoutTest.testSharedSingleAckedPartitionedTopic`;
+  `UnAcknowledgedMessagesTimeoutTest.testSharedSingleAckedPartitionedTopic`, `testFailoverSingleAckedPartitionedTopic`
+  (Shared too, whatever its name);
   `ExposeMessageRedeliveryCountTest.testRedeliveryCountWithPartitionedTopic`;
   `MessageRedeliveryTest.testMultiConsumerRedeliveryAddEpoch`; `NegativeAcksTest`'s partitioned variants and
   `testFailoverConsumerBatchCumulateAck`; `KeySharedSubscriptionTest.testCustomStickyRange`. Go
@@ -270,15 +338,16 @@ New tests, in the part named:
 
 - **Go-only.** `TestPriorityConsumer` (it passes through Go's extra prefetch); the error kinds of
   `TestConsumerWithInvalidConf`; Go's nack on Exclusive, which names messages and keeps its queue;
-  `TestMessageReceived*Discarded`, which drop and acknowledge everything up to the start; the tracker's immediate and
-  size-only modes; `TestAckIDList`'s error map and metrics; `TestAckResponseNotBlocked`; four `TestGrabConn_*`
-  bookkeeping tests; `TestConsumerWithBackoffPolicy`; the `OnClose` interceptor tests; the memory-limit and auto-scaled
-  queue tests; `TopicTerminated` as not retriable; a single-slot sticky range refused.
+  `TestMessageReceived*Discarded`, which drop and acknowledge everything up to the start; the tracker's size-only mode;
+  `TestAckIDList`'s error map and metrics; `TestAckResponseNotBlocked`; four `TestGrabConn_*` bookkeeping tests;
+  `TestConsumerWithBackoffPolicy`; the `OnClose` interceptor tests; the memory-limit and auto-scaled queue tests;
+  `TopicTerminated` as not retriable; a single-slot sticky range refused.
 - **Java-only.** Protocol v11 variants, Java's scheduling (`AcknowledgmentsGroupingFlushesTest`), autoscaling
   (`ConsumerImplTest.testMaxReceiverQueueSize`), memory, buffer-release, lock and race tests.
 - **Out of scope.** What [9](../docs/9-classic-api.md) §2 leaves for later: broker-confirmed acks (Go
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
-  and message listeners, batch receive and interceptors. Redelivery backoff, unless question 1 brings it in.
+  and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
+  precision (question 2).
 - **Step 4's.** Per-topic settings (`ConsumerImplTest.testTopicPriorityLevel`), consumers on several topics or a
   pattern, and readers.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference.
@@ -286,13 +355,12 @@ New tests, in the part named:
   (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), and master's balanced
   Failover assignment (`testConsistentHashing*`).
 
-## Waiting on a decision
+## Questions
 
-1. **The ack timeout now, redelivery backoff later?** ([5](../docs/5-segment-engine.md) §6, question 1.) The backoff
-   rows wait on it.
+1. **The ack timeout now, redelivery backoff later?** Decided: yes ([5](../docs/5-segment-engine.md) §6, question 1).
 2. **Java v4's consumer options that step 3 doesn't name:** pause and resume with `startPaused`,
    `startMessageIdInclusive`, forced unsubscribe, non-durable subscriptions, `readCompacted`, `getLastMessageId`,
-   `hasReachedEndOfTopic`, the nack precision. Proposed: later, with the message listener.
+   `hasReachedEndOfTopic`. Proposed: later, with the message listener. Decided for one more, the nack precision: later.
 3. **The topic in the ids the consumer hands out**, as Java's `TopicMessageId`, so that a partitioned consumer seeks by
    a received id: the same bytes, and a change to the published `MessageId`.
 4. **Batch-index acks by default?** Java 4.0.14's client defaults to off, and 4.1's and later to on. Proposed: on. A
@@ -303,5 +371,6 @@ dropped; subscribe errors are retried as Java retries them; a consumer without a
 is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`.
 
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
+[tk-consumer]: ../crates/apache-pulsar-testkit/tests/consumer.rs
 [tk-types]: ../crates/apache-pulsar-testkit/tests/subscription_types.rs
 [tk-world]: ../crates/apache-pulsar-testkit/tests/world.rs

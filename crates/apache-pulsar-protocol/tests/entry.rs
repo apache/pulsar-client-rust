@@ -129,18 +129,19 @@ fn a_batch_is_split_into_its_messages() {
 }
 
 /// The broker marks the indexes already acknowledged in `ack_set` (a cleared bit), and compaction marks the
-/// messages it removed: neither is delivered, and both count as skipped.
+/// messages it removed: neither is delivered. Only those compacted out count as skipped, since the broker counts no
+/// permit for those acknowledged, compacted out too or not.
 #[test]
 fn acknowledged_and_compacted_messages_are_left_out() {
     let compacted = SingleMessageMetadata { compacted_out: Some(true), ..Default::default() };
-    let payload =
-        batch(&[(Default::default(), "a"), (Default::default(), "b"), (compacted, "c"), (Default::default(), "d")]);
-    let decoded = decode(3, &command(vec![0b1101]), &section(&batch_metadata(4), payload)).unwrap();
-    assert_eq!((values(&decoded), decoded.skipped), (vec!["a", "d"], 2));
+    let plain = SingleMessageMetadata::default;
+    let payload = batch(&[(plain(), "a"), (plain(), "b"), (compacted.clone(), "c"), (compacted, "d"), (plain(), "e")]);
+    let decoded = decode(3, &command(vec![0b10101]), &section(&batch_metadata(5), payload)).unwrap();
+    assert_eq!((values(&decoded), decoded.skipped), (vec!["a", "e"], 1));
     // An index past the end of the bitset is acknowledged, as a Java `BitSet` reads it.
     let messages: Vec<(SingleMessageMetadata, &str)> = (0..66).map(|_| (Default::default(), "m")).collect();
     let decoded = decode(3, &command(vec![-1]), &section(&batch_metadata(66), batch(&messages))).unwrap();
-    assert_eq!((decoded.messages.len(), decoded.skipped), (64, 2));
+    assert_eq!((decoded.messages.len(), decoded.skipped), (64, 0));
 }
 
 #[test]

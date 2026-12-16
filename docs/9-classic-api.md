@@ -156,8 +156,11 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 - **`Key_Shared`:** auto-split hash ranges, Java's default, or sticky ranges the application gives, checked as Java's
   `KeySharedPolicy` checks them. The engine subscribes `Key_Shared` by key for the classic consumer, and with
   entry-bucket dispatch for the V5 Stream consumer ([5](5-segment-engine.md) §3).
-- **Acks:** the engine's individual, cumulative and batch-index acks, grouped, and its negative acks
-  ([5](5-segment-engine.md) §3). Added: the ack timeout, off by default as in Java ([5](5-segment-engine.md) §6,
+- **Acks:** the engine's individual, cumulative and batch-index acks, grouped ([5](5-segment-engine.md) §3).
+  Batch-index acks can be turned off, as in Java. Either way a batch is acknowledged whole once all its messages are.
+- **Redelivery:** the engine's negative acks; the ack timeout, off by default as in Java; and everything not
+  acknowledged on request, Java's `redeliverUnacknowledgedMessages()`. On Exclusive and Failover each brings everything
+  back, in order ([5](5-segment-engine.md) §3). Redelivery backoff comes later ([5](5-segment-engine.md) §6,
   question 1).
 - **Seek** by message id or by publish time (`CommandSeek`). The consumer drops what it holds, as Java's does.
 - **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, with one receive
@@ -197,12 +200,11 @@ code is cut that way:
   producers' access modes and codecs.
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
-`CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, and `Key_Shared` without
-entry-bucket dispatch. It still needs:
+`CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without
+entry-bucket dispatch, the ack timeout, and acks without batch indexes. It still needs:
 
 - `CommandGetTopicsOfNamespace` and the topic-list watch.
 - `CommandSeek`.
-- The ack timeout.
 
 ## 8. Brokers
 

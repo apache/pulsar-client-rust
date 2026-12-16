@@ -29,8 +29,9 @@
 //!
 //! A segment's Shared subscriptions dispatch like the broker's Shared dispatcher: the entries to redeliver first, in
 //! position order, then the ones not read yet, each to the next consumer with permits on the highest priority
-//! level, round robin. Subscriptions outlive their consumers, take acks per message, batch indexes included, and tell
-//! their consumers when they acked everything of a terminated segment, with `CommandReachedEndOfTopic`.
+//! level, round robin. Subscriptions outlive their consumers, take acks per message, batch indexes included unless the
+//! world is told to ignore them as a 4.0 broker does ([`World::batch_index_acks`]), and tell their consumers when they
+//! acked everything of a terminated segment, with `CommandReachedEndOfTopic`.
 //!
 //! A reader's subscription isn't durable: it starts where the broker places such a cursor (the start id's entry,
 //! which goes out again), goes with its consumer, and is told the segment ended only if it starts at the end, since
@@ -171,6 +172,9 @@ struct Consumer {
     permits: i64,
     /// The entries sent to it and not acked yet.
     pending: BTreeSet<u64>,
+    /// Its epoch, from its subscribe or its last redelivery request, which an Exclusive or Failover subscription's
+    /// messages carry.
+    epoch: Option<u64>,
     /// Whether it was told the topic ended.
     ended: bool,
     /// Whether its schema is `AUTO_CONSUME`'s, which the broker doesn't count as a consumer of the segment when it
@@ -219,6 +223,11 @@ pub struct World {
     pub auto_create: bool,
     /// Whether segments discard a sequence id at or below the last one stored for the producer name.
     pub dedup: bool,
+    /// Whether subscriptions keep track of the messages acknowledged in a batch
+    /// (`acknowledgmentAtBatchIndexLevelEnabled`), which is the default on 5.0.1 and not on 4.0.14. Without it, the
+    /// broker ignores an individual ack of a part of a batch, takes a cumulative one as an ack of the entries before,
+    /// and delivers the batch whole again.
+    pub batch_index_acks: bool,
     /// While set, receipts are held back, until [`World::release_receipts`]. A terminate sends them first, as the
     /// broker completes its pending writes before it terminates a topic.
     pub hold_receipts: bool,
@@ -278,6 +287,7 @@ impl Default for World {
             lookup: LookupAnswer::Silent,
             auto_create: true,
             dedup: false,
+            batch_index_acks: true,
             hold_receipts: false,
             hold_sends: false,
             fail_sends: VecDeque::new(),
@@ -1297,6 +1307,7 @@ impl World {
             priority: subscribe.priority_level.unwrap_or(0),
             permits: 0,
             pending: BTreeSet::new(),
+            epoch: subscribe.consumer_epoch,
             ended: false,
             auto_consume: subscribe.schema.as_option().is_some_and(|schema| schema.r#type == SchemaKind::AutoConsume),
             ranges: subscriptions::hash_ranges(subscribe),
@@ -1333,11 +1344,14 @@ impl World {
         }
         let Some((topic, segment, name)) = self.consumer(conn, ack.consumer_id) else { return };
         let ledger = self.topic(&topic).segments[&segment].ledger_id;
+        let batch_index_acks = self.batch_index_acks;
         let sub = self.subscription(&topic, segment, &name);
         for id in ack.message_id.iter().filter(|id| id.ledgerId == ledger) {
             // A corrupt entry is acked whole: the client drops all of it.
             let ack_set = (ack.validation_error.is_none() && !id.ack_set.is_empty()).then_some(&id.ack_set[..]);
-            sub.ack(id.entryId, ack_set);
+            if batch_index_acks || ack_set.is_none() {
+                sub.ack(id.entryId, ack_set);
+            }
         }
         self.dispatch(&topic, segment);
     }
@@ -1348,6 +1362,10 @@ impl World {
         let ledger = self.topic(&topic).segments[&segment].ledger_id;
         let sub = self.subscription(&topic, segment, &name);
         let at = sub.position(conn, redeliver.consumer_id);
+        if sub.in_order() {
+            sub.redeliver_in_order(at, redeliver.consumer_epoch);
+            return self.dispatch(&topic, segment);
+        }
         let pending = &mut sub.consumers[at].pending;
         // No ids: everything pending on the consumer. Ids not pending on it are ignored, as the broker does.
         let entries: Vec<u64> = if redeliver.message_ids.is_empty() {
@@ -1447,6 +1465,7 @@ impl Subscription {
     /// batch, as the broker's dispatcher gives each consumer it picks at least one entry.
     fn deliver(&mut self, at: usize, stored: &Stored) -> BaseCommand {
         let entry = stored.entry_id;
+        let in_order = self.in_order();
         let unacked = &self.unacked[&entry];
         let consumer = &mut self.consumers[at];
         consumer.permits -= unacked.len() as i64;
@@ -1460,6 +1479,7 @@ impl Subscription {
             message_id: MessageIdData { ledgerId: stored.ledger_id, entryId: entry, ..Default::default() }.into(),
             redelivery_count: self.redeliveries.get(&entry).copied(),
             ack_set: if partial { bitset(unacked) } else { Vec::new() },
+            consumer_epoch: if in_order { consumer.epoch } else { None },
             ..Default::default()
         };
         BaseCommand { r#type: Type::MESSAGE.into(), message: message.into(), ..Default::default() }
