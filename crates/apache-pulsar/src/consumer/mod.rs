@@ -160,7 +160,8 @@ impl<T: 'static, Api> QueueConsumerBuilder<T, Api> {
         self
     }
 
-    /// How long a negatively acknowledged message waits before the broker delivers it again: 60 s by default.
+    /// How long a negatively acknowledged message waits before the broker delivers it again: 60 s by default, 100 ms at
+    /// least.
     pub fn negative_ack_redelivery_delay(mut self, delay: Duration) -> Self {
         self.settings.negative_ack_delay = delay;
         self

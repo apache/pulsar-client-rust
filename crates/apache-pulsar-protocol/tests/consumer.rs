@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The segment consumer's state machine, driven by hand: permits, grouped acks, negative acks, reconnects,
-//! failures and close. The scenarios against a simulated broker are in the testkit.
+//! The segment consumer's state machine, driven by hand: permits, grouped acks, whole batches, duplicates, negative
+//! acks, the ack timeout, redeliveries, reconnects, failures and close. The scenarios against a simulated broker are in
+//! the testkit.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
 use apache_pulsar_protocol::consumer::{
@@ -63,14 +64,20 @@ fn single(entry: u64) -> (CommandMessage, PayloadSection) {
 
 /// A batch of `count` messages at `entry` of ledger 10; `ack_set` as the broker sends it.
 fn batch(entry: u64, count: i32, ack_set: Vec<i64>) -> (CommandMessage, PayloadSection) {
+    compacted(entry, &vec![false; count as usize], ack_set)
+}
+
+/// A batch at `entry` of ledger 10 with a message for each of `out`, compacted out where it says so.
+fn compacted(entry: u64, out: &[bool], ack_set: Vec<i64>) -> (CommandMessage, PayloadSection) {
     let mut payload = BytesMut::new();
-    for _ in 0..count {
-        let single = SingleMessageMetadata { payload_size: 1, ..Default::default() };
+    for &compacted_out in out {
+        let single =
+            SingleMessageMetadata { payload_size: 1, compacted_out: Some(compacted_out), ..Default::default() };
         payload.put_u32(single.encoded_len());
         payload.put_slice(&single.encode_to_vec());
         payload.put_u8(b'm');
     }
-    let metadata = MessageMetadata { num_messages_in_batch: Some(count), ..Default::default() };
+    let metadata = MessageMetadata { num_messages_in_batch: Some(out.len() as i32), ..Default::default() };
     entry_with(entry, metadata, payload.freeze(), ack_set)
 }
 
@@ -137,6 +144,20 @@ impl Test {
             self.consumer.next_message().expect("a message");
         }
     }
+
+    /// Takes every message in: the entry and the batch index of each.
+    fn take_all(&mut self) -> Vec<(i64, i32)> {
+        let taken = std::iter::from_fn(|| self.consumer.next_message());
+        taken.map(|message| (message.id.entry.entry_id, message.id.entry.batch_index)).collect()
+    }
+
+    /// Loses the connection, and subscribes again as consumer 7.
+    fn reconnect(&mut self) {
+        let generation = self.consumer.subscription().expect("a subscription to lose");
+        self.consumer.on_disconnected(generation, self.now);
+        self.advance(Duration::from_millis(200));
+        self.consumer.on_subscribed(generation + 1, 7);
+    }
 }
 
 fn commands(actions: &[Action]) -> Vec<&BaseCommand> {
@@ -179,6 +200,18 @@ fn redelivered(actions: &[Action]) -> Vec<Vec<u64>> {
         .collect()
 }
 
+/// Each redelivery request's entries, and its epoch: none for every message not acknowledged.
+fn requests(actions: &[Action]) -> Vec<(Vec<u64>, Option<u64>)> {
+    let requests = commands(actions).into_iter().map(|command| &command.redeliverUnacknowledgedMessages);
+    let requests = requests.filter(|request| request.is_set());
+    requests.map(|r| (r.message_ids.iter().map(|id| id.entryId).collect(), r.consumer_epoch)).collect()
+}
+
+/// An entry as the broker sends it to a consumer of an Exclusive or Failover subscription, with the epoch it has.
+fn of_epoch(epoch: u64, (message, section): (CommandMessage, PayloadSection)) -> (CommandMessage, PayloadSection) {
+    (CommandMessage { consumer_epoch: Some(epoch), ..message }, section)
+}
+
 #[test]
 fn the_defaults_are_javas() {
     let options = ConsumerOptions::default();
@@ -188,6 +221,10 @@ fn the_defaults_are_javas() {
         (options.ack_group_time, options.negative_ack_delay),
         (Duration::from_millis(100), Duration::from_secs(60))
     );
+    // None, and its tick if there is one.
+    assert_eq!((options.ack_timeout, options.ack_timeout_tick), (Duration::ZERO, Duration::from_secs(1)));
+    // On since 4.1, off before.
+    assert!(options.batch_index_acks);
     assert_eq!(options.operation_timeout, Duration::from_secs(30));
 }
 
@@ -229,13 +266,17 @@ fn subscribes_and_grants_permits_as_messages_are_taken() {
     assert!(t.actions().is_empty());
 }
 
-/// The broker counts every message of an entry against the permits, those the consumer leaves out too.
+/// The broker counts every message it delivers against the permits, those the consumer leaves out too. It delivers none
+/// of those it says are acknowledged already.
 #[test]
 fn messages_left_out_count_as_taken() {
     let mut t = Test::subscribed(options());
     // Two of three acknowledged already.
     t.deliver(1, batch(0, 3, vec![0b001]));
-    assert_eq!((t.consumer.available(), flows(&t.actions())), (1, vec![2]));
+    assert_eq!((t.consumer.available(), flows(&t.actions())), (1, vec![]));
+    // Two of three compacted out.
+    t.deliver(1, compacted(0, &[true, false, true], Vec::new()));
+    assert_eq!((t.consumer.available(), flows(&t.actions())), (2, vec![2]));
     // A corrupt entry is dropped with the reason.
     let (message, mut section) = single(1);
     section.checksum_valid = Some(false);
@@ -268,14 +309,14 @@ fn acks_go_out_together() {
     assert!(t.actions().is_empty());
     t.advance(Duration::from_millis(1));
     assert_eq!(acks(&t.actions()), [(vec![(10, 4, vec![]), (10, 5, vec![0b110])], None)]);
-    // A group names only the indexes acknowledged in it: the broker merges them into what it has, and drops the
-    // entry once none is left.
+    // Once none is left, the whole entry, whatever group the others went in: a broker that keeps no track of the
+    // indexes ignored them.
     t.consumer.acknowledge(&id(5, 1, 3), t.now);
     t.consumer.acknowledge(&id(5, 2, 3), t.now);
     // A batch of one is a whole entry.
     t.consumer.acknowledge(&id(6, 0, 1), t.now);
     t.advance(Duration::from_millis(100));
-    assert_eq!(acks(&t.actions()), [(vec![(10, 6, vec![]), (10, 5, vec![0b001])], None)]);
+    assert_eq!(acks(&t.actions()), [(vec![(10, 5, vec![]), (10, 6, vec![])], None)]);
     // Every index acknowledged within one group is a whole entry.
     t.consumer.acknowledge(&id(8, 0, 2), t.now);
     t.consumer.acknowledge(&id(8, 1, 2), t.now);
@@ -317,6 +358,338 @@ fn acks_made_while_subscribing_go_first() {
     assert_eq!(flows(&actions[2..]), [4]);
 }
 
+/// Go's `TestTimedTrackerIndividualAck`: a group goes out when it is full, or its time after the first ack in it. And
+/// `TestNoCacheTracker`: with a group size of 0 or 1, each individual ack goes out at once. With 1, Go sends a cumulative
+/// one at once too. It waits for the group time here, as in Java, whose groups count individual acks alone.
+#[test]
+fn a_group_of_acks_goes_out_full_or_at_its_time() {
+    let mut t = Test::subscribed(ConsumerOptions { max_ack_group_size: 1000, ..options() });
+    let entries = |actions: &[Action]| -> Vec<usize> { acks(actions).iter().map(|(ids, _)| ids.len()).collect() };
+    for entry in 0..999 {
+        t.consumer.acknowledge(&id(entry, -1, 0), t.now);
+    }
+    assert!(t.actions().is_empty());
+    t.advance(Duration::from_millis(100));
+    assert_eq!(entries(&t.actions()), [999]);
+    for entry in 0..1001 {
+        t.consumer.acknowledge(&id(entry, -1, 0), t.now);
+    }
+    assert_eq!(entries(&t.actions()), [1000]);
+    t.advance(Duration::from_millis(99));
+    t.consumer.acknowledge(&id(1001, -1, 0), t.now);
+    assert!(t.actions().is_empty());
+    t.advance(Duration::from_millis(1));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1000, vec![]), (10, 1001, vec![])], None)]);
+
+    for max_ack_group_size in [0, 1] {
+        let mut t = Test::subscribed(ConsumerOptions { max_ack_group_size, ..exclusive() });
+        t.consumer.acknowledge(&id(1, -1, 0), t.now);
+        assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![])], None)]);
+        t.consumer.acknowledge_cumulative(&id(2, -1, 0), t.now);
+        assert_eq!(t.actions().is_empty(), max_ack_group_size == 1);
+    }
+    let mut t = Test::subscribed(ConsumerOptions { max_ack_group_size: 1, ..exclusive() });
+    t.consumer.acknowledge_cumulative(&id(2, -1, 0), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(cumulative_acks(&t.actions()), [(2, vec![])]);
+}
+
+/// Go's `TestTrackerPendingAcks`: a group counts entries, however many messages of each are acknowledged.
+#[test]
+fn a_group_of_acks_counts_entries() {
+    let mut t = Test::subscribed(options());
+    t.consumer.acknowledge(&id(0, 0, 30), t.now);
+    for index in 0..10 {
+        t.consumer.acknowledge(&id(1, index, 10), t.now);
+    }
+    assert!(t.actions().is_empty(), "two entries of three");
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![]), (10, 0, vec![(1 << 30) - 2])], None)]);
+}
+
+/// Java's `AcknowledgementsGroupingTrackerTest.testFlushWithoutPendingAcksWritesNothing`, and what
+/// `testPeriodicFlushSkipsTrackerWithoutNewAcks` has of it: without acks there is no timer, and nothing to send.
+#[test]
+fn nothing_goes_out_without_acks() {
+    let mut t = Test::subscribed(exclusive());
+    assert_eq!(t.consumer.poll_timeout(), None);
+    t.advance(Duration::from_secs(10));
+    assert!(t.actions().is_empty());
+    // A cumulative ack goes out once. It still counts for the duplicates.
+    t.consumer.acknowledge_cumulative(&id(1, -1, 0), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(cumulative_acks(&t.actions()), [(1, vec![])]);
+    assert_eq!(t.consumer.poll_timeout(), None);
+    t.advance(Duration::from_secs(10));
+    assert!(t.actions().is_empty());
+    t.deliver(1, single(1));
+    assert_eq!(t.consumer.available(), 0);
+    // An individual ack after that goes with the next group.
+    t.consumer.acknowledge(&id(2, -1, 0), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 2, vec![])], None)]);
+    t.deliver(1, single(2));
+    assert_eq!(t.consumer.available(), 1);
+}
+
+/// Java's `AcknowledgementsGroupingTrackerTest.testImmediateAckingTracker` and
+/// `testImmediateAcksWaitForTheSubscription`: without grouping, an ack goes out at once. One made while the consumer
+/// isn't subscribed waits for the subscription, which the broker would otherwise ignore it without.
+#[test]
+fn acks_without_grouping_wait_for_the_subscription() {
+    let mut t = Test::subscribed(ConsumerOptions { ack_group_time: Duration::ZERO, ..exclusive() });
+    t.consumer.on_disconnected(1, t.now);
+    t.consumer.acknowledge_cumulative(&id(2, -1, 0), t.now);
+    t.advance(Duration::from_millis(200));
+    assert_eq!(t.actions(), [Action::Connect { generation: 2 }]);
+    t.consumer.acknowledge(&id(4, -1, 0), t.now);
+    assert!(t.actions().is_empty());
+    t.consumer.on_subscribed(2, 8);
+    let actions = t.actions();
+    assert_eq!(cumulative_acks(&actions[..1]), [(2, vec![])]);
+    assert_eq!(acks(&actions[1..2]), [(vec![(10, 4, vec![])], None)]);
+    assert_eq!(flows(&actions[2..]), [4]);
+    t.consumer.acknowledge(&id(6, -1, 0), t.now);
+    assert_eq!(acks(&t.actions()), [(vec![(10, 6, vec![])], None)]);
+}
+
+/// Java's `AcknowledgementsGroupingTrackerTest.testAckTracker`, `testBatchAckTracker`, `testAckTrackerMultiAck` and
+/// `testBatchAckTrackerMultiAck`, and Go's `TestCachedTracker`: what is delivered again while its ack waits to go out is
+/// a duplicate, and so is what the last cumulative ack covers, once it is out too.
+#[test]
+fn messages_acknowledged_are_duplicates() {
+    let given = |t: &mut Test| -> Vec<i64> {
+        (1..=6).for_each(|entry| t.deliver(1, single(entry)));
+        t.take_all().into_iter().map(|(entry, _)| entry).collect()
+    };
+    let mut t = Test::subscribed(exclusive());
+    assert_eq!(given(&mut t), [1, 2, 3, 4, 5, 6]);
+    t.consumer.acknowledge(&id(1, -1, 0), t.now);
+    assert_eq!(given(&mut t), [2, 3, 4, 5, 6]);
+    t.consumer.acknowledge_cumulative(&id(5, -1, 0), t.now);
+    assert_eq!(given(&mut t), [6]);
+    t.consumer.acknowledge(&id(6, -1, 0), t.now);
+    assert!(given(&mut t).is_empty());
+    t.advance(Duration::from_millis(100));
+    assert_eq!(given(&mut t), [6], "its ack is out, and the cumulative one is before it");
+    // The broker may deliver all of them again on the next subscription, and only then.
+    t.reconnect();
+    (4..=6).for_each(|entry| t.deliver(2, single(entry)));
+    assert_eq!(t.take_all(), [(4, -1), (5, -1), (6, -1)]);
+}
+
+/// Go's `TestTimedTrackerIsDuplicate`, and Java's
+/// `AcknowledgementsGroupingTrackerTest.testDoIndividualBatchAckNeverAffectIsDuplicate`: in a batch, each message is a
+/// duplicate on its own, while its ack waits to go out.
+#[test]
+fn messages_of_a_batch_acknowledged_are_duplicates() {
+    let mut t = Test::subscribed(options());
+    t.consumer.acknowledge(&id(0, 0, 3), t.now);
+    t.consumer.acknowledge(&id(0, 2, 3), t.now);
+    t.deliver(1, batch(0, 3, Vec::new()));
+    assert_eq!(t.take_all(), [(0, 1)]);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![0b010])], None)]);
+    t.deliver(1, batch(0, 3, Vec::new()));
+    assert_eq!(t.take_all(), [(0, 0), (0, 1), (0, 2)]);
+    // One whose only message left, for the broker, is a duplicate: the ack still says what this consumer has left.
+    t.consumer.acknowledge(&id(1, 0, 3), t.now);
+    t.deliver(1, batch(1, 3, vec![0b001]));
+    assert_eq!(t.consumer.available(), 0);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![0b110])], None)]);
+    // A cumulative ack inside a batch covers the messages up to it.
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.acknowledge_cumulative(&id(1, 1, 4), t.now);
+    t.deliver(1, batch(0, 2, Vec::new()));
+    t.deliver(1, batch(1, 4, Vec::new()));
+    assert_eq!(t.take_all(), [(1, 2), (1, 3)]);
+    // With a group of one the ack is out at once: nothing waits.
+    let mut t = Test::subscribed(ConsumerOptions { max_ack_group_size: 1, ..options() });
+    t.consumer.acknowledge(&id(0, 0, 10), t.now);
+    assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![(1 << 10) - 2])], None)]);
+    t.deliver(1, batch(0, 10, Vec::new()));
+    assert_eq!(t.consumer.available(), 10);
+}
+
+/// Go's `TestMessageReceivedAllMessagesDuplicate`: a batch that comes again while its ack waits to go out is dropped
+/// whole, and its messages count as taken.
+#[test]
+fn a_batch_acknowledged_whole_is_a_duplicate() {
+    let mut t = Test::subscribed(ConsumerOptions { receiver_queue_size: 20, ..options() });
+    t.deliver(1, batch(0, 10, Vec::new()));
+    assert_eq!(t.take_all().len(), 10);
+    assert_eq!(flows(&t.actions()), [10]);
+    for index in 0..10 {
+        t.consumer.acknowledge(&id(0, index, 10), t.now);
+    }
+    t.deliver(1, batch(0, 10, Vec::new()));
+    assert_eq!((t.consumer.available(), flows(&t.actions())), (0, vec![10]));
+}
+
+/// Go's `TestAckTracker`, `TestAckingMessageIDBatchOne` and `TestAckingMessageIDBatchTwo`, and
+/// `TestBatchMessageIDWithAckTracker` with its `NoAckTracker` twins: the last message of a batch to be acknowledged, in
+/// any order, acknowledges the whole entry, and without batch-index acks nothing goes out before.
+#[test]
+fn a_batch_is_acknowledged_whole_with_the_last_of_its_messages() {
+    let options = |options| ConsumerOptions { ack_group_time: Duration::ZERO, batch_index_acks: false, ..options };
+    let whole = [(vec![(10, 1, vec![])], None)];
+    for size in [1, 2, 10, 64, 65, 1000] {
+        for backwards in [false, true] {
+            let mut t = Test::subscribed(options(self::options()));
+            let order = |nth: i32| if backwards { size - 1 - nth } else { nth };
+            for nth in 0..size - 1 {
+                t.consumer.acknowledge(&id(1, order(nth), size), t.now);
+            }
+            assert!(t.actions().is_empty());
+            t.consumer.acknowledge(&id(1, order(size - 1), size), t.now);
+            assert_eq!(acks(&t.actions()), whole);
+        }
+        // Cumulatively, one by one: until the last, the ack goes up to the entry before.
+        let mut t = Test::subscribed(options(exclusive()));
+        for index in 0..size - 1 {
+            t.consumer.acknowledge_cumulative(&id(1, index, size), t.now);
+        }
+        let before = if size > 1 { vec![(0, vec![])] } else { vec![] };
+        assert_eq!(cumulative_acks(&t.actions()), before);
+        t.consumer.acknowledge_cumulative(&id(1, size - 1, size), t.now);
+        assert_eq!(cumulative_acks(&t.actions()), [(1, vec![])]);
+        // At once.
+        let mut t = Test::subscribed(options(exclusive()));
+        t.consumer.acknowledge_cumulative(&id(1, size - 1, size), t.now);
+        assert_eq!(cumulative_acks(&t.actions()), [(1, vec![])]);
+    }
+    // Before the first entry of the ledger, as Java writes it.
+    let mut t = Test::subscribed(options(exclusive()));
+    t.consumer.acknowledge_cumulative(&id(0, 0, 2), t.now);
+    assert_eq!(cumulative_acks(&t.actions()), [(u64::MAX, vec![])]);
+    // Some of a batch on their own, the others cumulatively.
+    let mut t = Test::subscribed(options(exclusive()));
+    t.consumer.acknowledge(&id(1, 2, 3), t.now);
+    t.consumer.acknowledge_cumulative(&id(1, 1, 3), t.now);
+    assert_eq!(cumulative_acks(&t.actions()), [(1, vec![])]);
+}
+
+/// Java's `AcknowledgementsGroupingTrackerTest.testDoIndividualBatchAckAsync`: an ack of a part of a batch names the
+/// messages left. Each names all that are, as Java's ids of a batch share their ack set: one that goes out after
+/// another doesn't bring back what that one acknowledged.
+#[test]
+fn an_ack_of_a_part_of_a_batch_names_what_is_left() {
+    let mut t = Test::subscribed(options());
+    t.consumer.acknowledge(&id(1, 3, 10), t.now);
+    t.consumer.acknowledge(&id(2, 5, 20), t.now);
+    t.advance(Duration::from_millis(100));
+    let left = |size: u32, acknowledged: &[u32]| {
+        acknowledged.iter().fold((1_i64 << size) - 1, |left, index| left & !(1 << index))
+    };
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![left(10, &[3])]), (10, 2, vec![left(20, &[5])])], None)]);
+    t.consumer.acknowledge(&id(1, 7, 10), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![left(10, &[3, 7])])], None)]);
+    // Once a cumulative ack covers the batch there is nothing left to say of it.
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.acknowledge(&id(1, 3, 10), t.now);
+    t.consumer.acknowledge_cumulative(&id(2, -1, 0), t.now);
+    t.advance(Duration::from_millis(100));
+    let actions = t.actions();
+    assert_eq!((commands(&actions).len(), cumulative_acks(&actions)), (1, vec![(2, vec![])]));
+}
+
+/// Java's `ConsumerImplTest.testGetMessageAtSyncsAckSetInMessageIdWithBrokerAckSet`: of a batch delivered without the
+/// messages that the broker has acknowledged, or that were compacted out, those delivered are what is left to
+/// acknowledge.
+#[test]
+fn a_batch_delivered_in_part_is_whole_with_what_was_delivered() {
+    for delivered in [batch(0, 3, vec![0b110]), compacted(0, &[true, false, false], Vec::new())] {
+        let mut t = Test::subscribed(options());
+        t.deliver(1, delivered);
+        assert_eq!(t.take_all(), [(0, 1), (0, 2)]);
+        t.consumer.acknowledge(&id(0, 1, 3), t.now);
+        t.advance(Duration::from_millis(100));
+        assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![0b100])], None)]);
+        t.consumer.acknowledge(&id(0, 2, 3), t.now);
+        t.advance(Duration::from_millis(100));
+        assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![])], None)]);
+    }
+    // Delivered whole again, it is to acknowledge whole again: what was acknowledged before doesn't count.
+    let mut t = Test::subscribed(options());
+    t.consumer.acknowledge(&id(0, 0, 2), t.now);
+    t.reconnect();
+    t.actions();
+    t.deliver(2, batch(0, 2, Vec::new()));
+    t.consumer.acknowledge(&id(0, 1, 2), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![0b01])], None)]);
+}
+
+/// A batch whose messages are acknowledged before and after a connection loss is acknowledged whole, before the
+/// permits that let the broker deliver it again.
+#[test]
+fn a_batch_finished_while_disconnected_goes_out_whole() {
+    let mut t = Test::subscribed(ConsumerOptions { batch_index_acks: false, ..options() });
+    for entry in 0..2 {
+        t.deliver(1, batch(entry, 2, Vec::new()));
+        t.take(2);
+        t.consumer.acknowledge(&id(entry as i64, 0, 2), t.now);
+    }
+    t.actions();
+    t.consumer.on_disconnected(1, t.now);
+    t.consumer.acknowledge(&id(0, 1, 2), t.now);
+    t.advance(Duration::from_millis(200));
+    t.consumer.on_subscribed(2, 8);
+    let actions = t.actions();
+    assert_eq!(actions[0], Action::Connect { generation: 2 });
+    assert_eq!(acks(&actions[1..2]), [(vec![(10, 0, vec![])], None)]);
+    assert_eq!(flows(&actions[2..]), [4]);
+    // So is one whose last message is acknowledged before the broker delivers it again.
+    t.consumer.acknowledge(&id(1, 1, 2), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![])], None)]);
+}
+
+/// An application can make an id from bytes, with an index past the end of its batch. As Java's `BitSet` takes it, it
+/// acknowledges no message on its own, and every message of the batch cumulatively.
+#[test]
+fn an_index_past_the_end_of_its_batch() {
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.acknowledge(&id(1, 200, 3), t.now);
+    // Nor are the messages past the end of what the id says the batch is left to acknowledge.
+    t.deliver(1, batch(1, 130, Vec::new()));
+    assert_eq!(t.take_all(), [(1, 0), (1, 1), (1, 2)]);
+    t.consumer.acknowledge(&id(2, 200, 3), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![0b111, 0, 0]), (10, 2, vec![0b111])], None)]);
+    t.consumer.acknowledge_cumulative(&id(2, 200, 3), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(cumulative_acks(&t.actions()), [(2, vec![])]);
+}
+
+/// What the consumer keeps of the batches acknowledged in part is bounded: it forgets the first ones, which are then
+/// acknowledged whole only if every message of theirs is again.
+#[test]
+fn the_batches_tracked_are_bounded() {
+    let mut t = Test::subscribed(ConsumerOptions { batch_index_acks: false, max_ack_group_size: 1000, ..options() });
+    let mut acknowledge = |entry: i64, indexes: Range<i32>| {
+        for index in indexes {
+            t.consumer.acknowledge(&id(entry, index, 3), t.now);
+        }
+    };
+    for entry in 0..50_000 {
+        acknowledge(entry, 0..1);
+    }
+    // Another message of one of them takes no more room, and one acknowledged whole makes some.
+    acknowledge(7, 1..3);
+    acknowledge(50_000, 0..1);
+    acknowledge(0, 1..3);
+    // One too many: the first goes.
+    acknowledge(50_001, 0..1);
+    acknowledge(50_002, 0..1);
+    acknowledge(1, 1..3);
+    acknowledge(50_002, 1..3);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![]), (10, 7, vec![]), (10, 50_002, vec![])], None)]);
+}
+
 #[test]
 fn negative_acks_ask_for_their_entries_again() {
     let mut t = Test::subscribed(options());
@@ -346,6 +719,365 @@ fn negative_acks_ask_for_their_entries_again() {
     t.consumer.on_disconnected(1, t.now);
     t.advance(Duration::from_secs(1));
     assert!(redelivered(&t.actions()).is_empty());
+}
+
+/// Go's `TestNacksTracker` and `TestNacksWithBatchesTracker`: entries are asked for once the delay is over, each once
+/// however many of its messages were negatively acknowledged. The first of them sets the time.
+#[test]
+fn each_entry_negatively_acknowledged_is_asked_for_once() {
+    let mut t = Test::subscribed(options());
+    for index in 1..=3 {
+        t.consumer.negative_acknowledge(&id(1, index, 4), t.now);
+    }
+    t.consumer.negative_acknowledge(&id(2, 1, 4), t.now);
+    t.advance(Duration::from_millis(500));
+    t.consumer.negative_acknowledge(&id(1, 0, 4), t.now);
+    t.advance(Duration::from_millis(500));
+    assert_eq!(requests(&t.actions()), [(vec![1, 2], None)]);
+    t.advance(Duration::from_secs(10));
+    assert!(t.actions().is_empty());
+}
+
+/// Java's `NegativeAcksTracker` waits 100 ms at least.
+#[test]
+fn a_negative_ack_waits_a_tenth_of_a_second_at_least() {
+    let mut t = Test::subscribed(ConsumerOptions { negative_ack_delay: Duration::ZERO, ..options() });
+    t.consumer.negative_acknowledge(&id(1, -1, 0), t.now);
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_millis(100)));
+    t.advance(Duration::from_millis(99));
+    assert!(t.actions().is_empty());
+    t.advance(Duration::from_millis(1));
+    assert_eq!(requests(&t.actions()), [(vec![1], None)]);
+}
+
+/// The ack of a message doesn't cancel the negative ack of another one in its batch. The last one's does, as nothing is
+/// left to ask for, and so does a cumulative ack past it.
+#[test]
+fn an_ack_leaves_the_negative_acks_of_the_others_in_its_batch() {
+    let mut t = Test::subscribed(options());
+    for entry in 0..2 {
+        t.consumer.negative_acknowledge(&id(entry, 0, 2), t.now);
+        t.consumer.acknowledge(&id(entry, 1, 2), t.now);
+    }
+    t.consumer.acknowledge(&id(1, 0, 2), t.now);
+    t.advance(Duration::from_secs(1));
+    assert_eq!(requests(&t.actions()), [(vec![0], None)]);
+
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.negative_acknowledge(&id(1, 0, 2), t.now);
+    t.consumer.acknowledge_cumulative(&id(1, -1, 0), t.now);
+    t.advance(Duration::from_secs(1));
+    assert!(requests(&t.actions()).is_empty());
+    // One up to a message of the batch leaves the others.
+    t.consumer.negative_acknowledge(&id(2, 1, 2), t.now);
+    t.consumer.acknowledge_cumulative(&id(2, 0, 2), t.now);
+    t.advance(Duration::from_secs(1));
+    assert_eq!(requests(&t.actions()), [(vec![], Some(1))]);
+}
+
+/// A batch comes back whole: the messages of it still in go, and count as taken. Those of other entries stay. The acks
+/// still waiting go out first, since the broker would otherwise deliver again what they acknowledge.
+#[test]
+fn asking_for_an_entry_again_drops_what_is_in_of_it() {
+    let mut t = Test::subscribed(ConsumerOptions { receiver_queue_size: 8, ..options() });
+    for delivered in [batch(0, 3, Vec::new()), single(1), batch(2, 2, Vec::new())] {
+        t.deliver(1, delivered);
+    }
+    t.take(1);
+    t.consumer.negative_acknowledge(&id(0, 0, 3), t.now);
+    t.consumer.negative_acknowledge(&id(2, 0, 2), t.now);
+    t.advance(Duration::from_millis(950));
+    t.consumer.acknowledge(&id(0, 1, 3), t.now);
+    t.actions();
+    t.advance(Duration::from_millis(50));
+    let actions = t.actions();
+    assert_eq!(acks(&actions[..1]), [(vec![(10, 0, vec![0b101])], None)]);
+    assert_eq!(requests(&actions[1..2]), [(vec![0, 2], None)]);
+    assert_eq!(flows(&actions[2..]), [5], "one taken, two dropped of each batch");
+    assert_eq!(t.take_all(), [(1, -1)]);
+    // The ids that the application has from before still acknowledge their batch, as Java's do.
+    t.consumer.acknowledge(&id(0, 0, 3), t.now);
+    t.consumer.acknowledge(&id(0, 2, 3), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![])], None)]);
+}
+
+/// Java's `redeliverUnacknowledgedMessages()` on a Shared subscription: everything not acknowledged is asked for, with
+/// no id and no epoch. The messages in go, and what waited to be asked for.
+#[test]
+fn everything_is_asked_for_again() {
+    let mut t = Test::subscribed(ConsumerOptions { ack_timeout: Duration::from_secs(5), ..options() });
+    t.deliver(1, batch(0, 3, Vec::new()));
+    t.deliver(1, single(1));
+    t.take(1);
+    t.consumer.negative_acknowledge(&id(0, 0, 3), t.now);
+    t.take(1);
+    t.actions();
+    t.consumer.acknowledge(&id(0, 1, 3), t.now);
+    t.consumer.redeliver_unacknowledged();
+    let actions = t.actions();
+    assert_eq!(acks(&actions[..1]), [(vec![(10, 0, vec![0b101])], None)]);
+    assert_eq!(requests(&actions[1..2]), [(vec![], None)]);
+    assert_eq!(flows(&actions[2..]), [2], "those dropped");
+    assert_eq!((t.consumer.available(), t.consumer.poll_timeout()), (0, None));
+    // A message on its way carries no epoch, and is taken: it may come twice, as in Java.
+    t.deliver(1, single(1));
+    assert_eq!(t.take_all(), [(1, -1)]);
+    // Only what the application took since is held for the ack timeout.
+    for _ in 0..6 {
+        t.advance(Duration::from_secs(1));
+    }
+    assert_eq!(requests(&t.actions()), [(vec![1], None)]);
+    // The ids that the application has from before still acknowledge their batch, as Java's do.
+    t.consumer.acknowledge(&id(0, 0, 3), t.now);
+    t.consumer.acknowledge(&id(0, 2, 3), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 0, vec![])], None)]);
+}
+
+/// On an Exclusive or Failover subscription, a negative ack asks for everything again, from a new epoch. What carries an
+/// earlier one was on its way: it is dropped, and counts as taken.
+#[test]
+fn a_negative_ack_starts_a_new_epoch_in_order() {
+    for sub_type in [SubType::Exclusive, SubType::Failover] {
+        let mut t = Test::new(ConsumerOptions { sub_type, ..options() });
+        let epoch = |t: &Test| t.consumer.subscribe_command(7).subscribe.consumer_epoch;
+        assert_eq!(epoch(&t), Some(0));
+        t.actions();
+        t.consumer.on_subscribed(1, 7);
+        for entry in 0..3 {
+            t.deliver(1, of_epoch(0, single(entry)));
+        }
+        t.take(2);
+        t.consumer.negative_acknowledge(&id(1, -1, 0), t.now);
+        t.consumer.negative_acknowledge(&id(0, -1, 0), t.now);
+        t.actions();
+        t.advance(Duration::from_secs(1));
+        assert_eq!(requests(&t.actions()), [(vec![], Some(1))], "once");
+        assert_eq!(t.consumer.available(), 0);
+        t.deliver(1, of_epoch(0, batch(3, 2, Vec::new())));
+        assert_eq!((t.consumer.available(), flows(&t.actions())), (0, vec![3]), "the one in, and these two");
+        t.deliver(1, of_epoch(1, single(0)));
+        // A broker that says nothing of epochs, as for a compacted topic's reader.
+        t.deliver(1, single(1));
+        assert_eq!(t.take_all(), [(0, -1), (1, -1)]);
+        // The next subscription starts from it.
+        assert_eq!(epoch(&t), Some(1));
+    }
+}
+
+/// Java's `MessageRedeliveryOwnBrokerTest.testRedeliveryWhileReconnecting`: asking for everything again while the
+/// subscribe is in flight, with the epoch it was sent with, must not have the consumer drop what that subscription
+/// delivers. The broker delivers everything then in any case.
+#[test]
+fn nothing_is_asked_for_again_while_not_subscribed() {
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.redeliver_unacknowledged();
+    assert_eq!(requests(&t.actions()), [(vec![], Some(1))]);
+    t.consumer.on_disconnected(1, t.now);
+    t.consumer.redeliver_unacknowledged();
+    t.advance(Duration::from_millis(200));
+    let sent = t.consumer.subscribe_command(7).subscribe.consumer_epoch;
+    t.consumer.redeliver_unacknowledged();
+    t.consumer.on_subscribed(2, 7);
+    assert!(requests(&t.actions()).is_empty());
+    t.deliver(2, of_epoch(sent.unwrap(), single(0)));
+    assert_eq!(t.take_all(), [(0, -1)]);
+}
+
+/// The broker delivers again what isn't acknowledged on a new subscription, at once: what waited to be asked for on the
+/// last one, or while there was none, isn't any more. On an Exclusive subscription, asking would have everything
+/// delivered twice.
+#[test]
+fn a_new_subscription_forgets_what_waited_to_be_asked_for() {
+    let mut t = Test::subscribed(ConsumerOptions { ack_timeout: Duration::from_secs(1), ..exclusive() });
+    t.deliver(1, single(0));
+    t.deliver(1, single(1));
+    t.take(2);
+    t.consumer.negative_acknowledge(&id(0, -1, 0), t.now);
+    t.reconnect();
+    assert_eq!(t.consumer.poll_timeout(), None);
+    t.consumer.on_disconnected(2, t.now);
+    t.consumer.negative_acknowledge(&id(1, -1, 0), t.now);
+    t.advance(Duration::from_millis(200));
+    t.consumer.on_subscribed(3, 7);
+    t.advance(Duration::from_secs(10));
+    assert!(requests(&t.actions()).is_empty());
+}
+
+/// Java's `UnAckedMessageTrackerTest.testAckTimeoutReportsAllRedeliveredMessages`: with a timeout of 300 ms and a tick
+/// of 100, an entry times out at the fourth tick after the application took it. On an Exclusive or Failover
+/// subscription everything is asked for again then, and nothing is held any more; on the others, that entry alone.
+#[test]
+fn an_entry_times_out_at_the_first_tick_past_its_timeout() {
+    for sub_type in [SubType::Exclusive, SubType::Failover, SubType::Shared, SubType::Key_Shared] {
+        let (ack_timeout, ack_timeout_tick) = (Duration::from_millis(300), Duration::from_millis(100));
+        let mut t = Test::subscribed(ConsumerOptions { sub_type, ack_timeout, ack_timeout_tick, ..options() });
+        assert_eq!(t.consumer.poll_timeout(), None, "nothing is held");
+        t.deliver(1, single(1));
+        t.deliver(1, single(2));
+        t.take(1);
+        t.advance(Duration::ZERO);
+        t.take(1);
+        t.actions();
+        // The time it waits for doesn't move with what the application takes, nor when something else wakes it.
+        assert_eq!(t.consumer.poll_timeout(), Some(t.now + ack_timeout_tick));
+        t.advance(ack_timeout_tick / 2);
+        assert_eq!(t.consumer.poll_timeout(), Some(t.now + ack_timeout_tick / 2));
+        t.advance(ack_timeout_tick / 2);
+        t.advance(ack_timeout_tick);
+        assert!(t.actions().is_empty());
+        t.advance(ack_timeout_tick);
+        let in_order = matches!(sub_type, SubType::Exclusive | SubType::Failover);
+        let expected = if in_order { (vec![], Some(1)) } else { (vec![1], None) };
+        assert_eq!(requests(&t.actions()), [expected]);
+        t.advance(ack_timeout_tick);
+        let expected = if in_order { vec![] } else { vec![(vec![2], None)] };
+        assert_eq!(requests(&t.actions()), expected);
+        assert_eq!(t.consumer.poll_timeout(), None);
+    }
+}
+
+/// Java's `UnAckedMessageTrackerTest.testAddAndRemove`, and `UnAcknowledgedMessagesTimeoutTest.testSingleMessageBatch`:
+/// an entry is held from the first of its messages that the application takes, and the others don't start its timeout
+/// again. Acknowledged whole, a batch of one by its only message, it isn't any more.
+#[test]
+fn an_entry_is_held_until_it_is_acknowledged_whole() {
+    let with_timeout = |options| ConsumerOptions { ack_timeout: Duration::from_secs(2), ..options };
+    let mut t = Test::subscribed(with_timeout(options()));
+    t.deliver(1, batch(0, 3, Vec::new()));
+    t.deliver(1, batch(1, 1, Vec::new()));
+    t.take(1);
+    t.advance(Duration::ZERO);
+    t.advance(Duration::from_secs(1));
+    t.take(3);
+    t.consumer.acknowledge(&id(0, 0, 3), t.now);
+    t.consumer.acknowledge(&id(0, 1, 3), t.now);
+    t.consumer.acknowledge(&id(1, 0, 1), t.now);
+    t.advance(Duration::from_secs(1));
+    assert_eq!(requests(&t.actions()), [(vec![0], None)]);
+    assert_eq!(t.consumer.poll_timeout(), None);
+
+    let mut t = Test::subscribed(with_timeout(options()));
+    t.deliver(1, batch(0, 2, Vec::new()));
+    t.take(2);
+    t.consumer.acknowledge(&id(0, 0, 2), t.now);
+    t.consumer.acknowledge(&id(0, 1, 2), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(t.consumer.poll_timeout(), None);
+
+    // A cumulative ack leaves the batch it doesn't cover whole, unlike Java's, which stops tracking it.
+    let mut t = Test::subscribed(with_timeout(exclusive()));
+    t.deliver(1, single(0));
+    t.deliver(1, batch(1, 2, Vec::new()));
+    t.take(2);
+    t.consumer.acknowledge_cumulative(&id(1, 0, 2), t.now);
+    for _ in 0..=2 {
+        t.advance(Duration::from_secs(1));
+    }
+    assert_eq!(requests(&t.actions()), [(vec![], Some(1))]);
+    let mut t = Test::subscribed(with_timeout(exclusive()));
+    t.deliver(1, single(0));
+    t.deliver(1, batch(1, 2, Vec::new()));
+    t.take(3);
+    t.consumer.acknowledge_cumulative(&id(1, 1, 2), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(t.consumer.poll_timeout(), None);
+}
+
+/// A tick longer than the timeout is the timeout, as in Java.
+#[test]
+fn a_tick_is_no_longer_than_the_ack_timeout() {
+    let ack_timeout = Duration::from_millis(400);
+    let mut t = Test::subscribed(ConsumerOptions { ack_timeout, ..options() });
+    t.deliver(1, single(0));
+    t.take(1);
+    t.advance(Duration::ZERO);
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + ack_timeout));
+    t.advance(ack_timeout);
+    assert_eq!(requests(&t.actions()), [(vec![0], None)]);
+}
+
+/// Java's `NegativeAcksTest.testNegativeAcksDeleteFromUnackedTracker`: an entry negatively acknowledged waits for its
+/// delay, not for the ack timeout.
+#[test]
+fn a_negative_ack_takes_its_entry_out_of_the_ack_timeout() {
+    let ack_timeout = Duration::from_secs(1);
+    let mut t =
+        Test::subscribed(ConsumerOptions { ack_timeout, negative_ack_delay: Duration::from_secs(5), ..options() });
+    t.deliver(1, batch(1, 3, Vec::new()));
+    t.take(3);
+    for index in 0..3 {
+        t.consumer.negative_acknowledge(&id(1, index, 3), t.now);
+    }
+    t.actions();
+    for _ in 0..4 {
+        t.advance(Duration::from_secs(1));
+    }
+    assert!(t.actions().is_empty());
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_secs(1)));
+    t.advance(Duration::from_secs(1));
+    assert_eq!(requests(&t.actions()), [(vec![1], None)]);
+    // One that times out first is asked for then, not again at its delay.
+    t.deliver(1, batch(2, 2, Vec::new()));
+    t.take(1);
+    t.consumer.negative_acknowledge(&id(2, 0, 2), t.now);
+    t.take(1);
+    t.actions();
+    for _ in 0..10 {
+        t.advance(Duration::from_secs(1));
+    }
+    assert_eq!(requests(&t.actions()), [(vec![2], None)]);
+    // Nor is one asked for at its delay asked for again at its timeout, though a message of it was taken meanwhile.
+    let negative_ack_delay = Duration::from_millis(100);
+    let mut t = Test::subscribed(ConsumerOptions { ack_timeout, negative_ack_delay, ..options() });
+    t.deliver(1, batch(3, 2, Vec::new()));
+    t.take(1);
+    t.consumer.negative_acknowledge(&id(3, 0, 2), t.now);
+    t.take(1);
+    t.advance(negative_ack_delay);
+    t.deliver(1, batch(3, 2, Vec::new()));
+    for _ in 0..3 {
+        t.advance(ack_timeout);
+    }
+    assert_eq!((requests(&t.actions()), t.consumer.available()), (vec![(vec![3], None)], 2));
+}
+
+/// Every message of a non-persistent topic has the id `0:0`, and the broker keeps none. As Java's
+/// `NonPersistentAcknowledgmentGroupingTracker`, the consumer acknowledges none, and takes none for a duplicate. Java's
+/// `ConsumerImplTest.testMessagesAreNotTrackedForAckTimeoutOnNonPersistentTopic` and
+/// `testMessagesAreStillTrackedForAckTimeoutOnPersistentTopic`: nor does it hold any for the ack timeout.
+#[test]
+fn a_non_persistent_topic_has_nothing_to_acknowledge_or_ask_for() {
+    for (topic, kept) in [("non-persistent://t/n/x", false), ("persistent://t/n/x", true)] {
+        for sub_type in [SubType::Shared, SubType::Exclusive] {
+            let options = ConsumerOptions {
+                sub_type,
+                ack_timeout: Duration::from_secs(1),
+                negative_ack_delay: Duration::from_secs(3),
+                ..options()
+            };
+            let now = Instant::now();
+            let mut t = Test { consumer: SegmentConsumer::new(options, 3, topic.into(), now), now };
+            t.consumer.on_subscribed(1, 7);
+            t.deliver(1, single(0));
+            t.take(1);
+            t.actions();
+            assert_eq!(t.consumer.poll_timeout().is_some(), kept, "held for the ack timeout");
+            t.consumer.acknowledge(&id(0, -1, 0), t.now);
+            t.deliver(1, single(0));
+            assert_eq!(t.consumer.available(), usize::from(!kept));
+            t.consumer.acknowledge_cumulative(&id(0, -1, 0), t.now);
+            t.consumer.negative_acknowledge(&id(0, -1, 0), t.now);
+            t.deliver(1, single(0));
+            assert_eq!(t.take_all().len(), if kept { 0 } else { 2 });
+            t.actions();
+            t.consumer.redeliver_unacknowledged();
+            t.advance(Duration::from_secs(10));
+            let epoch = (sub_type == SubType::Exclusive).then_some(1);
+            assert_eq!(requests(&t.actions()), if kept { vec![(vec![], epoch)] } else { vec![] });
+        }
+    }
 }
 
 #[test]
@@ -415,14 +1147,18 @@ fn subscribe_failures() {
 
 #[test]
 fn close() {
-    // Subscribed: the acks go out, then the close.
-    let mut t = Test::subscribed(options());
+    // Subscribed: the acks go out, then the close, as Go's `TestCloseFlushWithTimer` has it.
+    let mut t = Test::subscribed(ConsumerOptions { ack_timeout: Duration::from_secs(1), ..options() });
     t.deliver(1, single(0));
+    t.deliver(1, single(1));
+    t.take(1);
     t.consumer.negative_acknowledge(&id(1, -1, 0), t.now);
     t.consumer.acknowledge(&id(2, -1, 0), t.now);
+    t.consumer.acknowledge(&id(3, -1, 0), t.now);
+    assert!(t.actions().is_empty());
     t.consumer.close();
     let actions = t.actions();
-    assert_eq!(acks(&actions), [(vec![(10, 2, vec![])], None)]);
+    assert_eq!(acks(&actions), [(vec![(10, 2, vec![]), (10, 3, vec![])], None)]);
     assert_eq!(actions.last(), Some(&Action::CloseConsumer { generation: 1 }));
     assert_eq!((t.consumer.available(), t.consumer.poll_timeout()), (0, None));
     t.consumer.close();
@@ -611,6 +1347,7 @@ fn news_of_the_active_consumer_is_passed_on() {
     assert_eq!(t.consumer.on_active_consumer_change(1, true), None);
 }
 
+/// Go's `TestTimedTrackerCumulativeAck`, and Java's `LastCumulativeAckTest.testUpdate` and `testFlush`.
 #[test]
 fn cumulative_acks_go_out_once_a_group() {
     let mut t = Test::subscribed(exclusive());
@@ -629,6 +1366,26 @@ fn cumulative_acks_go_out_once_a_group() {
     let mut t = Test::subscribed(ConsumerOptions { ack_group_time: Duration::ZERO, ..exclusive() });
     t.consumer.acknowledge_cumulative(&id(4, -1, 0), t.now);
     assert_eq!(cumulative_acks(&t.actions()), [(4, vec![])]);
+}
+
+/// Java's `LastCumulativeAckTest.testCompareTo`: what a cumulative ack covers, and so adds nothing to it.
+#[test]
+fn a_cumulative_ack_covers_what_is_at_or_before_it() {
+    let ids = [(0, -1, 0), (1, 0, 3), (1, 1, 3), (1, 2, 3), (1, -1, 0), (2, -1, 0)].map(|(e, i, s)| id(e, i, s));
+    for (at, after) in [(id(1, 1, 3), &ids[3..]), (id(1, -1, 0), &ids[5..])] {
+        for id in &ids {
+            let mut t = Test::subscribed(ConsumerOptions { ack_group_time: Duration::ZERO, ..exclusive() });
+            t.consumer.acknowledge_cumulative(&at, t.now);
+            t.actions();
+            t.consumer.acknowledge_cumulative(id, t.now);
+            assert_eq!(!t.actions().is_empty(), after.contains(id), "{id:?} after {at:?}");
+        }
+    }
+    // The latest position, which comes after every message.
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.acknowledge_cumulative(&EntryId::LATEST, t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(cumulative_acks(&t.actions()), [(i64::MAX as u64, vec![])]);
 }
 
 /// The broker may deliver again what an ack covered before a new registration, and may never have had the ack: the
@@ -707,7 +1464,7 @@ fn a_key_shared_consumer_acknowledges_each_message_given() {
     assert_eq!(acks(&actions), [(vec![(10, 0, vec![]), (10, 1, vec![0b10])], None)]);
     // Only what wasn't acknowledged yet.
     t.consumer.acknowledge_cumulative(&id(1, 1, 2), t.now);
-    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![0b01])], None)]);
+    assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![])], None)]);
     t.consumer.acknowledge_cumulative(&id(2, -1, 0), t.now);
     assert_eq!(acks(&t.actions()), [(vec![(10, 2, vec![])], None)]);
     // Nothing given, nothing to acknowledge.

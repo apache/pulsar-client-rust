@@ -107,8 +107,8 @@ impl ReceivedMessage {
 #[derive(Debug)]
 pub struct Decoded {
     pub messages: Vec<ReceivedMessage>,
-    /// Messages of the batch left out: acknowledged already, or compacted out. The broker counted them against the
-    /// consumer's permits all the same.
+    /// Messages of the batch compacted out, which the broker counted against the consumer's permits with the others.
+    /// It doesn't count those acknowledged already.
     pub skipped: u32,
 }
 
@@ -179,7 +179,10 @@ pub fn decode(segment_id: i64, message: &CommandMessage, section: &PayloadSectio
     let mut decoded = Decoded { messages: Vec::new(), skipped: 0 };
     for index in 0..u32::try_from(count).ok().ok_or(DecodeError::Batch)? {
         let (single, payload) = batch.next()?;
-        if single.compacted_out == Some(true) || !unacked(&message.ack_set, index as usize) {
+        if !unacked(&message.ack_set, index as usize) {
+            continue;
+        }
+        if single.compacted_out == Some(true) {
             decoded.skipped += 1;
             continue;
         }

@@ -119,6 +119,11 @@ impl ConsumerHarness {
         self.pump();
     }
 
+    pub fn redeliver_unacknowledged(&mut self, member: usize) {
+        self.members[member].consumer.redeliver_unacknowledged();
+        self.pump();
+    }
+
     pub fn close(&mut self, member: usize) {
         self.members[member].consumer.close();
         self.pump();

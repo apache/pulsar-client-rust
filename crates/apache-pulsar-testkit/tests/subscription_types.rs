@@ -54,7 +54,8 @@ fn options(name: &str, sub_type: SubType) -> ConsumerOptions {
     }
 }
 
-/// A `Key_Shared` consumer named `name`: sticky with the inclusive `ranges`, or auto-split without.
+/// A `Key_Shared` consumer named `name`, with the Java tests' ack timeout: sticky with the inclusive `ranges`, or
+/// auto-split without.
 fn key_shared(name: &str, ranges: &[(u16, u16)]) -> ConsumerOptions {
     let key_shared = match ranges {
         [] => KeyShared::AutoSplit,
@@ -63,7 +64,12 @@ fn key_shared(name: &str, ranges: &[(u16, u16)]) -> ConsumerOptions {
             KeyShared::Sticky(StickyRanges::new(ranges).unwrap())
         }
     };
-    ConsumerOptions { key_shared, ..options(name, SubType::Key_Shared) }
+    ConsumerOptions {
+        key_shared,
+        ack_timeout: Duration::from_secs(3),
+        ack_timeout_tick: Duration::from_millis(100),
+        ..options(name, SubType::Key_Shared)
+    }
 }
 
 /// Stores `value` in [`TOPIC`], as a producer named `producer` sends it with `sequence_id`, its key and its ordering
@@ -274,27 +280,43 @@ fn receive_and_check_distribution(h: &mut ConsumerHarness, total: usize) {
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
 }
 
-/// Java's `receiveAndCheck`, but for the half left unacknowledged coming again, which the ack timeout brings, in
-/// step 3 part 2a: each consumer gets the messages expected and no more, each key's in order, and no key goes to two.
+/// Java's `receiveAndCheck`: each consumer gets the messages expected and no more, each key's in order, and no key goes
+/// to two. The half it leaves unacknowledged comes again past the ack timeout, in order too, and nothing does once it
+/// acknowledged that half.
 fn receive_and_check(h: &mut ConsumerHarness, expected: [usize; 3]) {
-    let mut keys = BTreeSet::new();
-    for (member, count) in expected.into_iter().enumerate() {
-        let messages = h.take(member);
-        assert_eq!(messages.len(), count, "consumer {member}");
+    let in_order = |messages: &[ReceivedMessage]| {
         let mut last: BTreeMap<Option<Vec<u8>>, u32> = BTreeMap::new();
-        for (i, message) in messages.iter().enumerate() {
-            if i % 2 == 0 {
-                h.ack(member, &message.id);
-            }
+        for message in messages {
             let value = std::str::from_utf8(&message.payload).unwrap().parse().unwrap();
             if let Some(before) = last.insert(key_of(message), value) {
                 assert!(value > before, "out of order: {value} after {before}");
             }
         }
-        for key in last.into_keys().flatten() {
+        last.into_keys().flatten()
+    };
+    let mut keys = BTreeSet::new();
+    for (member, count) in expected.into_iter().enumerate() {
+        let messages = h.take(member);
+        assert_eq!(messages.len(), count, "consumer {member}");
+        for message in messages.iter().step_by(2) {
+            h.ack(member, &message.id);
+        }
+        for key in in_order(&messages) {
             assert!(keys.insert(key), "a key went to two consumers");
         }
     }
+    h.advance(Duration::from_millis(3100));
+    for (member, count) in expected.into_iter().enumerate() {
+        let again = h.take(member);
+        assert_eq!(again.len(), count / 2, "consumer {member}");
+        in_order(&again).for_each(drop);
+        for message in &again {
+            h.ack(member, &message.id);
+        }
+    }
+    h.advance(Duration::from_millis(3100));
+    assert!((0..3).all(|member| h.take(member).is_empty()));
+    assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
 }
 
 /// `KeySharedSubscriptionTest.testSendAndReceiveWithHashRangeAutoSplitStickyKeyConsumerSelector`.

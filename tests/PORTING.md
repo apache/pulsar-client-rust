@@ -84,8 +84,8 @@ The tests in scope that no test here covers, or covers only in part:
   [`stream_tests.rs`][d-stream] `follows_the_controller_while_a_producer_holds_the_layout_watch` pins, ignored until it
   is fixed. Without the producer, the consumer follows the controller ([`stream_tests.rs`][d-stream]
   `follows_the_controller_the_layout_names_across_brokers`).
-- `V5ProcessingTimeoutTest.testUnackedMessageIsRedeliveredAfterProcessingTimeout`: the client has no processing (ack)
-  timeout: [5](../docs/5-segment-engine.md) §6 leaves it open.
+- `V5ProcessingTimeoutTest.testUnackedMessageIsRedeliveredAfterProcessingTimeout`: the Queue consumer has no processing
+  (ack) timeout yet, though the engine has one: [5](../docs/5-segment-engine.md) §6 leaves open when it gets it.
 - `V5TlsProducerConsumerTest.testV5MtlsViaTlsPolicy` (partly covered): the mTLS handshake is covered, with the
   certificate from `TlsAuthentication`; the client has no TLS option for a certificate apart from authentication.
 
@@ -980,10 +980,11 @@ period.
 ### `V5ProcessingTimeoutTest`
 
 Not ported. 1 test: 1 not ported. The processing (ack) timeout: a message received and not acknowledged in time is
-redelivered. The Rust client has no such option: [5](../docs/5-segment-engine.md) §6 leaves it open.
+redelivered. The Queue consumer has no such option yet, though the engine has an ack timeout, for the classic consumer:
+[5](../docs/5-segment-engine.md) §6 leaves open when the Queue consumer gets it.
 
-- Not ported: `testUnackedMessageIsRedeliveredAfterProcessingTimeout`: the client has no processing (ack) timeout:
-  [5](../docs/5-segment-engine.md) §6 leaves it open.
+- Not ported: `testUnackedMessageIsRedeliveredAfterProcessingTimeout`: the Queue consumer has no processing (ack)
+  timeout yet: [5](../docs/5-segment-engine.md) §6 leaves it open.
 
 ### `V5ProducerAccessModeTest`
 

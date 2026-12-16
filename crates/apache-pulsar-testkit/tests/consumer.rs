@@ -21,6 +21,7 @@
 use std::time::Duration;
 
 use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared};
+use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{
@@ -69,6 +70,26 @@ fn batch(values: &[&str]) -> Bytes {
         out.put_slice(value.as_bytes());
     }
     out.freeze()
+}
+
+/// Stores a batch, as any producer would.
+fn publish_batch(world: &mut World, values: &[&str]) {
+    let metadata = MessageMetadata {
+        producer_name: "other".into(),
+        num_messages_in_batch: Some(values.len() as i32),
+        ..Default::default()
+    };
+    world.publish_raw(TOPIC, 0, metadata, batch(values));
+}
+
+fn values(messages: &[ReceivedMessage]) -> Vec<String> {
+    messages.iter().map(|m| String::from_utf8(m.payload.to_vec()).unwrap()).collect()
+}
+
+/// Drops the consumer's connection, and has it subscribe again.
+fn reconnect(h: &mut ConsumerHarness) {
+    h.drop_connection(0);
+    h.advance(Duration::from_millis(200));
 }
 
 #[test]
@@ -126,6 +147,27 @@ fn permits_bound_what_the_broker_pushes() {
     assert_eq!(taken, [4, 4, 2, 0]);
 }
 
+/// The broker leaves the messages acknowledged already out of a batch it delivers again, and doesn't count them against
+/// the permits. So the consumer returns no permit for them, and the broker still pushes no more than the receiver queue
+/// holds.
+#[test]
+fn a_batch_acknowledged_in_part_takes_permits_for_what_is_left_of_it() {
+    let mut world = world();
+    publish_batch(&mut world, &["a", "b", "c", "d"]);
+    let mut h = ConsumerHarness::new(world, SEGMENT, 0, ConsumerOptions { receiver_queue_size: 4, ..options() });
+    for message in &h.take(0)[..3] {
+        h.ack(0, &message.id);
+    }
+    reconnect(&mut h);
+    assert_eq!(h.members[0].consumer.available(), 1);
+    for i in 0..10 {
+        publish(&mut h.world, &format!("m{i}"));
+    }
+    h.pump();
+    assert_eq!(h.members[0].consumer.available(), 4);
+    assert_eq!(h.take_values(0), ["d", "m0", "m1", "m2"]);
+}
+
 /// Another client's entries: a compressed batch, acknowledged index by index across a reconnect.
 #[test]
 fn a_compressed_batch_from_another_client() {
@@ -171,6 +213,211 @@ fn a_negative_ack_brings_the_message_back_later() {
     h.advance(Duration::from_millis(1));
     let again = h.take(0);
     assert_eq!((&again[0].payload[..], again[0].redelivery_count), (&b"a"[..], 1));
+}
+
+/// A broker that keeps no track of the messages acknowledged in a batch, as 4.0's by default, has the batch
+/// acknowledged once every message of it is, whatever ack groups they went in. Until then it delivers the batch whole
+/// again.
+#[test]
+fn a_batch_is_acknowledged_whole_on_a_broker_without_batch_index_acks() {
+    for batch_index_acks in [true, false] {
+        let mut world = world();
+        world.batch_index_acks = false;
+        publish_batch(&mut world, &["a", "b", "c"]);
+        let mut h = ConsumerHarness::new(world, SEGMENT, 0, ConsumerOptions { batch_index_acks, ..options() });
+        let messages = h.take(0);
+        h.ack(0, &messages[0].id);
+        h.advance(Duration::from_millis(100));
+        reconnect(&mut h);
+        let messages = h.take(0);
+        assert_eq!(values(&messages), ["a", "b", "c"]);
+        for message in &messages {
+            assert_eq!(h.world.backlog(TOPIC, 0, SUB), 3);
+            h.ack(0, &message.id);
+            h.advance(Duration::from_millis(100));
+        }
+        assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
+        reconnect(&mut h);
+        assert!(h.take(0).is_empty());
+    }
+}
+
+/// A cumulative ack inside a batch leaves the messages after it, if both the broker and the consumer do batch-index
+/// acks, and otherwise the whole batch. At the last message of the batch, it leaves nothing.
+#[test]
+fn a_cumulative_ack_inside_a_batch() {
+    for (broker, consumer) in [(true, true), (false, true), (true, false)] {
+        let mut world = world();
+        world.batch_index_acks = broker;
+        publish_batch(&mut world, &["a", "b"]);
+        publish_batch(&mut world, &["c", "d"]);
+        let options = ConsumerOptions {
+            sub_type: SubType::Exclusive,
+            batch_index_acks: consumer,
+            ack_group_time: Duration::ZERO,
+            ..options()
+        };
+        let mut h = ConsumerHarness::new(world, SEGMENT, 0, options);
+        let messages = h.take(0);
+        let by_index = broker && consumer;
+        h.ack_cumulative(0, &messages[0].id);
+        assert_eq!(h.world.backlog(TOPIC, 0, SUB), if by_index { 3 } else { 4 });
+        h.ack_cumulative(0, &messages[2].id);
+        assert_eq!(h.world.backlog(TOPIC, 0, SUB), if by_index { 1 } else { 2 });
+        reconnect(&mut h);
+        let again = h.take(0);
+        assert_eq!(values(&again), if by_index { &["d"][..] } else { &["c", "d"] });
+        h.ack_cumulative(0, &again.last().unwrap().id);
+        assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
+    }
+}
+
+/// The ack of a message leaves the negative ack of another one in its batch: that one comes again, with the rest of the
+/// batch if the broker keeps no track of the messages acknowledged in it.
+#[test]
+fn a_message_negatively_acknowledged_in_a_batch_comes_back() {
+    for (batch_index_acks, back) in [(true, &["a"][..]), (false, &["a", "b"])] {
+        let mut world = world();
+        world.batch_index_acks = batch_index_acks;
+        publish_batch(&mut world, &["a", "b"]);
+        let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
+        let messages = h.take(0);
+        h.nack(0, &messages[0].id);
+        h.ack(0, &messages[1].id);
+        h.advance(Duration::from_secs(1));
+        let again = h.take(0);
+        assert_eq!(values(&again), back);
+        for message in &again {
+            h.ack(0, &message.id);
+        }
+        h.advance(Duration::from_secs(10));
+        assert!(h.take(0).is_empty());
+        assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
+    }
+}
+
+/// Asking for a message of a batch again brings the whole batch back, once: the messages of it still in don't come
+/// twice.
+#[test]
+fn a_batch_asked_for_again_while_it_is_in_comes_once() {
+    let mut world = world();
+    publish_batch(&mut world, &["a", "b", "c"]);
+    publish(&mut world, "d");
+    let mut h = ConsumerHarness::new(world, SEGMENT, 0, options());
+    let first = h.members[0].consumer.next_message().unwrap();
+    h.nack(0, &first.id);
+    h.advance(Duration::from_secs(1));
+    assert_eq!(h.take_values(0), ["d", "a", "b", "c"]);
+}
+
+/// Java's `UnAcknowledgedMessagesTimeoutTest.testCheckUnAcknowledgedMessageTimer`: of three messages, the one not
+/// acknowledged within the ack timeout comes again. Nothing does once it is acknowledged too.
+#[test]
+fn a_message_past_the_ack_timeout_comes_again() {
+    let (ack_timeout, ack_timeout_tick) = (Duration::from_secs(1), Duration::from_millis(100));
+    let mut world = world();
+    for i in 0..3 {
+        publish(&mut world, &format!("my-message-{i}"));
+    }
+    let options = ConsumerOptions { receiver_queue_size: 7, ack_timeout, ack_timeout_tick, ..options() };
+    let mut h = ConsumerHarness::new(world, SEGMENT, 0, options);
+    let messages = h.take(0);
+    for message in &messages[..2] {
+        h.ack(0, &message.id);
+    }
+    h.advance(ack_timeout - Duration::from_millis(1));
+    assert!(h.take(0).is_empty());
+    h.advance(ack_timeout_tick);
+    let again = h.take(0);
+    assert_eq!((values(&again), again[0].redelivery_count), (vec!["my-message-2".into()], 1));
+    h.ack(0, &again[0].id);
+    h.advance(ack_timeout * 3);
+    assert!(h.take(0).is_empty());
+    assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
+}
+
+/// On a subscription delivered in order, a message negatively acknowledged or past the ack timeout brings back
+/// everything from the first message not acknowledged, in order: the messages still in too, once each.
+#[test]
+fn a_message_asked_for_again_brings_everything_back_in_order() {
+    for sub_type in [SubType::Exclusive, SubType::Failover] {
+        for nack in [true, false] {
+            let mut world = world();
+            for i in 0..5 {
+                publish(&mut world, &format!("m{i}"));
+            }
+            let options = ConsumerOptions { sub_type, ack_timeout: Duration::from_secs(1), ..options() };
+            let mut h = ConsumerHarness::new(world, SEGMENT, 0, options);
+            let first = h.members[0].consumer.next_message().unwrap();
+            let second = h.members[0].consumer.next_message().unwrap();
+            h.ack(0, &first.id);
+            if nack {
+                h.nack(0, &second.id);
+            }
+            h.advance(Duration::from_secs(1));
+            assert_eq!(h.members[0].consumer.available(), 4);
+            assert_eq!(h.take_values(0), ["m1", "m2", "m3", "m4"]);
+        }
+    }
+}
+
+/// Java's `MessageRedeliveryTest.testRedeliveryAddEpoch`: what carries an epoch older than the consumer's is dropped,
+/// and comes with the next redelivery, or on the next subscription. Java's test raises the consumer's epoch by hand;
+/// here the messages are on their way as everything is asked for again.
+#[test]
+fn what_is_on_its_way_as_everything_is_asked_for_again_comes_once() {
+    for publish in [publish, |world: &mut World, value: &str| publish_batch(world, &[value])] {
+        let mut h =
+            ConsumerHarness::new(world(), SEGMENT, 0, ConsumerOptions { sub_type: SubType::Failover, ..options() });
+        for value in ["Pulsar1", "Pulsar2"] {
+            publish(&mut h.world, value);
+            h.redeliver_unacknowledged(0);
+            let messages = h.take(0);
+            assert_eq!(values(&messages), [value]);
+            h.ack_cumulative(0, &messages[0].id);
+        }
+        // The ack still waiting goes first.
+        h.redeliver_unacknowledged(0);
+        assert!(h.take(0).is_empty());
+        // The connection is lost before the broker has the request: the subscribe brings it the epoch.
+        publish(&mut h.world, "Pulsar3");
+        h.members[0].consumer.redeliver_unacknowledged();
+        reconnect(&mut h);
+        assert_eq!(h.take_values(0), ["Pulsar3"]);
+    }
+}
+
+/// Java's `MessageRedeliveryTest.testRedeliveryAddEpochAndPermits`: what is dropped as everything is asked for again
+/// returns its permits, whether on its way or in the queue, so all of it comes again, in order, and the broker still
+/// pushes no more than the receiver queue holds.
+#[test]
+fn everything_comes_again_within_the_permits() {
+    // A Shared subscription's messages carry no epoch: those on their way would come, and come again.
+    for (sub_type, in_the_queue) in [
+        (SubType::Exclusive, true),
+        (SubType::Exclusive, false),
+        (SubType::Failover, true),
+        (SubType::Failover, false),
+        (SubType::Shared, true),
+    ] {
+        let options = ConsumerOptions { sub_type, receiver_queue_size: 4, ..options() };
+        let mut h = ConsumerHarness::new(world(), SEGMENT, 0, options);
+        for i in 0..4 {
+            publish(&mut h.world, &format!("pulsar{i}"));
+        }
+        if in_the_queue {
+            h.pump();
+        }
+        assert_eq!(h.members[0].consumer.available(), if in_the_queue { 4 } else { 0 });
+        h.redeliver_unacknowledged(0);
+        for i in 4..10 {
+            publish(&mut h.world, &format!("pulsar{i}"));
+        }
+        h.pump();
+        assert_eq!(h.members[0].consumer.available(), 4);
+        let taken: Vec<String> = (0..3).flat_map(|_| h.take_values(0)).collect();
+        assert_eq!(taken, (0..10).map(|i| format!("pulsar{i}")).collect::<Vec<_>>());
+    }
 }
 
 /// A corrupt entry is dropped, with the reason; an encrypted one is left for a consumer that can read it.

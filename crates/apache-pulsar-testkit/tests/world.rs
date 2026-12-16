@@ -105,7 +105,17 @@ fn ack(world: &mut World, conn: usize, ack: CommandAck) {
 }
 
 fn redeliver(world: &mut World, conn: usize, consumer_id: u64, ids: Vec<MessageIdData>) {
-    let redeliver = CommandRedeliverUnacknowledgedMessages { consumer_id, message_ids: ids, ..Default::default() };
+    redeliver_from(world, conn, consumer_id, ids, None);
+}
+
+/// A redelivery request that raises the consumer's epoch.
+fn redeliver_from(world: &mut World, conn: usize, consumer_id: u64, ids: Vec<MessageIdData>, epoch: Option<u64>) {
+    let redeliver = CommandRedeliverUnacknowledgedMessages {
+        consumer_id,
+        message_ids: ids,
+        consumer_epoch: epoch,
+        ..Default::default()
+    };
     let command = BaseCommand {
         r#type: Type::REDELIVER_UNACKNOWLEDGED_MESSAGES.into(),
         redeliverUnacknowledgedMessages: redeliver.into(),
@@ -370,6 +380,32 @@ fn acks_whole_entries_and_batch_indexes() {
     // Nothing is left to redeliver.
     redeliver(&mut world, conn, 1, vec![]);
     assert!(world.output(conn).is_empty());
+}
+
+/// As a 4.0 broker by default, one that doesn't keep track of the messages acked in a batch ignores an individual ack
+/// of a part of it, takes a cumulative one as an ack of the entries before, and delivers the batch whole again.
+#[test]
+fn acks_whole_entries_alone_without_batch_index_acks() {
+    let mut world = World::default();
+    world.batch_index_acks = false;
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    subscribe(&mut world, conn, exclusive(1));
+    flow(&mut world, conn, 1, 20);
+    publish(&mut world, &["a", "b"]);
+    publish(&mut world, &["c", "d", "e"]);
+    assert_eq!(delivered(&mut world, conn), [(1, 0, 0), (1, 1, 0)]);
+    ack(&mut world, conn, acks(1, vec![indexes(0, &[0b10]), indexes(0, &[0b01])]));
+    let cumulative = |entry: MessageIdData| CommandAck { ack_type: AckType::Cumulative, ..acks(1, vec![entry]) };
+    ack(&mut world, conn, cumulative(indexes(0, &[0b10])));
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 5);
+    ack(&mut world, conn, cumulative(indexes(1, &[0b100])));
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 3);
+    redeliver(&mut world, conn, 1, vec![]);
+    let again = decode_all(&world.output(conn));
+    assert_eq!((again.len(), message(&again[0]), &again[0].message.ack_set[..]), (1, (1, 1, 0), &[][..]));
+    ack(&mut world, conn, acks(1, vec![id(1)]));
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 0);
 }
 
 /// A corrupt entry is acked whole, whatever its `ack_set` says: the client drops it. A cumulative ack is ignored, as
@@ -645,8 +681,9 @@ fn an_exclusive_subscription_has_one_consumer_and_takes_cumulative_acks() {
     // Inside a batch: the indexes the ack set keeps stay.
     ack(&mut world, conn, cumulative(indexes(2, &[0b110])));
     assert_eq!(world.backlog(TOPIC, 0, SUB), 2);
-    // Another ledger's position, or another consumer's ack, does nothing.
+    // Another ledger's position, the one before the ledger's first entry, or another consumer's ack, does nothing.
     ack(&mut world, conn, cumulative(MessageIdData { ledgerId: 7, ..id(2) }));
+    ack(&mut world, conn, cumulative(id(u64::MAX)));
     ack(&mut world, conn, CommandAck { consumer_id: 9, ..cumulative(id(2)) });
     assert_eq!(world.backlog(TOPIC, 0, SUB), 2);
     ack(&mut world, conn, cumulative(id(2)));
@@ -829,6 +866,55 @@ fn a_key_shared_consumer_by_key_declares_its_mode() {
     };
     let declared = CommandSubscribe { consumer_id: 3, request_id: 103, keySharedMeta: meta.into(), ..auto_split };
     assert_eq!(types(&subscribe(&mut world, conn, declared)), [Type::SUCCESS]);
+}
+
+/// On an Exclusive or Failover subscription a redelivery request, whatever entries it names, has everything not acked
+/// delivered again in order, with no redelivery count. The messages carry the epoch of their consumer: the one it
+/// subscribed with, or a later one that a request of its brought.
+#[test]
+fn an_ordered_subscription_redelivers_everything_from_a_new_epoch() {
+    // What a message shows, and the epoch it carries.
+    let epochs = |world: &mut World, conn: usize| -> Vec<((u64, u64, u32), Option<u64>)> {
+        let commands = decode_all(&world.output(conn));
+        commands.iter().map(|command| (message(command), command.message.consumer_epoch)).collect()
+    };
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    subscribe(&mut world, conn, CommandSubscribe { consumer_epoch: Some(3), ..exclusive(1) });
+    flow(&mut world, conn, 1, 100);
+    for value in ["a", "b", "c"] {
+        publish(&mut world, &[value]);
+    }
+    let all = |epoch| [0, 1, 2].map(|entry| ((1, entry, 0), epoch));
+    assert_eq!(epochs(&mut world, conn), all(Some(3)));
+    redeliver_from(&mut world, conn, 1, vec![id(2)], Some(4));
+    assert_eq!(epochs(&mut world, conn), all(Some(4)));
+    // Never back to an earlier one.
+    ack(&mut world, conn, acks(1, vec![id(1)]));
+    redeliver_from(&mut world, conn, 1, vec![], Some(2));
+    assert_eq!(epochs(&mut world, conn), [((1, 0, 0), Some(4)), ((1, 2, 0), Some(4))]);
+    close(&mut world, conn, 1);
+
+    // On a Failover subscription, the request of a consumer that isn't the active one only raises its epoch. One that
+    // gives none gets none.
+    subscribe(&mut world, conn, failover("a", 1, 0));
+    subscribe(&mut world, conn, CommandSubscribe { consumer_epoch: Some(0), ..failover("b", 2, 1) });
+    flow(&mut world, conn, 1, 100);
+    flow(&mut world, conn, 2, 100);
+    assert_eq!(epochs(&mut world, conn), [((1, 0, 0), None), ((1, 2, 0), None)]);
+    redeliver_from(&mut world, conn, 2, vec![], Some(1));
+    assert!(world.output(conn).is_empty());
+    let handed_over = close(&mut world, conn, 1);
+    let messages = handed_over.iter().filter(|command| command.r#type == Type::MESSAGE);
+    let messages: Vec<_> = messages.map(|command| (message(command), command.message.consumer_epoch)).collect();
+    assert_eq!(messages, [((2, 0, 0), Some(1)), ((2, 2, 0), Some(1))]);
+
+    // The messages of a Shared subscription carry none, whatever the consumer gave.
+    subscribe(&mut world, conn, CommandSubscribe { consumer_epoch: Some(5), ..shared("other", 3) });
+    flow(&mut world, conn, 3, 100);
+    publish(&mut world, &["d"]);
+    assert_eq!(epochs(&mut world, conn), [((3, 3, 0), None), ((2, 3, 0), Some(1))]);
 }
 
 /// Registers a member named `name` in a group of [`SUB`] on `topic`, and returns what the broker sent since.

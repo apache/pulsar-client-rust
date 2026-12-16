@@ -139,9 +139,9 @@ consumer, Failover, and `Key_Shared` by key, [9](9-classic-api.md) §6.2), the i
 `replicate_subscription_state` and the schema.
 
 **Flow control.** The consumer grants the broker permits up to its receiver queue size (`CommandFlow`), and
-grants more as the application takes messages, once half the queue is free. A message the consumer leaves out
-(acknowledged already in its batch, compacted out, or in an entry it can't read) counts as taken, since the broker
-counted it.
+grants more as the application takes messages, once half the queue is free. A message the consumer leaves out (a
+duplicate, compacted out, or in an entry it can't read) counts as taken, since the broker counted it. One that the
+broker's `ack_set` says is acknowledged already doesn't: the broker counted only the others of its batch.
 
 **Receiving.** A `CommandMessage` is checked, decompressed, and split into the messages of its batch
 (`SingleMessageMetadata`); as in Java, an entry is a batch when its metadata sets `num_messages_in_batch`. Messages
@@ -155,12 +155,19 @@ carries its segment id up to the scalable layer, which uses it to route acks.
 
 **Acknowledging.**
 
-- Individual and cumulative acks, with batch-index acks inside a batch. An ack names the indexes acknowledged
-  since the last one, and the broker drops the entry once every index is acknowledged.
+- Individual and cumulative acks, with batch-index acks inside a batch. The consumer keeps what is left to
+  acknowledge of each batch acknowledged in part, as Java's message ids do, for the last 50,000 such batches. An ack of
+  a part names all that is left, and once nothing is, the ack is the whole entry's. A 4.0 broker needs that one: by
+  default it keeps no track of the messages acknowledged in a batch, ignores the acks of a part, and delivers the
+  batch whole again on each new subscription until it is acknowledged whole. The classic consumer can turn batch-index
+  acks off, as Java v4's: an ack of a part then isn't sent, and a cumulative ack inside a batch goes up to the entry
+  before.
 - Acks are grouped by an ack group time (100 ms by default, as in Java) and sent as one `CommandAck` per
   group, or at once when a group reaches 1000. They are fire-and-forget: the scalable-topics API exposes no
   broker-confirmed acks, and the Java V5 `acknowledge` methods return `void`. So the engine never asks for ack
   receipts.
+- A message that the broker delivers again while its ack waits to go out, or that the last cumulative ack covers, is a
+  duplicate, as in Java: the consumer drops it.
 - A cumulative ack, for the Stream consumer ([6](6-scalable-topics.md) §5.2), goes out once per group: the highest
   position acknowledged, inside a batch with the later indexes left in its ack set, as Java writes it. One at or
   before an ack that went out already on the registration adds nothing; a new registration forgets them, since the
@@ -168,11 +175,31 @@ carries its segment id up to the scalable layer, which uses it to route acks.
   cumulative acks: by entry bucket, the consumer acknowledges one by one each message it gave the application up to
   the one at the position, in the order it gave them, since a redelivery can come after messages further on in the
   segment ([spec gap 27](../DESIGN.md#spec-gaps-to-raise-upstream)).
-- Negative acks collect for a redelivery delay (60 s by default, as in Java), then go out as
-  `CommandRedeliverUnacknowledgedMessages`, a thousand entries at most per command. It names entries, so a negative
-  ack of one message of a batch brings the batch back, less the indexes acknowledged meanwhile, as in Java. The
-  redelivery count comes back on the redelivered messages.
 - Transactional acks are a later capability.
+
+**Redelivering.** The consumer asks the broker for messages again with `CommandRedeliverUnacknowledgedMessages`, which
+names entries, a thousand at most:
+
+- Those negatively acknowledged, once the redelivery delay is over: 60 s by default, 100 ms at least, as in Java. The
+  ack of the whole entry, or a cumulative ack past it, cancels it.
+- Those past the ack timeout, if there is one: the entries the application took a message of, not acknowledged whole in
+  time. The consumer looks at them once a tick, so one can come a tick late, as in Java. A negative ack takes its entry
+  out of the ack timeout. Only the classic consumer sets one (§6, question 1).
+- Everything not acknowledged, when the application asks for it, as with Java v4's `redeliverUnacknowledgedMessages()`.
+
+The acks waiting go out first. A batch comes back whole, less the indexes acknowledged if the broker keeps track of
+them, so the consumer drops what it still has in of the entries it asks for. The redelivery count comes back on the
+messages.
+
+The broker delivers an Exclusive or a Failover subscription in order, and takes a request for any entry as one for
+everything not acknowledged. There the consumer asks for everything, as Java's does, and drops all it has in. It also
+raises its epoch, which the request and each subscribe carry, and the broker puts on the messages it delivers from then
+on: a message of an earlier epoch was on its way already, and is dropped, since it comes again.
+
+A new subscription needs none of this, as the broker delivers again whatever isn't acknowledged. So the negative acks
+and the ack timeouts still waiting are dropped when the consumer subscribes again, and asking for everything while it
+isn't subscribed does nothing. A non-persistent topic keeps no message to deliver again: there, acks, negative acks and
+the ack timeout do nothing.
 
 **Draining.** For the Stream consumer's mode flips and segment releases (*key-shared* §4), the consumer can
 stop delivering new messages and report when every message it delivered has been acknowledged: each one on a
@@ -206,4 +233,6 @@ producer like any other.
 
 ## 6. Open questions
 
-1. **Ack timeout and redelivery backoff:** in the first consumer milestone, or later?
+1. **Ack timeout and redelivery backoff.** Decided: the ack timeout comes with the classic consumer
+   ([9](9-classic-api.md) §6.2), and redelivery backoff later. Open: when the Queue consumer offers them, as Java V5's
+   `processingTimeout` and `negativeAckRedeliveryBackoff` do.
