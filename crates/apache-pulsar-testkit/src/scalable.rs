@@ -48,7 +48,7 @@
 //! `dispatcherMaxRoundRobinBatchSize`; and tells a consumer the topic ended once, where the broker tells it again on
 //! later acks and reads.
 //!
-//! Exclusive, Failover and `Key_Shared` subscriptions, and rewinds, are in the `subscriptions` module; the
+//! Exclusive, Failover and `Key_Shared` subscriptions, seeks and unsubscribes are in the `subscriptions` module; the
 //! controller, which registers Stream and Checkpoint consumers and assigns them segments, in [`controller`].
 
 pub mod controller;
@@ -245,6 +245,9 @@ pub struct World {
     /// Topics whose subscribes wait unanswered until [`World::release_subscribes`], as [`World::hold_subscribes`]
     /// makes every subscribe wait.
     pub hold_subscribes_to: BTreeSet<String>,
+    /// While set, the answers to seeks are held back, until [`World::release_seeks`]. The broker moves the subscription
+    /// and closes its consumers first, and can even answer their next subscribes before the seek.
+    pub hold_seeks: bool,
     /// While set, `CommandGetLastMessageId` waits unanswered until [`World::release_last_message_ids`].
     pub hold_last_message_ids: bool,
     /// Errors to answer the next `CommandGetLastMessageId` with, one each.
@@ -266,6 +269,7 @@ pub struct World {
     held: Vec<(ConnId, BaseCommand)>,
     held_sends: Vec<(ConnId, Frame)>,
     held_subscribes: Vec<(ConnId, BaseCommand)>,
+    held_seeks: Vec<(ConnId, BaseCommand)>,
     held_last_message_ids: Vec<(ConnId, BaseCommand)>,
     held_schemas: Vec<(ConnId, BaseCommand)>,
     next_conn: ConnId,
@@ -295,6 +299,7 @@ impl Default for World {
             fail_subscribes: VecDeque::new(),
             fail_subscribes_to: HashMap::new(),
             hold_subscribes_to: BTreeSet::new(),
+            hold_seeks: false,
             hold_last_message_ids: false,
             fail_last_message_ids: VecDeque::new(),
             hold_schemas: false,
@@ -307,6 +312,7 @@ impl Default for World {
             held: Vec::new(),
             held_sends: Vec::new(),
             held_subscribes: Vec::new(),
+            held_seeks: Vec::new(),
             held_last_message_ids: Vec::new(),
             held_schemas: Vec::new(),
             next_conn: 0,
@@ -619,6 +625,13 @@ impl World {
         }
     }
 
+    /// Sends the answers held while [`World::hold_seeks`] was set, in order.
+    pub fn release_seeks(&mut self) {
+        for (conn, answer) in std::mem::take(&mut self.held_seeks) {
+            self.push(conn, answer);
+        }
+    }
+
     /// Stores an entry in a segment as if another client produced it, a batch and/or compressed as `metadata`
     /// says, and dispatches it. Returns its `(ledger id, entry id)`.
     ///
@@ -906,6 +919,8 @@ impl World {
             Type::FLOW => self.flow(conn, &command),
             Type::ACK => self.ack(conn, &command),
             Type::REDELIVER_UNACKNOWLEDGED_MESSAGES => self.redeliver(conn, &command),
+            Type::SEEK => self.seek(conn, &command),
+            Type::UNSUBSCRIBE => self.unsubscribe(conn, &command),
             Type::CLOSE_CONSUMER => self.close_consumer(conn, &command),
             Type::GET_LAST_MESSAGE_ID if self.hold_last_message_ids => self.held_last_message_ids.push((conn, command)),
             Type::GET_LAST_MESSAGE_ID => self.last_message_id(conn, &command),
@@ -1393,10 +1408,18 @@ impl World {
         self.dispatch(&place.0, place.1);
     }
 
+    /// Takes a consumer off its subscription. A Failover subscription elects its active consumer again.
+    fn remove_consumer(&mut self, conn: ConnId, id: u64, place: &(String, u64, String)) {
+        self.take_off(conn, id, place);
+        let (topic, segment, name) = place;
+        if self.elect(topic, *segment, name) == Some(true) {
+            self.notify_active(topic, *segment, name);
+        }
+    }
+
     /// Takes a consumer off its subscription: the entries it had pending wait to go out again. As in the broker,
-    /// that is no redelivery to count, and the counts go once the last consumer goes. A Failover subscription elects
-    /// its active consumer again.
-    fn remove_consumer(&mut self, conn: ConnId, id: u64, (topic, segment, name): &(String, u64, String)) {
+    /// that is no redelivery to count, and the counts go once the last consumer goes.
+    fn take_off(&mut self, conn: ConnId, id: u64, (topic, segment, name): &(String, u64, String)) {
         let sub = self.subscription(topic, *segment, name);
         let consumer = sub.consumers.remove(sub.position(conn, id));
         sub.redeliver.extend(consumer.pending);
@@ -1407,9 +1430,6 @@ impl World {
                 let seg = self.topics.get_mut(topic).unwrap().segments.get_mut(segment).unwrap();
                 seg.subscriptions.remove(name);
             }
-        }
-        if self.elect(topic, *segment, name) == Some(true) {
-            self.notify_active(topic, *segment, name);
         }
     }
 

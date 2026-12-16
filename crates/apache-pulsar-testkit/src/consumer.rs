@@ -21,13 +21,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use apache_pulsar_protocol::consumer::{Action, ConsumerOptions, SegmentConsumer};
+use apache_pulsar_protocol::consumer::{Action, ConsumerOptions, SeekError, SeekTo, SegmentConsumer, UnsubscribeError};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::frame::{FrameDecoder, encode_command};
 use apache_pulsar_protocol::message_id::MessageId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseConsumer, CommandConnect};
+use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseConsumer, CommandConnect, CommandUnsubscribe};
 use buffa::{EnumValue, Message};
 use bytes::BytesMut;
 
@@ -55,8 +55,15 @@ pub struct Member {
     registered: HashMap<u64, u64>,
     /// Closes waiting for an answer: request id to consumer id.
     closing: HashMap<u64, u64>,
+    /// Seeks and unsubscribes waiting for an answer: request id to generation.
+    seeking: HashMap<u64, u64>,
+    unsubscribing: HashMap<u64, u64>,
     /// How the first subscribe went.
     pub subscribed: Option<Result<(), RegisterError>>,
+    /// How each seek went, in order.
+    pub sought: Vec<Result<(), SeekError>>,
+    /// How each unsubscribe went, in order.
+    pub unsubscribed: Vec<Result<(), RegisterError>>,
     pub closed: bool,
     /// Each time the broker told it whether it is its Failover subscription's active consumer, what it said.
     pub active: Vec<bool>,
@@ -82,7 +89,11 @@ impl ConsumerHarness {
             subscribing: HashMap::new(),
             registered: HashMap::new(),
             closing: HashMap::new(),
+            seeking: HashMap::new(),
+            unsubscribing: HashMap::new(),
             subscribed: None,
+            sought: Vec::new(),
+            unsubscribed: Vec::new(),
             closed: false,
             active: Vec::new(),
         });
@@ -122,6 +133,18 @@ impl ConsumerHarness {
     pub fn redeliver_unacknowledged(&mut self, member: usize) {
         self.members[member].consumer.redeliver_unacknowledged();
         self.pump();
+    }
+
+    pub fn seek(&mut self, member: usize, to: SeekTo) -> Result<(), SeekError> {
+        let result = self.members[member].consumer.seek(to, self.clock.now());
+        self.pump();
+        result
+    }
+
+    pub fn unsubscribe(&mut self, member: usize) -> Result<(), UnsubscribeError> {
+        let result = self.members[member].consumer.unsubscribe();
+        self.pump();
+        result
     }
 
     pub fn close(&mut self, member: usize) {
@@ -189,8 +212,12 @@ impl Member {
         for (_, generation) in std::mem::take(&mut self.registered) {
             self.consumer.on_disconnected(generation, now);
         }
+        let gone = || RegisterError::Unavailable("disconnected".into());
         for (_, (generation, _)) in std::mem::take(&mut self.subscribing) {
-            self.consumer.on_subscribe_failed(generation, RegisterError::Unavailable("disconnected".into()), now);
+            self.consumer.on_subscribe_failed(generation, gone(), now);
+        }
+        for (_, generation) in std::mem::take(&mut self.seeking) {
+            self.consumer.on_sought(generation, Err(gone()));
         }
     }
 
@@ -205,11 +232,25 @@ impl Member {
                 write(world, self.conn, &command);
             }
             Action::Send(command) => write(world, self.conn, &command),
+            Action::Seek { generation, mut command } => {
+                let request_id = self.request_id();
+                command.seek.get_or_insert_default().request_id = request_id;
+                self.seeking.insert(request_id, generation);
+                write(world, self.conn, &command);
+            }
+            Action::Unsubscribe { generation } => {
+                let (consumer_id, request_id) = (self.consumer_id(generation), self.request_id());
+                self.unsubscribing.insert(request_id, generation);
+                let unsubscribe = CommandUnsubscribe { consumer_id, request_id, ..Default::default() };
+                let unsubscribe = BaseCommand {
+                    r#type: Type::UNSUBSCRIBE.into(),
+                    unsubscribe: unsubscribe.into(),
+                    ..Default::default()
+                };
+                write(world, self.conn, &unsubscribe);
+            }
             Action::CloseConsumer { generation } => {
-                let registered = self.registered.iter().find(|(_, g)| **g == generation);
-                let (&consumer_id, _) = registered.expect("a registered consumer to close");
-                let request_id = self.next_id;
-                self.next_id += 1;
+                let (consumer_id, request_id) = (self.consumer_id(generation), self.request_id());
                 self.closing.insert(request_id, consumer_id);
                 let close = CommandCloseConsumer { consumer_id, request_id, ..Default::default() };
                 let close = BaseCommand {
@@ -220,8 +261,19 @@ impl Member {
                 write(world, self.conn, &close);
             }
             Action::Subscribed(result) => self.subscribed = Some(result),
+            Action::Sought(result) => self.sought.push(result),
             Action::Closed => self.closed = true,
         }
+    }
+
+    fn request_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    /// The id that the consumer of `generation` is registered with.
+    fn consumer_id(&self, generation: u64) -> u64 {
+        *self.registered.iter().find(|(_, g)| **g == generation).expect("a registered consumer").0
     }
 
     fn answer(&mut self, output: &[u8], now: Instant) {
@@ -238,6 +290,12 @@ impl Member {
                     if let Some((generation, consumer_id)) = self.subscribing.remove(&request) {
                         self.registered.insert(consumer_id, generation);
                         self.consumer.on_subscribed(generation, consumer_id);
+                    } else if let Some(generation) = self.seeking.remove(&request) {
+                        self.consumer.on_sought(generation, Ok(()));
+                    } else if let Some(generation) = self.unsubscribing.remove(&request) {
+                        self.registered.retain(|_, g| *g != generation);
+                        self.consumer.on_unsubscribed(generation);
+                        self.unsubscribed.push(Ok(()));
                     } else {
                         let consumer_id = self.closing.remove(&request).expect("an answer to a close");
                         let generation = self.registered.remove(&consumer_id).unwrap();
@@ -246,9 +304,14 @@ impl Member {
                 }
                 Type::ERROR => {
                     let error = &command.error;
-                    let (generation, _) = self.subscribing.remove(&error.request_id).expect("an answer to a subscribe");
                     let refused = RegisterError::Server { error: error.error, message: error.message.clone() };
-                    self.consumer.on_subscribe_failed(generation, refused, now);
+                    if let Some((generation, _)) = self.subscribing.remove(&error.request_id) {
+                        self.consumer.on_subscribe_failed(generation, refused, now);
+                    } else {
+                        let unsubscribe = self.unsubscribing.remove(&error.request_id);
+                        unsubscribe.expect("an answer to a subscribe or an unsubscribe");
+                        self.unsubscribed.push(Err(refused));
+                    }
                 }
                 Type::MESSAGE => {
                     let generation = self.registered[&command.message.consumer_id];

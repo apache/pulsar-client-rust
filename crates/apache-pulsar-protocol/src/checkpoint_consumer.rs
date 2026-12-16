@@ -786,6 +786,8 @@ impl CheckpointConsumer {
                     return self.gave_up(segment);
                 }
             }
+            // Only the classic consumer seeks and unsubscribes.
+            consumer::Action::Seek { .. } | consumer::Action::Sought(_) | consumer::Action::Unsubscribe { .. } => {}
         }
         false
     }

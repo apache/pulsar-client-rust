@@ -23,11 +23,11 @@ use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_ack::{AckType, ValidationError};
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{
-    BaseCommand, CommandAck, CommandCloseConsumer, CommandConnect, CommandFlow, CommandPartitionedTopicMetadata,
-    CommandPing, CommandProducer, CommandRedeliverUnacknowledgedMessages, CommandScalableTopicSubscribe,
-    CommandScalableTopicUnsubscribe, CommandSend, CommandSubscribe, CommandUnsubscribe, CompressionType, IntRange,
-    KeySharedMeta, KeySharedMode, MessageIdData, MessageMetadata, ScalableConsumerType, ServerError,
-    SingleMessageMetadata,
+    BaseCommand, CommandAck, CommandCloseConsumer, CommandConnect, CommandConsumerStats, CommandFlow,
+    CommandPartitionedTopicMetadata, CommandPing, CommandProducer, CommandRedeliverUnacknowledgedMessages,
+    CommandScalableTopicSubscribe, CommandScalableTopicUnsubscribe, CommandSeek, CommandSend, CommandSubscribe,
+    CommandUnsubscribe, CompressionType, IntRange, KeySharedMeta, KeySharedMode, MessageIdData, MessageMetadata,
+    ScalableConsumerType, ServerError, SingleMessageMetadata,
 };
 use apache_pulsar_testkit::decode_all;
 use apache_pulsar_testkit::scalable::World;
@@ -192,14 +192,14 @@ fn answers_pings_and_ignores_what_it_doesnt_simulate() {
         &BaseCommand { r#type: Type::PING.into(), ping: CommandPing::default().into(), ..Default::default() },
     );
     assert_eq!(decode_all(&world.output(conn))[0].r#type, EnumValue::Known(Type::PONG));
-    let unsubscribe = BaseCommand {
-        r#type: Type::UNSUBSCRIBE.into(),
-        unsubscribe: CommandUnsubscribe::default().into(),
+    let stats = BaseCommand {
+        r#type: Type::CONSUMER_STATS.into(),
+        consumerStats: CommandConsumerStats::default().into(),
         ..Default::default()
     };
-    write(&mut world, conn, &unsubscribe);
+    write(&mut world, conn, &stats);
     assert!(world.output(conn).is_empty());
-    assert_eq!(world.received(Type::UNSUBSCRIBE).len(), 1);
+    assert_eq!(world.received(Type::CONSUMER_STATS).len(), 1);
 }
 
 #[test]
@@ -786,6 +786,60 @@ fn a_rewind_delivers_everything_again() {
     assert_eq!(delivered(&mut world, conn), [(3, 0, 0), (3, 1, 0)]);
 }
 
+/// Sends a seek, and returns what the broker sent since.
+fn seek(world: &mut World, conn: usize, consumer_id: u64, id: MessageIdData) -> Vec<BaseCommand> {
+    let seek = CommandSeek { consumer_id, request_id: 300 + consumer_id, message_id: id.into(), ..Default::default() };
+    write(world, conn, &BaseCommand { r#type: Type::SEEK.into(), seek: seek.into(), ..Default::default() });
+    decode_all(&world.output(conn))
+}
+
+/// A seek closes the consumer, then answers. The subscription starts again at the entry named, and within a batch at the
+/// message named, if the broker keeps track of the messages acknowledged in one.
+#[test]
+fn a_seek_starts_a_subscription_again_at_an_entry() {
+    for batch_index_acks in [true, false] {
+        let mut world = World::default();
+        world.batch_index_acks = batch_index_acks;
+        world.create_topic(TOPIC, 1);
+        let conn = connected(&mut world);
+        subscribe(&mut world, conn, shared(SUB, 1));
+        flow(&mut world, conn, 1, 10);
+        publish(&mut world, &["a"]);
+        publish(&mut world, &["b", "c", "d"]);
+        publish(&mut world, &["e"]);
+        assert_eq!(delivered(&mut world, conn), [(1, 0, 0), (1, 1, 0), (1, 2, 0)]);
+        ack(&mut world, conn, acks(1, vec![id(0), id(1), id(2)]));
+        let answer = seek(&mut world, conn, 1, indexes(1, &[0b100]));
+        assert_eq!(types(&answer), [Type::CLOSE_CONSUMER, Type::SUCCESS]);
+        assert_eq!((answer[0].close_consumer.consumer_id, answer[1].success.request_id), (1, 301));
+        let (in_batch, ack_set) = if batch_index_acks { (1, vec![0b100]) } else { (3, vec![]) };
+        assert_eq!(world.backlog(TOPIC, 0, SUB), in_batch + 1);
+        subscribe(&mut world, conn, shared(SUB, 2));
+        flow(&mut world, conn, 2, 10);
+        let again = decode_all(&world.output(conn));
+        assert_eq!(again.iter().map(message).collect::<Vec<_>>(), [(2, 1, 0), (2, 2, 0)]);
+        assert_eq!(again[0].message.ack_set, ack_set);
+    }
+}
+
+/// The broker refuses a seek or an unsubscribe of a consumer that the connection doesn't have.
+#[test]
+fn an_unknown_consumer_neither_seeks_nor_unsubscribes() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    let refused = seek(&mut world, conn, 1, id(0));
+    assert_eq!((types(&refused), refused[0].error.error), (vec![Type::ERROR], ServerError::MetadataError));
+    assert_eq!(refused[0].error.request_id, 301);
+    let unsubscribe = CommandUnsubscribe { consumer_id: 1, request_id: 401, ..Default::default() };
+    let unsubscribe =
+        BaseCommand { r#type: Type::UNSUBSCRIBE.into(), unsubscribe: unsubscribe.into(), ..Default::default() };
+    write(&mut world, conn, &unsubscribe);
+    let refused = decode_all(&world.output(conn));
+    assert_eq!((types(&refused), refused[0].error.error), (vec![Type::ERROR], ServerError::MetadataError));
+    assert_eq!(refused[0].error.request_id, 401);
+}
+
 fn failover(name: &str, consumer_id: u64, priority: i32) -> CommandSubscribe {
     CommandSubscribe {
         subType: SubType::Failover,
@@ -839,6 +893,21 @@ fn a_failover_subscription_feeds_its_active_consumer() {
     assert_eq!(notices(&close(&mut world, conn, 1)), [(3, true)]);
     assert_eq!(types(&close(&mut world, conn, 3)), [Type::SUCCESS]);
     assert_eq!(notices(&subscribe(&mut world, conn, failover("d", 4, 5))), [(4, true)]);
+}
+
+/// A seek closes a Failover subscription's active consumer alone, and nobody takes its place. When it comes back, even
+/// with the id it had, as Java's does, every consumer hears that it is the active one.
+#[test]
+fn a_seek_leaves_a_failover_subscription_without_an_active_consumer() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    subscribe(&mut world, conn, failover("a", 1, 0));
+    subscribe(&mut world, conn, failover("b", 2, 1));
+    let answer = seek(&mut world, conn, 2, id(0));
+    assert_eq!(types(&answer), [Type::CLOSE_CONSUMER, Type::SUCCESS]);
+    assert_eq!(answer[0].close_consumer.consumer_id, 1);
+    assert_eq!(notices(&subscribe(&mut world, conn, failover("a", 1, 0))), [(2, false), (1, true)]);
 }
 
 /// A sticky consumer's own ranges are checked as the broker checks them: at least one, none empty, none sharing a

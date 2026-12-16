@@ -58,6 +58,14 @@
 //! - **Reconnecting.** After a connection loss it drops the messages the application hasn't taken, since the broker
 //!   delivers them again, and subscribes again with backoff. The acks made meanwhile go out before the new permits. The
 //!   negative acks and the ack timeouts still waiting are dropped: the broker delivers their messages again at once.
+//! - **Seeking** moves the subscription for all its consumers: after a message, or to a publish time
+//!   ([`SegmentConsumer::seek`]). The broker closes the consumers it delivers to, moves the subscription, then answers,
+//!   and they subscribe again. Until the answer, the acks wait. If the broker answers the new subscribe first, so do its
+//!   permits. Once the subscription moved, the consumer forgets the messages it has in and the acks waiting, which are
+//!   from before. The broker starts again at the entry of the message, so the consumer leaves out that message and those
+//!   before it in its batch: they count as taken, and aren't acknowledged. As in Java, only the consumer that seeks does:
+//!   another one of the subscription takes them.
+//! - **Unsubscribing** removes the subscription, which the broker lets its last consumer do, and closes the consumer.
 //! - **The end of the topic.** The broker sends `CommandReachedEndOfTopic` to the consumers of a terminated segment
 //!   once their subscription has acknowledged everything there. [`SegmentConsumer::is_drained`] then tells the layer
 //!   above that it can let the segment go.
@@ -82,8 +90,8 @@ use crate::proto::base_command::Type;
 use crate::proto::command_ack::{AckType, ValidationError};
 use crate::proto::command_subscribe::{InitialPosition, SubType};
 use crate::proto::{
-    BaseCommand, CommandAck, CommandFlow, CommandMessage, CommandRedeliverUnacknowledgedMessages, CommandSubscribe,
-    IntRange, KeySharedMeta, KeySharedMode, KeyValue, MessageIdData, Schema,
+    BaseCommand, CommandAck, CommandFlow, CommandMessage, CommandRedeliverUnacknowledgedMessages, CommandSeek,
+    CommandSubscribe, IntRange, KeySharedMeta, KeySharedMode, KeyValue, MessageIdData, Schema, ServerError,
 };
 
 /// How many entries one `CommandRedeliverUnacknowledgedMessages` names at most, as in Java.
@@ -132,7 +140,8 @@ pub struct ConsumerOptions {
     pub properties: Vec<(String, String)>,
     /// The schema declared on subscribing; `None` for raw bytes.
     pub schema: Option<Schema>,
-    /// How long the first subscribe may keep failing with errors worth retrying.
+    /// How long the first subscribe may keep failing with errors worth retrying, and a seek wait for the consumer to
+    /// subscribe.
     pub operation_timeout: Duration,
     /// For a `Key_Shared` subscription, how the consumer takes its share of the keys.
     pub key_shared: KeyShared,
@@ -140,6 +149,11 @@ pub struct ConsumerOptions {
     /// to it before the consumer that had the key acknowledged that key's earlier messages, as Java v4's
     /// `KeySharedPolicy.setAllowOutOfOrderDelivery` lets it.
     pub allow_out_of_order_delivery: bool,
+    /// Whether it subscribes again as Java v4's consumer does, for the classic consumer: once it subscribed, it keeps
+    /// trying whatever the broker refuses it with, such as `ConsumerBusy` while the broker still holds its former
+    /// connection, unless the topic is gone. Without it, an error not worth retrying closes the consumer, and the layer
+    /// above subscribes again.
+    pub classic_reconnects: bool,
 }
 
 /// How a `Key_Shared` subscription's consumer takes its share of the keys. Every consumer of a subscription takes them
@@ -217,6 +231,7 @@ impl Default for ConsumerOptions {
             operation_timeout: Duration::from_secs(30),
             key_shared: KeyShared::AutoSplit,
             allow_out_of_order_delivery: false,
+            classic_reconnects: false,
         }
     }
 }
@@ -231,10 +246,60 @@ pub enum Action {
     Send(Box<BaseCommand>),
     /// Close the consumer on the broker with `CommandCloseConsumer`, then report with `on_closed`.
     CloseConsumer { generation: u64 },
+    /// Send a seek on the connection of the subscription of `generation`, with a request id of the driver's. Report how it
+    /// went with `on_sought`, after all that came before the answer on the connection: the messages that come after are
+    /// those that follow the seek. If the connection goes first, report that, then the seek as
+    /// [`RegisterError::Unavailable`].
+    Seek { generation: u64, command: Box<BaseCommand> },
+    /// Send `CommandUnsubscribe` for the subscription of `generation`, and report it done with `on_unsubscribed`. If it
+    /// fails, only the application needs to know: the consumer goes on as it was.
+    Unsubscribe { generation: u64 },
     /// How the first subscribe went.
     Subscribed(Result<(), RegisterError>),
+    /// How a seek went.
+    Sought(Result<(), SeekError>),
     /// The consumer is closed: by the application, or because its segment can't be subscribed to any more.
     Closed,
+}
+
+/// Where a seek moves the subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekTo {
+    /// After a message, as in Java v4: the next one that the consumer takes follows it. [`EntryId::EARLIEST`] is before
+    /// the first message of the topic, [`EntryId::LATEST`] after the last one.
+    Message(EntryId),
+    /// To the first message published at this time or after it, in milliseconds since the Unix epoch.
+    PublishTime(u64),
+}
+
+/// Why a seek failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeekError {
+    /// The consumer is closed, or it closed before the broker answered.
+    Closed,
+    /// Another seek is under way.
+    InProgress,
+    /// The consumer didn't subscribe within the operation timeout: the seek never went out.
+    Timeout,
+    /// The broker refused it, or didn't answer: then the subscription may have moved or not.
+    Failed(RegisterError),
+}
+
+/// Why [`SegmentConsumer::unsubscribe`] asks the broker nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsubscribeError {
+    Closed,
+    /// The consumer lost its connection, and hasn't subscribed again yet.
+    NotSubscribed,
+}
+
+/// A seek under way.
+#[derive(Debug, Clone, Copy)]
+enum Seek {
+    /// For the consumer to subscribe, until `deadline`.
+    Waiting { to: SeekTo, deadline: Instant },
+    /// For the broker's answer, on the subscription of `generation`.
+    Sent { to: SeekTo, generation: u64 },
 }
 
 /// The consumer's registration on a connection.
@@ -318,6 +383,9 @@ pub struct SegmentConsumer {
     /// Draining: the application gets nothing more.
     paused: bool,
     end_of_topic: bool,
+    seek: Option<Seek>,
+    /// The message the last seek went after, if it named one: what its entry has up to it is left out.
+    start_after: Option<EntryId>,
     /// A reader's position: the last message taken, or where it starts. `None` for a durable subscription.
     position: Option<EntryId>,
     /// Why it gave up: a subscribe that failed for good.
@@ -360,6 +428,8 @@ impl SegmentConsumer {
             acked_up_to: None,
             paused: false,
             end_of_topic: false,
+            seek: None,
+            start_after: None,
             position: None,
             failure: None,
             closed: false,
@@ -466,8 +536,9 @@ impl SegmentConsumer {
         self.link = Link::Ready { generation, consumer_id };
         self.backoff.reset();
         self.cumulative_sent = None;
-        // A reader at the latest position waits for where that is.
-        if self.position != Some(EntryId::LATEST) {
+        // A reader at the latest position waits for where that is, and a consumer whose seek is out for whether the
+        // subscription moved.
+        if self.position != Some(EntryId::LATEST) && !self.is_seek_out() {
             self.start(consumer_id);
         }
     }
@@ -483,7 +554,7 @@ impl SegmentConsumer {
         }
     }
 
-    /// Completes the first subscribe, and grants the broker its permits.
+    /// Completes the first subscribe, grants the broker its permits, and sends the seek waiting for that, if any.
     fn start(&mut self, consumer_id: u64) {
         if !std::mem::replace(&mut self.subscribed_once, true) {
             self.actions.push_back(Action::Subscribed(Ok(())));
@@ -495,10 +566,12 @@ impl SegmentConsumer {
         self.ack_timeout.clear();
         self.taken = 0;
         self.send(flow(consumer_id, self.options.receiver_queue_size));
+        self.send_seek();
     }
 
     /// Subscribing the consumer of `generation` failed. Errors worth retrying are retried with backoff: for as long
-    /// as the operation timeout the first time, and without end after that. Any other error closes the consumer.
+    /// as the operation timeout the first time, and without end after that. Any other error closes the consumer, but
+    /// see [`ConsumerOptions::classic_reconnects`].
     pub fn on_subscribe_failed(&mut self, generation: u64, error: RegisterError, now: Instant) {
         if self.link == (Link::Abandoned { generation }) {
             self.link = Link::Closed;
@@ -508,6 +581,9 @@ impl SegmentConsumer {
             return;
         }
         let worth_retrying = match &error {
+            RegisterError::Server { error, .. } if self.subscribed_once && self.options.classic_reconnects => {
+                *error != ServerError::TopicNotFound
+            }
             RegisterError::Server { error, .. } => retriable(*error),
             RegisterError::Unavailable(_) => true,
         };
@@ -550,8 +626,8 @@ impl SegmentConsumer {
         self.grant_permits();
     }
 
-    /// Queues the messages of an entry for the application, less those a reader read before it subscribed, and the
-    /// duplicates of messages acknowledged already. They count as taken.
+    /// Queues the messages of an entry for the application, less those a reader read before it subscribed, those up to
+    /// the message a seek went after, and the duplicates of messages acknowledged already. They count as taken.
     fn receive(&mut self, messages: Vec<ReceivedMessage>) {
         let Some(EntryId { batch_size, .. }) = messages.first().map(|message| message.id.entry) else { return };
         let key = entry_key(&messages[0].id.entry);
@@ -560,7 +636,8 @@ impl SegmentConsumer {
         let queued = self.incoming.len();
         for message in messages {
             let id = &message.id.entry;
-            let read = self.position.is_some_and(|position| reached(&position, id));
+            let read = self.position.is_some_and(|position| reached(&position, id))
+                || self.start_after.is_some_and(|start| entry_key(&start) == key && reached(&start, id));
             let acknowledged = whole
                 || self.is_covered(id)
                 || part.zip(index_in_batch(id)).is_some_and(|(left, index)| !left.contains(index));
@@ -786,6 +863,100 @@ impl SegmentConsumer {
         self.grant_permits();
     }
 
+    /// Moves the subscription, as Java v4's `seek` does. [`Action::Sought`] tells how it went, unless it is refused here:
+    /// the consumer is closed, or another seek is under way. If the consumer isn't subscribed, the seek waits until it is,
+    /// for the operation timeout at most.
+    ///
+    /// For the classic consumer: neither a reader's position nor what a V5 consumer drains follows it.
+    pub fn seek(&mut self, to: SeekTo, now: Instant) -> Result<(), SeekError> {
+        if matches!(self.link, Link::Abandoned { .. } | Link::Closing { .. } | Link::Closed) {
+            return Err(SeekError::Closed);
+        }
+        if self.seek.is_some() {
+            return Err(SeekError::InProgress);
+        }
+        self.seek = Some(Seek::Waiting { to, deadline: now + self.options.operation_timeout });
+        self.send_seek();
+        Ok(())
+    }
+
+    /// Sends the seek waiting, if there is one and the consumer is subscribed.
+    fn send_seek(&mut self) {
+        if let (Some(Seek::Waiting { to, .. }), Link::Ready { generation, consumer_id }) = (self.seek, self.link) {
+            self.seek = Some(Seek::Sent { to, generation });
+            self.actions.push_back(Action::Seek { generation, command: Box::new(seek(consumer_id, &to)) });
+        }
+    }
+
+    /// Whether a seek went out that the broker hasn't answered.
+    fn is_seek_out(&self) -> bool {
+        matches!(self.seek, Some(Seek::Sent { .. }))
+    }
+
+    /// How the seek sent on the subscription of `generation` went.
+    pub fn on_sought(&mut self, generation: u64, result: Result<(), RegisterError>) {
+        let Some(Seek::Sent { to, generation: sent }) = self.seek else { return };
+        if sent != generation {
+            return;
+        }
+        self.seek = None;
+        if result.is_ok() {
+            // The broker delivers from the new position on, whatever was acknowledged before.
+            self.acks.clear();
+            self.batch_acks.clear();
+            self.unacked.clear();
+            self.cumulative = None;
+            self.cumulative_sent = None;
+            self.end_of_topic = false;
+            self.start_after = match to {
+                SeekTo::Message(id) if self.persistent => Some(id),
+                _ => None,
+            };
+        }
+        match self.link {
+            // Still subscribed: the broker refused it, closed only the active consumer of a Failover subscription, which
+            // this one isn't, or did nothing, on a non-persistent topic.
+            Link::Ready { generation: current, .. } if current == generation => {
+                if result.is_ok() {
+                    // What it has in may be from after the seek, if it became the active consumer before the answer. It
+                    // can't tell, so it asks for everything again.
+                    self.taken += self.incoming.len() as u32;
+                    self.incoming.clear();
+                    self.redeliver_unacknowledged();
+                    self.grant_permits();
+                } else {
+                    self.flush_acks();
+                }
+            }
+            // Subscribed again before the answer came.
+            Link::Ready { consumer_id, .. } => self.start(consumer_id),
+            _ => {}
+        }
+        self.actions.push_back(Action::Sought(result.map_err(SeekError::Failed)));
+    }
+
+    /// Removes the subscription, as Java v4's `unsubscribe` does. The broker refuses it unless this is the subscription's
+    /// last consumer. Once it is done, the consumer is closed.
+    pub fn unsubscribe(&mut self) -> Result<(), UnsubscribeError> {
+        match self.link {
+            Link::Ready { generation, .. } => {
+                self.actions.push_back(Action::Unsubscribe { generation });
+                Ok(())
+            }
+            Link::Idle { .. } | Link::Connecting { .. } => Err(UnsubscribeError::NotSubscribed),
+            Link::Abandoned { .. } | Link::Closing { .. } | Link::Closed => Err(UnsubscribeError::Closed),
+        }
+    }
+
+    /// The broker removed the subscription that the consumer of `generation` had, and the consumer with it.
+    pub fn on_unsubscribed(&mut self, generation: u64) {
+        if self.subscription() == Some(generation) {
+            self.link = Link::Closed;
+        }
+        // Even if it lost that subscription meanwhile: subscribing again would create another.
+        self.close();
+    }
+
     /// Whether the segment is done for this consumer: its topic is terminated, the subscription acknowledged
     /// everything there, and this consumer has nothing left to deliver or to acknowledge.
     pub fn is_drained(&self) -> bool {
@@ -821,8 +992,8 @@ impl SegmentConsumer {
         self.link == Link::Closed
     }
 
-    /// Closes the consumer: its acks go out first. The messages not taken yet, and the negative acks and ack timeouts
-    /// still waiting, are dropped: the broker delivers those messages again. Can be called again.
+    /// Closes the consumer: its acks go out first, unless a seek is out. The messages not taken yet, and the negative acks
+    /// and ack timeouts still waiting, are dropped: the broker delivers those messages again. Can be called again.
     pub fn close(&mut self) {
         self.incoming.clear();
         self.nacks.clear();
@@ -837,23 +1008,27 @@ impl SegmentConsumer {
                 self.link = Link::Abandoned { generation };
                 self.finish_close();
             }
-            Link::Idle { .. } => {
+            Link::Idle { .. } | Link::Closed => {
                 self.link = Link::Closed;
                 self.finish_close();
             }
-            Link::Abandoned { .. } | Link::Closing { .. } | Link::Closed => {}
+            Link::Abandoned { .. } | Link::Closing { .. } => {}
         }
     }
 
     /// When the consumer next has something to do: send its acks, ask for messages negatively acknowledged or past
-    /// their ack timeout, or subscribe again.
+    /// their ack timeout, subscribe again, or give up on a seek.
     pub fn poll_timeout(&self) -> Option<Instant> {
         let retry = match self.link {
             Link::Idle { retry_at } => Some(retry_at),
             _ => None,
         };
         let nack = self.nacks.values().min().copied();
-        [retry, self.ack_deadline, nack, self.ack_timeout.next_tick()].into_iter().flatten().min()
+        let seek = match self.seek {
+            Some(Seek::Waiting { deadline, .. }) => Some(deadline),
+            _ => None,
+        };
+        [retry, self.ack_deadline, nack, self.ack_timeout.next_tick(), seek].into_iter().flatten().min()
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
@@ -863,6 +1038,12 @@ impl SegmentConsumer {
         let mut due = self.ack_timeout.expire(now);
         due.extend(self.nacks.extract_if(.., |_, at| *at <= now).map(|(key, _)| key));
         self.redeliver_entries(due);
+        if let Some(Seek::Waiting { deadline, .. }) = self.seek
+            && deadline <= now
+        {
+            self.seek = None;
+            self.actions.push_back(Action::Sought(Err(SeekError::Timeout)));
+        }
         if let Link::Idle { retry_at } = self.link
             && retry_at <= now
         {
@@ -882,6 +1063,9 @@ impl SegmentConsumer {
     }
 
     fn finish_close(&mut self) {
+        if self.seek.take().is_some() {
+            self.actions.push_back(Action::Sought(Err(SeekError::Closed)));
+        }
         if !std::mem::replace(&mut self.closed, true) {
             self.actions.push_back(Action::Closed);
         }
@@ -941,10 +1125,14 @@ impl SegmentConsumer {
         }
     }
 
-    /// Sends the acks waiting, when subscribed; otherwise they wait for the subscription.
+    /// Sends the acks waiting, when subscribed and no seek is out; otherwise they wait for that. After a seek that the
+    /// broker did and didn't answer yet, they would acknowledge messages it delivers again.
     fn flush_acks(&mut self) {
         self.ack_deadline = None;
         let Link::Ready { consumer_id, .. } = self.link else { return };
+        if self.is_seek_out() {
+            return;
+        }
         if let Some(position) = self.cumulative.take() {
             self.cumulative_sent = Some(position);
             self.send(cumulative_ack(consumer_id, &position));
@@ -1013,8 +1201,12 @@ impl AckSet {
     }
 
     fn remove_up_to(&mut self, index: usize) {
+        self.remove_before(index + 1);
+    }
+
+    fn remove_before(&mut self, index: usize) {
         for (word, from) in self.0.iter_mut().zip((0..).step_by(64)) {
-            *word &= u64::MAX.unbounded_shl((index + 1).saturating_sub(from) as u32);
+            *word &= u64::MAX.unbounded_shl(index.saturating_sub(from) as u32);
         }
     }
 
@@ -1066,6 +1258,25 @@ fn cumulative_ack(consumer_id: u64, position: &EntryId) -> BaseCommand {
     }
     let ack = CommandAck { consumer_id, ack_type: AckType::Cumulative, message_id: vec![id], ..Default::default() };
     BaseCommand { r#type: Type::ACK.into(), ack: ack.into(), ..Default::default() }
+}
+
+/// Asks the broker to move the subscription. A message of a batch comes with the messages left in it, itself included, as
+/// Java writes them: a broker that keeps track of them doesn't deliver the ones before.
+fn seek(consumer_id: u64, to: &SeekTo) -> BaseCommand {
+    let mut seek = CommandSeek { consumer_id, ..Default::default() };
+    match to {
+        SeekTo::Message(start) => {
+            let mut id = entry_id(entry_key(start));
+            if let Some(index) = index_in_batch(start) {
+                let mut left = AckSet::all(start.batch_size);
+                left.remove_before(index);
+                id.ack_set = left.words();
+            }
+            seek.message_id = id.into();
+        }
+        SeekTo::PublishTime(time) => seek.message_publish_time = Some(*time),
+    }
+    BaseCommand { r#type: Type::SEEK.into(), seek: seek.into(), ..Default::default() }
 }
 
 /// Asks for entries again, or for every message not acknowledged if it names none, from `epoch` on.

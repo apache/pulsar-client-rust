@@ -52,12 +52,11 @@ the broker, it hands Failover over at once, without the stock one-second delay, 
 brokers; it doesn't hold a key's messages back from a consumer that takes the key over while the one before still has
 some unacknowledged; and it hashes a key sent in base64 without decoding it.
 
-- Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition` (partly covered): each consumer hears
-  whether it is the active one; only the active one receives; when it closes, the other hears that it is active now,
-  and gets what the first didn't acknowledge, then the rest, in order. Simulated cluster:
-  [`subscription_types.rs`][tk-types] `only_the_active_consumer_receives_and_another_takes_over_when_it_goes`. Its last
-  steps unsubscribe, which part 2b brings: a closed consumer can't, and the last one can, which removes the
-  subscription.
+- Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition` (covered): each consumer hears whether it is
+  the active one; only the active one receives; when it closes, the other hears that it is active now, and gets what the
+  first didn't acknowledge, then the rest, in order. With part 2b's unsubscribe, a closed consumer can't, and the last
+  one can, which removes the subscription. Simulated cluster: [`subscription_types.rs`][tk-types]
+  `only_the_active_consumer_receives_and_another_takes_over_when_it_goes`.
 - Java `PersistentTopicE2ETest.testSubscriptionTypeTransitions` (covered): a consumer of another type is refused while
   the subscription has consumers, and taken once they are gone. Simulated cluster: [`subscription_types.rs`][tk-types]
   `a_subscription_changes_type_only_once_its_consumers_are_gone`.
@@ -196,22 +195,80 @@ Where the engine differs from Java, mostly by asking for, or keeping, no more th
 
 ## 2b. Seek, unsubscribe, subscribe and permits, in the engine
 
-Not ported yet.
+Done. The simulated broker takes a seek as 4.0.14's and 5.0.1's `PersistentSubscription` does: it closes the consumers
+it delivers to, starts the subscription again at the entry named, or at the first one published at the time given or
+after it, and then answers. It can hold the answer back, for the subscribe that 5.0.1 can answer first. It lets a
+subscription's last consumer unsubscribe, which removes the subscription.
 
-- Seek. Java `ConsumerImplTest.testSeekAsyncInternal` (waits out a disconnection, refuses a second seek, sends one
-  request); `ConsumerSeekBatchIndexAckTest.testSeekReplaysBatchAfterSuccessWhileDisconnected`;
-  `AcknowledgementsGroupingTrackerTest.testFlushAndCleanDiscardsAllAckTypes`. Java's rule for the entry a seek starts
-  at: the indexes before the start are dropped, not acknowledged.
-- On the simulated broker, as `SubscriptionSeekTest`'s dispatcher tests have it: a seek disconnects every Shared
-  consumer, and only Failover's active one.
-- Subscribe. Go `TestIsNonRetriableSubscribeError`, with Java's retriable errors; Java
-  `ProducerConsumerInternalTest.testExclusiveConsumerWillAlwaysRetryEvenIfReceivedConsumerBusyError`.
-- Permits. Java `ConsumerImplTest.testClearReceiverQueueDiscardsQueuedMessages`,
-  `testReconnectSendsPendingAcksBeforeFlowPermits`; `ConsumerQueuePermitTest` (9, by name).
-- The rest of `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition`, its unsubscribes (part 1).
+The engine's own tests, [`consumer.rs`][p-consumer], have the tests named below without a file. The seeks against the
+simulated cluster are in [`seek.rs`][tk-seek].
+
+- Seek.
+  - Java `ConsumerImplTest.testSeekAsyncInternal` (covered): a seek waits out a disconnection, a second one is refused,
+    and one request goes out. `a_seek_waits_for_the_subscription_and_refuses_another`.
+  - Java `AcknowledgementsGroupingTrackerTest.testFlushAndCleanDiscardsAllAckTypes` (covered), only on master: a seek
+    forgets the acks of every kind. `a_seek_forgets_every_kind_of_ack`.
+  - Java `ConsumerSeekBatchIndexAckTest.testSeekReplaysBatchAfterSuccessWhileDisconnected` (covered), only on master: a
+    batch acknowledged in part comes again whole. [`seek.rs`][tk-seek]
+    `a_seek_answered_while_not_subscribed_replays_a_batch`.
+  - Java `SubscriptionSeekTest`, which parts 4a and 4b run against real brokers too, in [`seek.rs`][tk-seek]:
+    - Covered: `testSeek` (`a_seek_by_id_moves_the_subscription`), `testSeekTime`
+      (`a_seek_by_time_moves_the_subscription`), `testSeekIsByReceive` and `testSeekBoundaryDropDoesNotLeakPermit`
+      (`a_seek_to_a_message_receives_the_next_one`),
+      `testShouldCloseAllConsumersForMultipleConsumerDispatcherWhenSeek` and
+      `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`
+      (`a_seek_closes_the_consumers_the_broker_delivers_to`).
+    - Partly covered: `testSeekForBatch` (`a_seek_to_a_message_of_a_batch_receives_the_next_one`). Java's consumer
+      starts at the message itself, with `startMessageIdInclusive`, which waits on question 2.
+    - Out of scope, with chunks: `testSeekBoundaryDropDoesNotLeakPermitForChunkedMessage`.
+- Unsubscribe.
+  - Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe` (covered), which part 4b runs against real brokers
+    too: the broker refuses it while the subscription has another consumer. [`subscription_types.rs`][tk-types]
+    `only_the_last_consumer_of_a_subscription_can_unsubscribe`.
+  - The last steps of `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition` (§1).
+- Subscribe.
+  - Go `TestIsNonRetriableSubscribeError` (covered, for the first subscribe): which refusals are worth retrying. Go goes
+    by the same table once it subscribed. The port asserts Java's rule there: all of them, unless the topic is gone.
+    `which_refusals_of_a_subscribe_are_worth_retrying`.
+  - Java `ProducerConsumerInternalTest.testExclusiveConsumerWillAlwaysRetryEvenIfReceivedConsumerBusyError` (covered).
+    Simulated cluster: [`consumer.rs`][tk-consumer] `an_exclusive_consumer_outlasts_its_former_connection`.
+- Permits.
+  - Java `ConsumerImplTest.testClearReceiverQueueDiscardsQueuedMessages`, and only on master
+    `testReconnectSendsPendingAcksBeforeFlowPermits` (covered):
+    `a_reconnect_sends_its_acks_then_grants_the_receiver_queue_once`.
+  - Java `ConsumerQueuePermitTest`, 9 tests, only on master:
+    - Covered: `testStaleSubscribeReplyOnSameConnectionDoesNotInitializeNewAttempt` and
+      `testStaleSubscribeTimeoutOnSameConnectionRetainsResizedQueuePermits`
+      (`a_stale_answer_to_a_subscribe_changes_nothing`).
+    - Partly covered, for what they have besides a receiver queue that Java resizes:
+      `testReconnectAndResizeGrantCapacityOnce` (`a_reconnect_sends_its_acks_then_grants_the_receiver_queue_once`) and
+      `testSubscribeReplySendsCurrentEpochBeforeResizedQueuePermits` (`nothing_is_asked_for_again_while_not_subscribed`:
+      the epoch doesn't go up while the consumer subscribes). And
+      `testFailedUnsubscribeFromSubscribeCallbackRetainsInitialGrant`
+      (`a_refused_unsubscribe_leaves_the_consumer_as_it_was`), whose paused variant waits on question 2.
+    - For part 5: `testParentInitializesQueuePermitsOnce` and
+      `testStaleInitializationDoesNotBypassParentOnSameConnection`, where a partitioned consumer's children wait for it
+      before they ask for messages.
+    - Java-only: `testMemoryShrinkDuringFailedUnsubscribeRetainsPermitDebt` and
+      `testMemoryTriggeredResizeDoesNotAcquireConsumerMonitor`, Java's receiver queue resized as memory runs short.
 - Waiting on question 2: pause, Java `ConsumerImplTest.testResumeFlushesPermitsToBroker`,
   `testConsumerCreatedWhilePaused`. Java's pause stops asking for messages and still hands over what is queued; the
   engine's pause, which drains, stays the V5 consumers'.
+
+Where the engine differs from Java:
+
+- A seek is done as soon as the broker says so. Java's waits for the consumer's next connection.
+- The acks made before a seek never go out after it. Java sends those waiting if the consumer is connected again when
+  the answer comes.
+- A subscription that the broker answers before the seek asks for no message until the seek is answered.
+- A consumer that stays subscribed through a seek, as Failover's inactive ones do, gives back the permits of the
+  messages it drops, and asks for everything again: some may have come for the new position, before the answer. Java's
+  only drops them.
+- The batch that a seek starts in is acknowledged whole once the messages after the start are. In Java the ones left out
+  count as not acknowledged.
+- While an unsubscribe is out, the consumer goes on. Java's counts as closing, and refuses to receive.
+- The first subscribe fails at once if the topic is terminated or its name isn't valid, as Go's does. Java's tries again
+  until the operation timeout.
 
 ## 3. The classic consumer's machine, and one consumer task in core
 
@@ -372,5 +429,6 @@ is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`.
 
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
 [tk-consumer]: ../crates/apache-pulsar-testkit/tests/consumer.rs
+[tk-seek]: ../crates/apache-pulsar-testkit/tests/seek.rs
 [tk-types]: ../crates/apache-pulsar-testkit/tests/subscription_types.rs
 [tk-world]: ../crates/apache-pulsar-testkit/tests/world.rs

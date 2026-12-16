@@ -15,14 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Failover and `Key_Shared` subscriptions, and a subscription changing type, with segment consumers as the client and
-//! the simulated cluster as the 4.0.14 and 5.0.1 brokers: the scenarios of the Java v4 client's
-//! `PersistentFailoverE2ETest`, `PersistentTopicE2ETest` and `KeySharedSubscriptionTest` (`tests/PORTING-classic.md`).
+//! Failover and `Key_Shared` subscriptions, a subscription changing type, and unsubscribing, with segment consumers as the
+//! client and the simulated cluster as the 4.0.14 and 5.0.1 brokers: the scenarios of the Java v4 client's
+//! `PersistentFailoverE2ETest`, `PersistentTopicE2ETest`, `KeySharedSubscriptionTest` and `BrokerClientIntegrationTest`
+//! (`tests/PORTING-classic.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared, StickyRanges};
+use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared, StickyRanges, UnsubscribeError};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::hash::murmur3_32;
 use apache_pulsar_protocol::producer::RegisterError;
@@ -98,10 +99,10 @@ fn refused(h: &ConsumerHarness, member: usize) -> Option<ServerError> {
     }
 }
 
-/// `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition`, steps 1 to 5: each consumer is told whether
-/// it is the active one; only the active one receives; once it goes, the other is told it is active now, and gets
-/// what the first left unacknowledged, then what comes next, in order. Steps 8 and 9, unsubscribing, are step 3 part
-/// 2b's.
+/// `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition`: each consumer is told whether it is the active
+/// one; only the active one receives; once it goes, the other is told it is active now, and gets what the first left
+/// unacknowledged, then what comes next, in order. The closed consumer can't unsubscribe; the one left can, which
+/// removes the subscription.
 #[test]
 fn only_the_active_consumer_receives_and_another_takes_over_when_it_goes() {
     let mut h = ConsumerHarness::new(world(), TOPIC, 0, options("c1", SubType::Failover));
@@ -143,6 +144,39 @@ fn only_the_active_consumer_receives_and_another_takes_over_when_it_goes() {
     }
     assert!(h.take(second).is_empty());
     assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
+
+    assert_eq!(h.unsubscribe(first), Err(UnsubscribeError::Closed));
+    assert_eq!(h.unsubscribe(second), Ok(()));
+    assert_eq!((&h.members[second].unsubscribed[..], h.members[second].closed), (&[Ok(())][..], true));
+    assert_eq!(messages_of_a_new_subscription(&mut h), 200);
+}
+
+/// How many messages a consumer of [`SUB`] gets once the subscription is gone: it starts from the topic's first one.
+fn messages_of_a_new_subscription(h: &mut ConsumerHarness) -> usize {
+    let consumer = h.join(TOPIC, 0, options("new", SubType::Exclusive));
+    h.take(consumer).len()
+}
+
+/// `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe`: the broker refuses an unsubscribe while the subscription
+/// has another consumer, which changes nothing, and takes it once the other is closed.
+#[test]
+fn only_the_last_consumer_of_a_subscription_can_unsubscribe() {
+    let mut h = ConsumerHarness::new(world(), TOPIC, 0, options("c1", SubType::Shared));
+    let c2 = h.join(TOPIC, 0, options("c2", SubType::Shared));
+    h.unsubscribe(0).unwrap();
+    let [Err(RegisterError::Server { error, .. })] = h.members[0].unsubscribed[..] else {
+        panic!("a refusal: {:?}", h.members[0].unsubscribed)
+    };
+    assert_eq!((error, h.members[0].closed), (ServerError::MetadataError, false));
+    h.close(c2);
+    publish(&mut h.world, 0, None, None, "a");
+    let messages = h.take(0);
+    assert_eq!(values(&messages), ["a"]);
+    h.ack(0, &messages[0].id);
+    assert_eq!(h.world.backlog(TOPIC, 0, SUB), 0);
+    h.unsubscribe(0).unwrap();
+    assert_eq!((h.members[0].unsubscribed.last(), h.members[0].closed), (Some(&Ok(())), true));
+    assert_eq!(messages_of_a_new_subscription(&mut h), 1);
 }
 
 /// The broker's pick, as 4.0.14's and 5.0.1's `AbstractDispatcherSingleActiveConsumer` makes it on a partition: of
