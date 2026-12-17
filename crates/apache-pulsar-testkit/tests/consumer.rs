@@ -527,6 +527,25 @@ fn an_unload_closes_the_consumer_and_it_comes_back() {
     assert_eq!(h.take_values(0), ["a"]);
 }
 
+/// Java's `ProducerConsumerInternalTest.testExclusiveConsumerWillAlwaysRetryEvenIfReceivedConsumerBusyError`: a broker
+/// that still has an Exclusive consumer's former connection refuses it as busy. The classic consumer keeps trying, however
+/// long the broker takes to let go.
+#[test]
+fn an_exclusive_consumer_outlasts_its_former_connection() {
+    let mut world = world();
+    publish(&mut world, "a");
+    let options = ConsumerOptions { sub_type: SubType::Exclusive, classic_reconnects: true, ..options() };
+    let mut h = ConsumerHarness::new(world, SEGMENT, 0, options);
+    h.world.fail_subscribes.extend([ServerError::ConsumerBusy; 4]);
+    h.drop_connection(0);
+    // Past the operation timeout.
+    h.advance(Duration::from_millis(1100));
+    assert_eq!((h.world.fail_subscribes.is_empty(), h.members[0].closed), (false, false));
+    h.advance(Duration::from_secs(5));
+    assert_eq!((h.world.fail_subscribes.is_empty(), h.world.consumer_count(TOPIC, 0, SUB)), (true, 1));
+    assert_eq!(h.take_values(0), ["a"]);
+}
+
 /// A close sends the acks made so far; what wasn't acknowledged stays for the subscription's other consumers.
 #[test]
 fn a_close_sends_its_acks_first() {

@@ -414,6 +414,8 @@ impl QueueConsumer {
                 slot.closed = true;
                 return !slot.released;
             }
+            // Only the classic consumer seeks and unsubscribes.
+            consumer::Action::Seek { .. } | consumer::Action::Sought(_) | consumer::Action::Unsubscribe { .. } => {}
         }
         false
     }

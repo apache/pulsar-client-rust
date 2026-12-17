@@ -326,7 +326,7 @@ subscription. Failover moves the active consumer when it closes. Seek works by i
 In progress, in seven parts: Failover and `Key_Shared` by key, in the engine; acks and redelivery, then seek,
 unsubscribe and permits, in the engine, in two; the classic consumer's machine, and one consumer task in core; the
 classic crate's consumer on a topic that isn't partitioned, and its checks against real brokers, in two; and partitioned
-topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first two are in.
+topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first three are in.
 `SegmentConsumer` subscribes Failover, and passes on what the broker says of the active consumer for its current
 subscription; it subscribes `Key_Shared` by key, auto-split, Java's default, or with sticky ranges, checked as Java's
 `KeySharedPolicy` checks them, beside the Stream consumer's entry buckets. The simulated broker picks Failover's active
@@ -336,8 +336,11 @@ hashes `Key_Shared` messages to consumers by key, and refuses sticky ranges that
 on or off, and drops what comes again while its ack waits to go out. It asks again for what is past an ack timeout, as
 for what was negatively acknowledged, and for everything not acknowledged on request. On Exclusive and Failover each of
 these brings everything back in order, and the consumer's epoch tells it which messages were on their way already. The
-simulated broker does the same on its side, and can ignore the acks of a part of a batch, as 4.0 does by default
-([5](docs/5-segment-engine.md) §3).
+simulated broker does the same on its side, and can ignore the acks of a part of a batch, as 4.0 does by default.
+`SegmentConsumer` moves its subscription with a seek, by id or by time, and then leaves out what the first entry has up
+to the message named. It removes the subscription with an unsubscribe. Once subscribed, it can keep subscribing again
+through the broker's refusals, as Java v4's does. On a seek, the simulated broker closes the consumers it delivers to,
+as 4.0 and 5.0 do: every one, but only Failover's active one ([5](docs/5-segment-engine.md) §3).
 
 ### 4. Several topics, and the reader
 

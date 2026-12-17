@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The subscription types besides Shared, as the 4.0.14 and 5.0.1 brokers' dispatchers serve them.
+//! The subscription types besides Shared, as the 4.0.14 and 5.0.1 brokers' dispatchers serve them, and the seeks and
+//! unsubscribes of all of them.
 //!
 //! - **Exclusive:** one consumer at a time; another's subscribe fails with `ConsumerBusy`. Exclusive and Failover
 //!   subscriptions take cumulative acks: the broker ignores them on the others.
@@ -54,7 +55,14 @@
 //! consumer is not held back while the consumer it left has its messages unacknowledged, as the broker's in-order
 //! delivery does; and a partition key in base64 isn't decoded.
 //!
-//! [`World::rewind`] moves a subscription back to the start of a segment, as a reset of its cursor does.
+//! A **seek** resets the subscription's cursor, as [`World::rewind`] does to the start of a segment: to the entry of a
+//! message id, or the first one after it if there is none, or to the first entry published at a time or after it. A
+//! broker that keeps track of the messages acknowledged in a batch then takes those before the message for acknowledged.
+//! It closes the consumers it delivers to with `CommandCloseConsumer` before it answers: all of them, but on a Failover
+//! subscription only the active one. No other takes its place until a consumer comes or goes.
+//!
+//! An **unsubscribe** of a subscription's last consumer deletes the subscription, and the consumer with it. While there
+//! are others it fails, with `MetadataError`, as do both commands for a consumer the broker doesn't have.
 
 use apache_pulsar_protocol::hash::{KeyHash, murmur3_32};
 use apache_pulsar_protocol::proto::{CommandAck, CommandActiveConsumerChange, CommandSubscribe, KeySharedMode};
@@ -137,23 +145,78 @@ impl World {
     }
 
     /// Moves a subscription back to the start of a segment, as resetting its cursor does (`scalable-topics seek`
-    /// resets it on every segment): the broker closes the subscription's consumers there with `CommandCloseConsumer`,
-    /// and delivers everything again once they come back.
+    /// resets it on every segment): the broker closes the consumers it delivers to there with `CommandCloseConsumer`, as
+    /// for a seek, and delivers everything again once they come back.
     pub fn rewind(&mut self, topic: &str, segment: u64, subscription: &str) {
-        for (conn, consumer_id) in self.consumers_on(topic, segment) {
-            let place = self.conn(conn).consumers[&consumer_id].clone();
-            if place.2 == subscription {
-                self.conn(conn).consumers.remove(&consumer_id);
-                self.remove_consumer(conn, consumer_id, &place);
-                self.push(conn, consumer_closed(consumer_id));
-            }
-        }
-        let seg = self.topic_mut(topic).segments.get_mut(&segment).expect("no such segment");
-        let all: BTreeMap<u64, BTreeSet<u32>> = seg.entries.iter().map(|e| (e.entry_id, batch_indexes(e))).collect();
-        let sub = seg.subscriptions.get_mut(subscription).expect("no such subscription");
-        (sub.unacked, sub.read) = (all, 0);
-        sub.redeliver.clear();
+        self.reset(topic, segment, subscription, 0);
         self.dispatch(topic, segment);
+    }
+
+    /// Closes the consumers a subscription delivers to, and moves it to the segment's entry at `start`. Nobody is a
+    /// Failover subscription's active consumer then.
+    fn reset(&mut self, topic: &str, segment: u64, name: &str, start: usize) {
+        let sub = self.subscription(topic, segment, name);
+        let active = sub.active.take();
+        let served = |c: &&Consumer| sub.kind != Kind::Failover || active == Some((c.conn, c.id));
+        let closed: Vec<(ConnId, u64)> = sub.consumers.iter().filter(served).map(|c| (c.conn, c.id)).collect();
+        for (conn, id) in closed {
+            let place = self.conn(conn).consumers.remove(&id).expect("a consumer of the connection");
+            self.take_off(conn, id, &place);
+            self.push(conn, consumer_closed(id));
+        }
+        let entries = &self.topics[topic].segments[&segment].entries[start..];
+        let unacked = entries.iter().map(|e| (e.entry_id, batch_indexes(e))).collect();
+        let sub = self.subscription(topic, segment, name);
+        sub.unacked = unacked;
+        sub.start_again();
+    }
+
+    /// A `CommandSeek`: moves the consumer's subscription, then answers.
+    pub(super) fn seek(&mut self, conn: ConnId, command: &BaseCommand) {
+        let seek = &command.seek;
+        let Some((topic, segment, name)) = self.consumer(conn, seek.consumer_id) else {
+            return self.push(conn, reply::error(seek.request_id, ServerError::MetadataError, "Consumer not found"));
+        };
+        let seg = &self.topics[&topic].segments[&segment];
+        let (ledger, entries) = (seg.ledger_id, &seg.entries);
+        let start = match seek.message_id.as_option() {
+            // The earliest id is before any other, at -1:-1, and the latest one after.
+            Some(id) => {
+                let id = (id.ledgerId as i64, id.entryId as i64);
+                entries.partition_point(|e| (e.ledger_id as i64, e.entry_id as i64) < id)
+            }
+            None => entries.partition_point(|e| Some(e.metadata.publish_time) < seek.message_publish_time),
+        };
+        self.reset(&topic, segment, &name, start);
+        let tracked = |id: &&MessageIdData| id.ledgerId == ledger && !id.ack_set.is_empty();
+        if let Some(id) = seek.message_id.as_option().filter(tracked).filter(|_| self.batch_index_acks) {
+            self.subscription(&topic, segment, &name).ack(id.entryId, Some(&id.ack_set));
+        }
+        self.held_seeks.push((conn, reply::success(seek.request_id)));
+        if !self.hold_seeks {
+            self.release_seeks();
+        }
+    }
+
+    /// A `CommandUnsubscribe`: deletes the subscription, if the consumer is its only one.
+    pub(super) fn unsubscribe(&mut self, conn: ConnId, command: &BaseCommand) {
+        let (id, request_id) = (command.unsubscribe.consumer_id, command.unsubscribe.request_id);
+        let place = self.consumer(conn, id);
+        let alone = place.as_ref().map(|(topic, segment, name)| self.consumer_count(topic, *segment, name) == 1);
+        let answer = match (place, alone) {
+            (Some((topic, segment, name)), Some(true)) => {
+                self.conn(conn).consumers.remove(&id);
+                let seg = self.topic_mut(&topic).segments.get_mut(&segment).expect("the consumer's segment");
+                seg.subscriptions.remove(&name);
+                reply::success(request_id)
+            }
+            (Some(_), _) => {
+                let shared = "Unconnected or shared consumer attempting to unsubscribe";
+                reply::error(request_id, ServerError::MetadataError, shared)
+            }
+            (None, _) => reply::error(request_id, ServerError::MetadataError, "Consumer not found"),
+        };
+        self.push(conn, answer);
     }
 
     /// A cumulative ack: everything up to its position, on an Exclusive or Failover subscription.

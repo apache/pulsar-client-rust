@@ -16,14 +16,15 @@
 // under the License.
 
 //! The segment consumer's state machine, driven by hand: permits, grouped acks, whole batches, duplicates, negative
-//! acks, the ack timeout, redeliveries, reconnects, failures and close. The scenarios against a simulated broker are in
-//! the testkit.
+//! acks, the ack timeout, redeliveries, reconnects, failures, close, unsubscribes and seeks. The scenarios against a
+//! simulated broker are in the testkit.
 
 use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
 use apache_pulsar_protocol::consumer::{
-    Action, ConsumerOptions, InvalidRanges, KeyShared, SegmentConsumer, StickyRanges,
+    Action, ConsumerOptions, InvalidRanges, KeyShared, SeekError, SeekTo, SegmentConsumer, StickyRanges,
+    UnsubscribeError,
 };
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
@@ -1145,6 +1146,99 @@ fn subscribe_failures() {
     assert_eq!(t.actions(), [Action::Closed]);
 }
 
+/// Which refusals of a subscribe are worth retrying. For the first one, Go's `TestIsNonRetriableSubscribeError`. Java's
+/// consumer agrees, but tries again until its operation timeout if the topic is terminated or its name isn't valid. Go
+/// goes by the same table once it subscribed. The classic consumer does as Java's then: it gives up only if the topic is
+/// gone.
+#[test]
+fn which_refusals_of_a_subscribe_are_worth_retrying() {
+    let refused = |error| RegisterError::Server { error, message: "no".into() };
+    let for_good = [
+        ServerError::TopicNotFound,
+        ServerError::TopicTerminatedError,
+        ServerError::SubscriptionNotFound,
+        ServerError::AuthorizationError,
+        ServerError::ConsumerBusy,
+        ServerError::InvalidTopicName,
+        ServerError::IncompatibleSchema,
+        ServerError::ConsumerAssignError,
+        ServerError::NotAllowedError,
+    ]
+    .map(refused);
+    let retried = [
+        refused(ServerError::ServiceNotReady),
+        refused(ServerError::MetadataError),
+        RegisterError::Unavailable("dial tcp: i/o timeout".into()),
+    ];
+    let options = ConsumerOptions { classic_reconnects: true, ..options() };
+    for (error, again) in for_good.iter().map(|error| (error, false)).chain(retried.iter().map(|error| (error, true))) {
+        let mut t = Test::new(options.clone());
+        t.actions();
+        t.consumer.on_subscribe_failed(1, error.clone(), t.now);
+        t.advance(Duration::from_millis(200));
+        let gave_up = vec![Action::Subscribed(Err(error.clone())), Action::Closed];
+        assert_eq!(t.actions(), if again { vec![Action::Connect { generation: 2 }] } else { gave_up });
+    }
+    for error in for_good.into_iter().chain(retried) {
+        let mut t = Test::subscribed(options.clone());
+        t.consumer.on_disconnected(1, t.now);
+        // Long past the operation timeout.
+        t.advance(Duration::from_secs(10));
+        t.actions();
+        let gone = error == refused(ServerError::TopicNotFound);
+        t.consumer.on_subscribe_failed(2, error, t.now);
+        t.advance(Duration::from_millis(300));
+        assert_eq!(t.actions(), [if gone { Action::Closed } else { Action::Connect { generation: 3 } }]);
+    }
+}
+
+/// Java's `ConsumerQueuePermitTest.testStaleSubscribeReplyOnSameConnectionDoesNotInitializeNewAttempt` and
+/// `testStaleSubscribeTimeoutOnSameConnectionRetainsResizedQueuePermits`: the answer to a former attempt to subscribe
+/// neither completes the next one nor fails it, and grants nothing.
+#[test]
+fn a_stale_answer_to_a_subscribe_changes_nothing() {
+    let mut t = Test::new(options());
+    t.actions();
+    t.consumer.on_subscribe_failed(1, RegisterError::Unavailable("timed out".into()), t.now);
+    t.advance(Duration::from_millis(200));
+    assert_eq!(t.actions(), [Action::Connect { generation: 2 }]);
+    t.consumer.on_subscribed(1, 7);
+    assert!(t.actions().is_empty());
+    t.consumer.on_subscribed(2, 8);
+    assert_eq!(t.actions(), [Action::Subscribed(Ok(())), Action::Send(Box::new(permits(8, 4)))]);
+    t.consumer.on_subscribe_failed(1, RegisterError::Unavailable("timed out".into()), t.now);
+    assert!(t.actions().is_empty());
+    assert_eq!(t.consumer.subscription(), Some(2));
+}
+
+/// Java's `ConsumerImplTest.testReconnectSendsPendingAcksBeforeFlowPermits` and
+/// `testClearReceiverQueueDiscardsQueuedMessages`, and the reconnect of
+/// `ConsumerQueuePermitTest.testReconnectAndResizeGrantCapacityOnce`: a new subscription drops what is in, sends the acks
+/// waiting, then grants what the receiver queue holds, once. What was taken before doesn't count any more.
+#[test]
+fn a_reconnect_sends_its_acks_then_grants_the_receiver_queue_once() {
+    let mut t = Test::subscribed(ConsumerOptions { ack_group_time: Duration::from_secs(3600), ..options() });
+    for entry in 0..3 {
+        t.deliver(1, single(entry));
+    }
+    t.take(1);
+    t.consumer.acknowledge(&id(0, -1, 0), t.now);
+    assert!(t.actions().is_empty());
+    t.reconnect();
+    assert_eq!(t.consumer.available(), 0);
+    let actions = t.actions();
+    let types: Vec<EnumValue<Type>> = commands(&actions).iter().map(|command| command.r#type).collect();
+    assert_eq!(types, [Type::ACK, Type::FLOW]);
+    assert_eq!(flows(&actions), [4]);
+    for entry in 1..3 {
+        t.deliver(2, single(entry));
+    }
+    t.take(1);
+    assert!(t.actions().is_empty());
+    t.take(1);
+    assert_eq!(flows(&t.actions()), [2]);
+}
+
 #[test]
 fn close() {
     // Subscribed: the acks go out, then the close, as Go's `TestCloseFlushWithTimer` has it.
@@ -1204,6 +1298,375 @@ fn close() {
     t.consumer.on_disconnected(1, t.now);
     t.consumer.on_subscribed(1, 7);
     assert!(t.actions().is_empty());
+}
+
+/// Java's `unsubscribe`: refused at once while the consumer isn't subscribed, or once it is closed. While it is out, the
+/// consumer goes on. Once the broker removed the subscription, the consumer is closed, without asking it to close.
+#[test]
+fn an_unsubscribe_closes_the_consumer() {
+    let mut t = Test::new(options());
+    t.actions();
+    assert_eq!(t.consumer.unsubscribe(), Err(UnsubscribeError::NotSubscribed));
+    t.consumer.on_subscribed(1, 7);
+    t.actions();
+    assert_eq!(t.consumer.unsubscribe(), Ok(()));
+    assert_eq!(t.actions(), [Action::Unsubscribe { generation: 1 }]);
+    t.deliver(1, single(0));
+    t.deliver(1, single(1));
+    t.take(1);
+    t.consumer.on_unsubscribed(1);
+    assert_eq!(t.actions(), [Action::Closed]);
+    assert_eq!((t.consumer.available(), t.consumer.poll_timeout()), (0, None));
+    assert!(t.consumer.is_finished());
+    assert_eq!(t.consumer.unsubscribe(), Err(UnsubscribeError::Closed));
+    t.consumer.close();
+    assert!(t.actions().is_empty());
+
+    let mut t = Test::subscribed(options());
+    t.consumer.on_disconnected(1, t.now);
+    assert_eq!(t.consumer.unsubscribe(), Err(UnsubscribeError::NotSubscribed));
+    let mut t = Test::subscribed(options());
+    t.consumer.close();
+    assert_eq!(t.consumer.unsubscribe(), Err(UnsubscribeError::Closed));
+}
+
+/// Java's `ConsumerQueuePermitTest.testFailedUnsubscribeFromSubscribeCallbackRetainsInitialGrant`: the broker refuses an
+/// unsubscribe made as soon as the consumer subscribed. The consumer has the permits it granted, and goes on receiving.
+#[test]
+fn a_refused_unsubscribe_leaves_the_consumer_as_it_was() {
+    let mut t = Test::new(options());
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    t.consumer.unsubscribe().unwrap();
+    // The driver tells only the application of the refusal.
+    let actions = t.actions();
+    assert_eq!((flows(&actions), actions.last()), (vec![4], Some(&Action::Unsubscribe { generation: 1 })));
+    t.deliver(1, single(0));
+    t.deliver(1, single(1));
+    t.take(2);
+    assert_eq!(flows(&t.actions()), [2]);
+    // It can try again.
+    assert_eq!(t.consumer.unsubscribe(), Ok(()));
+}
+
+/// The broker can remove the subscription just before the consumer loses its connection. The consumer closes all the same:
+/// subscribing again would create the subscription again.
+#[test]
+fn an_unsubscribe_closes_a_consumer_that_lost_its_connection() {
+    let unsubscribed = || {
+        let mut t = Test::subscribed(options());
+        t.consumer.unsubscribe().unwrap();
+        t.consumer.on_disconnected(1, t.now);
+        t.actions();
+        t
+    };
+    let mut t = unsubscribed();
+    t.consumer.on_unsubscribed(1);
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![Action::Closed], None));
+    // It is subscribing again: the subscription closes once it has it.
+    let mut t = unsubscribed();
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    t.consumer.on_unsubscribed(1);
+    assert_eq!(t.actions(), [Action::Closed]);
+    t.consumer.on_subscribed(2, 7);
+    assert_eq!(t.actions(), [Action::CloseConsumer { generation: 2 }]);
+}
+
+const EARLIEST: SeekTo = SeekTo::Message(EntryId::EARLIEST);
+
+/// The seeks to send, by the generation of the subscription they are for.
+fn seeks(actions: &[Action]) -> Vec<u64> {
+    let generation = |action: &Action| match action {
+        Action::Seek { generation, .. } => Some(*generation),
+        _ => None,
+    };
+    actions.iter().filter_map(generation).collect()
+}
+
+/// A seek names a message by its ledger and entry, and one of a batch with the messages left from it on, itself included,
+/// as Java's `ConsumerImpl.seekAsync` does. Or it names a publish time.
+#[test]
+fn a_seek_names_a_message_or_a_publish_time() {
+    let named = |to| {
+        let mut t = Test::subscribed(options());
+        t.consumer.seek(to, t.now).unwrap();
+        let actions = t.actions();
+        let [Action::Seek { generation: 1, command }] = &actions[..] else { panic!("one seek: {actions:?}") };
+        assert_eq!((command.r#type, command.seek.consumer_id), (Type::SEEK.into(), 7));
+        let id = command.seek.message_id.as_option().map(|id| (id.ledgerId, id.entryId, id.ack_set.clone()));
+        (id, command.seek.message_publish_time)
+    };
+    assert_eq!(named(SeekTo::Message(id(3, -1, 0))), (Some((10, 3, vec![])), None));
+    assert_eq!(named(SeekTo::Message(id(3, 0, 3))), (Some((10, 3, vec![0b111])), None));
+    assert_eq!(named(SeekTo::Message(id(3, 2, 3))), (Some((10, 3, vec![0b100])), None));
+    assert_eq!(named(SeekTo::Message(id(3, 64, 66))), (Some((10, 3, vec![0, 0b11])), None));
+    // -1:-1, and the highest ids a Java client has.
+    let latest = i64::MAX as u64;
+    assert_eq!(named(EARLIEST), (Some((u64::MAX, u64::MAX, vec![])), None));
+    assert_eq!(named(SeekTo::Message(EntryId::LATEST)), (Some((latest, latest, vec![])), None));
+    assert_eq!(named(SeekTo::PublishTime(1234)), (None, Some(1234)));
+}
+
+/// Java's `ConsumerImplTest.testSeekAsyncInternal`: a seek made while the consumer isn't subscribed waits until it is,
+/// and while one is under way another fails at once; one request goes out. As in Java, whose seek tries again with
+/// backoff until then, it fails if the consumer doesn't subscribe within the operation timeout.
+#[test]
+fn a_seek_waits_for_the_subscription_and_refuses_another() {
+    let mut t = Test::subscribed(options());
+    t.consumer.on_disconnected(1, t.now);
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Ok(()));
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::InProgress));
+    t.advance(Duration::from_millis(200));
+    assert_eq!(t.actions(), [Action::Connect { generation: 2 }]);
+    t.consumer.on_subscribed(2, 7);
+    let actions = t.actions();
+    assert_eq!((flows(&actions), seeks(&actions)), (vec![4], vec![2]));
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::InProgress));
+    // It went out: no timeout of the consumer's.
+    t.advance(Duration::from_secs(10));
+    t.consumer.on_sought(1, Ok(()));
+    assert!(t.actions().is_empty(), "no answer to it yet");
+    t.consumer.on_sought(2, Ok(()));
+    assert_eq!(t.actions().last(), Some(&Action::Sought(Ok(()))));
+    // Done: the next one can go.
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Ok(()));
+    assert_eq!(seeks(&t.actions()), [2]);
+
+    let mut t = Test::subscribed(options());
+    t.consumer.on_disconnected(1, t.now);
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    t.advance(Duration::from_millis(999));
+    assert_eq!(t.actions(), [Action::Connect { generation: 2 }]);
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_millis(1)));
+    t.advance(Duration::from_millis(1));
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![Action::Sought(Err(SeekError::Timeout))], None));
+    t.consumer.on_subscribed(2, 7);
+    assert!(seeks(&t.actions()).is_empty());
+}
+
+/// Java's `AcknowledgementsGroupingTrackerTest.testFlushAndCleanDiscardsAllAckTypes`: the acks waiting as a seek goes out
+/// stay, and make duplicates of their messages, until the broker moved the subscription. Then they are forgotten, the
+/// cumulative one, the individual one and the one of a message of a batch, and all the messages count again.
+#[test]
+fn a_seek_forgets_every_kind_of_ack() {
+    let delivered_again = |t: &mut Test, generation| {
+        for entry in [single(1), single(2), batch(3, 2, Vec::new())] {
+            t.deliver(generation, entry);
+        }
+        t.take_all()
+    };
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.acknowledge_cumulative(&id(1, -1, 0), t.now);
+    t.consumer.acknowledge(&id(2, -1, 0), t.now);
+    t.consumer.acknowledge(&id(3, 0, 2), t.now);
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    t.advance(Duration::from_millis(100));
+    assert_eq!(delivered_again(&mut t, 1), [(3, 1)]);
+    t.consumer.on_disconnected(1, t.now);
+    assert!(acks(&t.actions()).is_empty());
+    t.consumer.on_sought(1, Ok(()));
+    assert_eq!(t.actions(), [Action::Sought(Ok(()))]);
+    // An id from before the seek acknowledges its message alone: the other one of its batch is to come again.
+    t.consumer.acknowledge(&id(3, 1, 2), t.now);
+    t.advance(Duration::from_millis(200));
+    t.consumer.on_subscribed(2, 7);
+    assert_eq!(acks(&t.actions()), [(vec![(10, 3, vec![0b01])], None)]);
+    assert_eq!(delivered_again(&mut t, 2), [(1, -1), (2, -1), (3, 0), (3, 1)]);
+
+    // So is a cumulative one that went out already on the same subscription.
+    let mut t = Test::subscribed(exclusive());
+    t.consumer.acknowledge_cumulative(&id(1, -1, 0), t.now);
+    t.advance(Duration::from_millis(100));
+    assert!(delivered_again(&mut t, 1).iter().all(|&(entry, _)| entry > 1));
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    t.consumer.on_sought(1, Ok(()));
+    assert_eq!(delivered_again(&mut t, 1)[0], (1, -1));
+}
+
+/// The broker closes the consumer, and can answer its next subscribe before the seek. Until the answer, the new
+/// subscription gets neither acks, which would acknowledge what the broker delivers again, nor permits.
+#[test]
+fn a_subscription_waits_for_the_answer_to_a_seek() {
+    for moved in [true, false] {
+        let mut t = Test::subscribed(exclusive());
+        t.consumer.acknowledge(&id(0, -1, 0), t.now);
+        t.consumer.seek(SeekTo::Message(id(5, -1, 0)), t.now).unwrap();
+        t.consumer.on_disconnected(1, t.now);
+        t.advance(Duration::from_millis(200));
+        t.actions();
+        t.consumer.on_subscribed(2, 7);
+        t.consumer.acknowledge(&id(1, -1, 0), t.now);
+        t.advance(Duration::from_millis(100));
+        assert!(t.actions().is_empty());
+        let answer = if moved { Ok(()) } else { Err(RegisterError::Unavailable("timed out".into())) };
+        t.consumer.on_sought(1, answer.clone());
+        let actions = t.actions();
+        let both = vec![(vec![(10, 0, vec![]), (10, 1, vec![])], None)];
+        assert_eq!(acks(&actions), if moved { vec![] } else { both });
+        // After the acks.
+        assert_eq!(commands(&actions).last(), Some(&&permits(7, 4)));
+        assert_eq!(actions.last(), Some(&Action::Sought(answer.map_err(SeekError::Failed))));
+        t.deliver(2, single(5));
+        assert_eq!(t.take_all(), if moved { vec![] } else { vec![(5, -1)] });
+    }
+}
+
+/// A seek the broker refuses changes nothing. The acks made meanwhile go out, and what is left out is what it was.
+#[test]
+fn a_seek_that_fails_changes_nothing() {
+    let mut t = Test::subscribed(options());
+    t.consumer.seek(SeekTo::Message(id(5, -1, 0)), t.now).unwrap();
+    t.consumer.on_sought(1, Ok(()));
+    t.deliver(1, single(7));
+    t.consumer.seek(SeekTo::Message(id(8, -1, 0)), t.now).unwrap();
+    t.actions();
+    t.consumer.acknowledge(&id(6, -1, 0), t.now);
+    t.advance(Duration::from_millis(100));
+    assert!(t.actions().is_empty());
+    let refused = RegisterError::Server { error: ServerError::UnknownError, message: "no".into() };
+    t.consumer.on_sought(1, Err(refused.clone()));
+    let actions = t.actions();
+    assert_eq!(acks(&actions), [(vec![(10, 6, vec![])], None)]);
+    assert_eq!(actions.last(), Some(&Action::Sought(Err(SeekError::Failed(refused)))));
+    t.deliver(1, single(5));
+    t.deliver(1, single(8));
+    assert_eq!(t.take_all(), [(7, -1), (8, -1)]);
+}
+
+/// As in Java, what comes first after a seek to a message is the one after it. The broker starts again at its entry, so
+/// the consumer leaves out what that entry has up to it. That counts as taken, and isn't acknowledged.
+#[test]
+fn the_message_a_seek_goes_after_is_left_out() {
+    let sought = |to| {
+        let mut t = Test::subscribed(options());
+        t.consumer.seek(to, t.now).unwrap();
+        t.consumer.on_sought(1, Ok(()));
+        t.actions();
+        t
+    };
+    let after = |to| {
+        let mut t = sought(to);
+        for entry in [single(1), batch(2, 3, Vec::new()), single(3)] {
+            t.deliver(1, entry);
+        }
+        let taken = t.take_all();
+        let actions = t.actions();
+        assert!(acks(&actions).is_empty());
+        // Five messages came in, each taken or left out. A grant is for two at least, so the last one can still wait.
+        assert!((4..=5).contains(&flows(&actions).iter().sum::<u32>()), "{actions:?}");
+        taken
+    };
+    let all = vec![(1, -1), (2, 0), (2, 1), (2, 2), (3, -1)];
+    assert_eq!(after(SeekTo::Message(id(1, -1, 0))), all[1..]);
+    // An entry before it isn't left out: the broker starts after it.
+    assert_eq!(after(SeekTo::Message(id(2, 1, 3))), [(1, -1), (2, 2), (3, -1)]);
+    assert_eq!(after(SeekTo::Message(id(2, 2, 3))), [(1, -1), (3, -1)]);
+    // The id of a whole entry that is a batch leaves out none of it, as in Java.
+    assert_eq!(after(SeekTo::Message(id(2, -1, 0))), all);
+    assert_eq!(after(EARLIEST), all);
+    assert_eq!(after(SeekTo::PublishTime(1)), all);
+
+    // Once the rest of its batch is acknowledged, the batch is, whole.
+    let mut t = sought(SeekTo::Message(id(2, 1, 3)));
+    t.deliver(1, batch(2, 3, Vec::new()));
+    t.consumer.acknowledge(&id(2, 2, 3), t.now);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(acks(&t.actions()), [(vec![(10, 2, vec![])], None)]);
+    // Still left out when the broker delivers it again, until another seek.
+    t.reconnect();
+    t.deliver(2, batch(2, 3, Vec::new()));
+    assert_eq!(t.take_all(), [(2, 2)]);
+    t.consumer.seek(SeekTo::PublishTime(1), t.now).unwrap();
+    t.consumer.on_sought(2, Ok(()));
+    t.deliver(2, batch(2, 3, Vec::new()));
+    assert_eq!(t.take_all(), [(2, 0), (2, 1), (2, 2)]);
+}
+
+/// A consumer that the broker leaves subscribed, such as one that isn't the active consumer of its Failover
+/// subscription, drops what it has in, and asks for everything again, so that nothing from before the seek gets through.
+#[test]
+fn a_seek_that_leaves_the_consumer_subscribed_drops_what_is_in() {
+    let mut t = Test::subscribed(ConsumerOptions { sub_type: SubType::Failover, ..options() });
+    t.deliver(1, single(0));
+    t.deliver(1, single(1));
+    t.consumer.on_reached_end_of_topic(1);
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    t.actions();
+    t.consumer.on_sought(1, Ok(()));
+    assert_eq!(t.consumer.available(), 0);
+    assert!(!t.consumer.is_drained(), "the topic's messages are to come again");
+    let actions = t.actions();
+    assert_eq!((requests(&actions), flows(&actions)), (vec![(vec![], Some(1))], vec![2]));
+    // On its way since before.
+    t.deliver(1, of_epoch(0, single(2)));
+    t.deliver(1, of_epoch(1, single(0)));
+    assert_eq!(t.take_all(), [(0, -1)]);
+
+    // On a non-persistent topic there is nothing to move: the consumer drops what it has in, as Java's does, and leaves out
+    // nothing of what comes next.
+    let now = Instant::now();
+    let topic = "non-persistent://t/n/x".to_string();
+    let mut t = Test { consumer: SegmentConsumer::new(options(), 3, topic, now), now };
+    t.consumer.on_subscribed(1, 7);
+    t.deliver(1, single(0));
+    t.deliver(1, single(1));
+    t.actions();
+    t.consumer.seek(SeekTo::Message(id(1, -1, 0)), t.now).unwrap();
+    t.consumer.on_sought(1, Ok(()));
+    assert_eq!(t.consumer.available(), 0);
+    let actions = t.actions();
+    assert_eq!((requests(&actions), flows(&actions)), (vec![], vec![2]));
+    t.deliver(1, single(1));
+    assert_eq!(t.take_all(), [(1, -1)]);
+}
+
+/// However a consumer closes, the seek under way fails, unless the broker answered it first.
+#[test]
+fn a_consumer_that_closes_fails_its_seek() {
+    let failed = || vec![Action::Sought(Err(SeekError::Closed)), Action::Closed];
+    let seeking = || {
+        let mut t = Test::subscribed(options());
+        t.consumer.seek(EARLIEST, t.now).unwrap();
+        t.actions();
+        t
+    };
+    let mut t = seeking();
+    t.consumer.close();
+    assert_eq!(t.actions(), [Action::CloseConsumer { generation: 1 }]);
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::Closed));
+    t.consumer.on_closed(1);
+    assert_eq!(t.actions(), failed());
+    t.consumer.on_sought(1, Ok(()));
+    assert!(t.actions().is_empty());
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::Closed));
+    // The answer is first.
+    let mut t = seeking();
+    t.consumer.close();
+    t.consumer.on_sought(1, Ok(()));
+    t.consumer.on_closed(1);
+    assert_eq!(t.actions()[1..], [Action::Sought(Ok(())), Action::Closed]);
+
+    // Waiting to subscribe again, then subscribing: closed at once.
+    let mut t = seeking();
+    t.consumer.on_disconnected(1, t.now);
+    t.consumer.close();
+    assert_eq!(t.actions(), failed());
+    let mut t = seeking();
+    t.consumer.on_disconnected(1, t.now);
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    t.consumer.close();
+    assert_eq!(t.actions(), failed());
+    assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::Closed));
+    // Its topic is gone.
+    let mut t = seeking();
+    t.consumer.on_disconnected(1, t.now);
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    let gone = RegisterError::Server { error: ServerError::TopicNotFound, message: "gone".into() };
+    t.consumer.on_subscribe_failed(2, gone, t.now);
+    assert_eq!(t.actions(), failed());
 }
 
 #[test]

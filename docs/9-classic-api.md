@@ -162,7 +162,17 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   acknowledged on request, Java's `redeliverUnacknowledgedMessages()`. On Exclusive and Failover each brings everything
   back, in order ([5](5-segment-engine.md) §3). Redelivery backoff comes later ([5](5-segment-engine.md) §6,
   question 1).
-- **Seek** by message id or by publish time (`CommandSeek`). The consumer drops what it holds, as Java's does.
+- **Seek** by message id or by publish time, as Java's: what comes first after a seek to a message is the next one, and
+  the consumer drops what it holds. A seek made while the consumer isn't subscribed waits until it is, for the operation
+  timeout at most, and while one is under way another fails ([5](5-segment-engine.md) §3).
+- **Unsubscribe:** it removes the subscription and closes the consumer. The broker lets only the subscription's last
+  consumer do it.
+- **Subscribing again** as Java's `ConsumerImpl` does. `subscribe` completes once the broker takes the consumer, and
+  fails if the broker refuses it, or if it keeps failing with errors worth retrying past the operation timeout. After
+  that, the consumer subscribes again whenever its connection goes, after a backoff, and keeps trying through the
+  broker's refusals, such as `ConsumerBusy` while the broker still has its former connection. Only a deleted topic
+  closes it. `apache-pulsar`'s segment consumers differ: a refusal closes one, and the scalable layer subscribes another
+  ([5](5-segment-engine.md) §1).
 - **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, with one receive
   queue. Partitions added later are subscribed, on the same one-minute check as the producer's.
 
@@ -201,10 +211,8 @@ code is cut that way:
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without
-entry-bucket dispatch, the ack timeout, and acks without batch indexes. It still needs:
-
-- `CommandGetTopicsOfNamespace` and the topic-list watch.
-- `CommandSeek`.
+entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks and unsubscribes. It still needs
+`CommandGetTopicsOfNamespace` and the topic-list watch.
 
 ## 8. Brokers
 

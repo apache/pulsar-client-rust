@@ -46,7 +46,8 @@ Connecting ──registered──► Ready ──connection lost──► Reconn
 - **Fatal errors** are the ones the scalable layer has to act on: the topic was terminated or deleted, the
   producer was fenced, the schema is incompatible, or authorization was denied. The engine reports them up and
   does not retry them. The classic producer, once registered, retries them as Java v4's does, but for a terminated
-  or deleted topic and a fence ([9](9-classic-api.md) §6.1).
+  or deleted topic and a fence ([9](9-classic-api.md) §6.1), and the classic consumer, once subscribed, but for a
+  deleted topic ([9](9-classic-api.md) §6.2).
 - `CommandCloseProducer` or `CommandCloseConsumer` from the broker (an unload, for example) means
   reconnect, not a fatal error.
 
@@ -213,6 +214,26 @@ deliver and its acks are out. The Queue consumer lets the segment go then ([6](6
 **Reconnecting.** Messages received but not yet delivered to the application are dropped, since the broker
 redelivers them. The consumer then resubscribes, with backoff, and the broker resumes from the subscription's
 durable cursor. The acks made meanwhile go out before the new permits, as in Java. Readers work differently (§4).
+
+**Seeking.** For the classic consumer, `CommandSeek` moves the subscription, for all its consumers: after a message, or
+to a publish time. If the consumer isn't subscribed, the seek waits until it is, for the operation timeout at most. One
+seek goes at a time, as in Java.
+
+The broker closes the consumers it delivers to, moves the subscription, then answers the seek. The consumer then forgets
+the messages it has in and the acks waiting to go out, which are from before.
+
+- Until the answer, the acks wait: after a seek that the broker did, they would acknowledge messages it delivers again.
+  If the seek fails, they go out. A 5.0.1 broker can answer the consumer's next subscribe before the seek. That
+  subscription then gets neither acks nor permits until the answer.
+- The broker starts again at the entry of the message that the seek names. So the consumer leaves out what that entry
+  has up to the message, as Java's does: it counts as taken, and isn't acknowledged. Only the consumer that seeks does:
+  another one of the subscription gets those messages.
+- On a Failover subscription, the broker closes the active consumer alone. Another one that seeks stays subscribed. It
+  drops what it has in and asks for everything again, since the broker can make it the active one, and send it messages
+  from the new position on, before the answer.
+
+**Unsubscribing.** For the classic consumer, `CommandUnsubscribe` removes the subscription, and the consumer is then
+closed. The broker refuses it while the subscription has another consumer. The consumer then goes on as it was.
 
 ## 4. Reader
 
