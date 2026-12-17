@@ -193,6 +193,27 @@ fn a_dropped_receive_gives_its_messages_back_and_moves_no_checkpoint() {
     });
 }
 
+/// A dropped receive that had messages of several segments moves none of their checkpoints.
+#[test]
+fn a_dropped_receive_of_several_segments_moves_no_checkpoint_of_any() {
+    run(async {
+        let server = WorldServer::start(world(2)).await;
+        let client = local_client(&server).await;
+        let consumer = reader(&client, Checkpoint::earliest()).await;
+        let at_start = consumer.checkpoint().await.unwrap();
+        let mut answered = Box::pin(consumer.receive_batch(2, Duration::from_secs(60)));
+        assert!((&mut answered).now_or_never().is_none());
+        publish(&server, 0, "a");
+        publish(&server, 1, "b");
+        compio::time::sleep(Duration::from_millis(100)).await;
+        drop(answered);
+        assert_eq!(consumer.checkpoint().await.unwrap(), at_start);
+        let messages = consumer.receive_batch(2, Duration::from_secs(60)).await.unwrap();
+        assert_eq!(sorted(values(&messages)), ["a", "b"]);
+        client.close().await.unwrap();
+    });
+}
+
 /// A last message id the broker fails to give is asked again a second later.
 #[test]
 fn a_last_message_id_the_broker_fails_to_give_is_asked_again() {

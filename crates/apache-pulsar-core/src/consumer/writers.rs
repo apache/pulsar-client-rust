@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The schemas a consumer's messages were written with, which [`Schema::auto_consume`](crate::Schema::auto_consume)
-//! and the Avro schemas decode them with. The consumer fetches the schema of a version before it delivers the first
-//! message of it, by the topic of the message's segment, as the standard schema commands go to a segment
-//! (*wire-protocol* §10).
+//! The schemas a consumer's messages were written with, which
+//! [`Schema::auto_consume`](crate::schema::Schema::auto_consume) and the Avro schemas decode them with. The consumer
+//! fetches the schema of a version before it delivers the first message of it, by the topic of the message's segment,
+//! as the standard schema commands go to a segment (*wire-protocol* §10).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,21 +32,22 @@ use apache_pulsar_protocol::proto;
 use apache_pulsar_protocol::proto::schema::Type;
 
 use crate::error::{Error, Result};
-use crate::local;
+use crate::local::LocalClient;
 use crate::schema::SchemaInfo;
 
 /// The schema a message was written with, for a consumer that decodes with it: none for a message without one, or of
 /// a version the topic doesn't have; the error of its fetch, if that failed.
-pub(crate) type Writer = std::result::Result<Option<Arc<SchemaInfo>>, Error>;
+pub type Writer = std::result::Result<Option<Arc<SchemaInfo>>, Error>;
 
 /// A message, and the schema it was written with, as a receive hands it to the application.
-pub(crate) type Delivered = (ReceivedMessage, Writer);
+pub type Delivered = (ReceivedMessage, Writer);
 
 type Fetch = Pin<Box<dyn Future<Output = Result<Option<proto::Schema>>>>>;
 
 /// The schemas of a consumer's messages, by version.
-pub(crate) struct Writers {
-    client: local::PulsarClient,
+#[allow(missing_debug_implementations, reason = "its fetch has no `Debug`, and nothing prints it")]
+pub struct Writers {
+    client: LocalClient,
     /// Whether the consumer decodes with them: only then are they fetched.
     wanted: bool,
     /// The topics of the segments the consumer connected to, whose messages' schemas are asked for by them.
@@ -62,9 +63,10 @@ pub(crate) struct Writers {
 }
 
 /// Whether a consumer of `options` decodes with the schemas its messages were written with: one that declares
-/// [`Schema::auto_consume`](crate::Schema::auto_consume)'s type, or Avro's, alone or in a key/value schema, as Java's
-/// Avro schema reads each message with its version's. A key/value schema nested in another counts: it may hold Avro.
-pub(crate) fn wanted(options: &ConsumerOptions) -> bool {
+/// [`Schema::auto_consume`](crate::schema::Schema::auto_consume)'s type, or Avro's, alone or in a key/value schema, as
+/// Java's Avro schema reads each message with its version's. A key/value schema nested in another counts: it may hold
+/// Avro.
+pub fn wanted(options: &ConsumerOptions) -> bool {
     let fetching = |schema: &proto::Schema, part: &str| {
         let key = format!("{part}.schema.type");
         let fetching = |kind: &str| matches!(kind, "AVRO" | "KEY_VALUE");
@@ -79,12 +81,12 @@ pub(crate) fn wanted(options: &ConsumerOptions) -> bool {
 
 impl Writers {
     /// For a consumer that fetches the schemas if `wanted`.
-    pub(crate) fn new(client: local::PulsarClient, wanted: bool) -> Self {
+    pub fn new(client: LocalClient, wanted: bool) -> Self {
         Self { client, wanted, segments: HashMap::new(), known: HashMap::new(), fetching: None, failed: None }
     }
 
     /// Notes the topic of a segment the consumer connects to.
-    pub(crate) fn connect(&mut self, segment: u64, topic: &str) {
+    pub fn connect(&mut self, segment: u64, topic: &str) {
         if self.wanted {
             self.segments.insert(segment, topic.to_string());
         }
@@ -92,7 +94,7 @@ impl Writers {
 
     /// The schema `message` was written with, or `None` while it is fetched: the message then waits for it, and the
     /// messages after it. A message without a schema version has none.
-    pub(crate) fn resolve(&mut self, message: &ReceivedMessage) -> Option<Writer> {
+    pub fn resolve(&mut self, message: &ReceivedMessage) -> Option<Writer> {
         let version = match &message.entry.schema_version {
             Some(version) if self.wanted && !version.is_empty() => version,
             _ => return Some(Ok(None)),
@@ -113,7 +115,7 @@ impl Writers {
     }
 
     /// Polls the fetch in flight. True once it ends: the message waiting for it can go.
-    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> bool {
         let Some((_, fetch)) = &mut self.fetching else { return false };
         let Poll::Ready(result) = fetch.as_mut().poll(cx) else { return false };
         let (version, _) = self.fetching.take().expect("the fetch that ended");

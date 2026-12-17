@@ -29,6 +29,7 @@ pub mod classic_producer;
 pub mod compression;
 pub mod connection;
 pub mod consumer;
+pub mod consumer_machine;
 pub mod defaults;
 pub mod entry;
 pub mod frame;

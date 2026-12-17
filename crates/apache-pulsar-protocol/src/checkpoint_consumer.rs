@@ -79,6 +79,7 @@ use crate::assignment::{self, Assignment, AssignmentSession, Outcome};
 use crate::backoff::{Backoff, Jitter};
 use crate::checkpoint::Checkpoint;
 use crate::consumer::{self, ConsumerOptions, SegmentConsumer, reached};
+use crate::consumer_machine::{self, Machine};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::layout::Layout;
@@ -309,11 +310,6 @@ impl CheckpointConsumer {
     /// Whether it is closed, or closing: [`CheckpointConsumer::close`] was called, or the create failed.
     pub fn is_closed(&self) -> bool {
         matches!(self.state, State::Closing | State::Closed)
-    }
-
-    /// Whether it is a member of a group, which follows the assignments of the topic's controller, not its layouts.
-    pub fn is_grouped(&self) -> bool {
-        matches!(self.source, Source::Group(_))
     }
 
     /// The `CommandScalableTopicSubscribe` a member of a group registers with, as `consumer_id`; none for a consumer
@@ -884,5 +880,102 @@ impl CheckpointConsumer {
         let end = self.tracks.get(&segment).and_then(|track| track.end);
         let at_end = |end: EntryId| slot.consumer.position().is_some_and(|position| reached(&position, &end));
         slot.consumer.is_drained() || end.is_some_and(at_end)
+    }
+}
+
+/// The task that runs a Checkpoint consumer drives it through [`Machine`]: each method is the consumer's own, of the
+/// same name, and an update is a layout ([`CheckpointConsumer::on_layout`]).
+impl Machine for CheckpointConsumer {
+    type Update = Rc<Layout>;
+
+    fn is_closed(&self) -> bool {
+        self.is_closed()
+    }
+
+    fn close(&mut self) {
+        self.close();
+    }
+
+    fn on_update(&mut self, layout: Rc<Layout>, now: Instant) {
+        self.on_layout(layout, now);
+    }
+
+    fn subscribe_command(&self, segment: u64, consumer_id: u64) -> Option<BaseCommand> {
+        self.subscribe_command(segment, consumer_id)
+    }
+
+    fn on_subscribed(&mut self, segment: u64, generation: u64, consumer_id: u64) {
+        self.on_subscribed(segment, generation, consumer_id);
+    }
+
+    fn on_subscribe_failed(&mut self, segment: u64, generation: u64, error: RegisterError, now: Instant) {
+        self.on_subscribe_failed(segment, generation, error, now);
+    }
+
+    fn on_message(&mut self, segment: u64, generation: u64, message: &CommandMessage, section: &PayloadSection) {
+        self.on_message(segment, generation, message, section);
+    }
+
+    fn on_reached_end_of_topic(&mut self, segment: u64, generation: u64) {
+        self.on_reached_end_of_topic(segment, generation);
+    }
+
+    fn on_disconnected(&mut self, segment: u64, generation: u64, now: Instant) {
+        self.on_disconnected(segment, generation, now);
+    }
+
+    fn on_closed(&mut self, segment: u64, generation: u64, now: Instant) {
+        self.on_closed(segment, generation, now);
+    }
+
+    /// The consumer's own: [`CheckpointConsumer::on_last_message_id`] with an id, or
+    /// [`CheckpointConsumer::on_last_message_id_failed`].
+    fn on_last_message_id(&mut self, segment: u64, generation: u64, id: Option<EntryId>, now: Instant) {
+        match id {
+            Some(id) => CheckpointConsumer::on_last_message_id(self, segment, generation, id, now),
+            None => self.on_last_message_id_failed(segment, generation, now),
+        }
+    }
+
+    fn next_message(&mut self) -> Option<ReceivedMessage> {
+        self.next_message()
+    }
+
+    fn deliver(&mut self, message: &ReceivedMessage) -> Option<EntryId> {
+        self.deliver(message)
+    }
+
+    /// [`CheckpointConsumer::rewind`] on each segment.
+    fn undeliver(&mut self, undo: &[(i64, u64, EntryId)]) {
+        for &(segment, attachment, position) in undo {
+            self.rewind(segment, attachment, position);
+        }
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.poll_timeout()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        self.handle_timeout(now);
+    }
+
+    fn poll_action(&mut self) -> Option<consumer_machine::Action> {
+        self.poll_action().map(|action| match action {
+            Action::Register { generation } => consumer_machine::Action::Register { generation },
+            Action::Unregister { generation } => consumer_machine::Action::Unregister { generation },
+            Action::Connect { segment, generation, topic } => {
+                consumer_machine::Action::Connect { segment, generation, topic }
+            }
+            Action::Send { segment, command } => consumer_machine::Action::Send { segment, command },
+            Action::CloseConsumer { segment, generation } => {
+                consumer_machine::Action::CloseConsumer { segment, generation }
+            }
+            Action::GetLastMessageId { segment, generation } => {
+                consumer_machine::Action::GetLastMessageId { segment, generation }
+            }
+            Action::Subscribed(result) => consumer_machine::Action::Subscribed(result),
+            Action::Closed => consumer_machine::Action::Closed,
+        })
     }
 }

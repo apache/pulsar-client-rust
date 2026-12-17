@@ -199,15 +199,20 @@ code is cut that way:
   the scalable layer runs on each segment and the classic crate on each partition, writing Java v4's entries there
   (§6.1). `ClassicProducer` runs one on a topic that isn't partitioned, as Java's v4 `ProducerImpl` does, and one per
   partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
-  `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for.
+  `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for. The
+  Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
-  controller's assignments, and the application's requests.
+  controller's assignments, and the application's requests. The consumer task in core takes the layouts as a stream
+  of updates, and a Checkpoint consumer in a group registers with the topic's controller through the `Controller`
+  that `apache-pulsar` gives its task: the controller is found with the topic's layout. The Stream consumer, which
+  only follows the controller, keeps its own task in `apache-pulsar`.
 - `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition counts,
-  the `Links`, the producer task, which runs either API's producer, and the handle the API's producer holds on it, the
-  connections and their pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the
-  producers' access modes and codecs.
+  the `Links`, the producer task, which runs either API's producer, the consumer task, which runs the Queue and
+  Checkpoint consumers, and the handles the APIs' producers and consumers hold on them, the connections and their
+  pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the producers' access
+  modes and codecs.
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without

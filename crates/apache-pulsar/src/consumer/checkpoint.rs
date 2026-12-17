@@ -18,20 +18,20 @@
 //! The Checkpoint consumer (docs/7-api.md §4, docs/6-scalable-topics.md §6).
 
 use std::marker::PhantomData;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apache_pulsar_core::consumer::handle::Handle;
+use apache_pulsar_core::consumer::task::{Controller, Updates};
+use apache_pulsar_core::consumer::writers::{self, Delivered};
 use apache_pulsar_protocol::checkpoint as wire;
 use apache_pulsar_protocol::checkpoint_consumer::CheckpointConsumer as Reader;
 use apache_pulsar_protocol::consumer::ConsumerOptions;
-use apache_pulsar_protocol::layout::Layout;
-use futures_channel::oneshot;
 use futures_util::Stream;
 
+use super::membership::Membership;
 use super::stream::random_name;
-use super::task::Machine;
-use super::{Link, Message, Request, consumer_closed, deadline, invalid};
+use super::{Link, Message, deadline, invalid};
 use crate::checkpoint::Checkpoint;
 use crate::client::{LoopSlot, PulsarClient};
 use crate::config::{Blocking, Local, ThreadSafe};
@@ -235,24 +235,33 @@ impl<T: 'static> CheckpointConsumerBuilder<T, Local> {
     }
 }
 
-/// Creates a Checkpoint consumer on `client`'s loop, and waits for every segment's reader to be subscribed: a member
-/// of a group registers first.
+/// Creates a Checkpoint consumer on `client`'s loop: opens the topic's layout watch, starts the consumer's task on the
+/// first layout, and waits for every segment's reader to be subscribed. A member of a group registers first, and
+/// follows its assignments, not the layouts: it holds the watch only until subscribed, as its task's first look for
+/// the controller shares it.
 async fn create_on(
     client: local::PulsarClient,
     topic: String,
     options: ConsumerOptions,
     start: wire::Checkpoint,
     member: Option<Member>,
-) -> Result<Link> {
-    let writers = super::writers::wanted(&options);
-    let machine = move |layout: Rc<Layout>| {
-        let now = Instant::now();
-        Machine::Checkpoint(match member {
-            Some((group, name)) => Reader::grouped(options, start, layout.topic().to_string(), group, name, now),
-            None => Reader::new(options, start, layout, now),
-        })
-    };
-    super::start(client, topic, Box::new(machine), writers).await
+) -> Result<Link<Reader>> {
+    let schemas = writers::wanted(&options);
+    let watch = client.watches().open(&client, &topic).await?;
+    let layout = watch.current();
+    let now = Instant::now();
+    let (machine, updates, controller, _held): (_, Updates<Reader>, Option<Box<dyn Controller<Reader>>>, _) =
+        match member {
+            Some((group, name)) => {
+                let reader = Reader::grouped(options, start, layout.topic().to_string(), group, name, now);
+                let membership = Membership::new(client.clone(), topic);
+                (reader, Box::pin(futures_util::stream::pending()), Some(Box::new(membership)), Some(watch))
+            }
+            None => (Reader::new(options, start, layout, now), Box::pin(watch), None, None),
+        };
+    let topic = Arc::from(machine.topic());
+    let handle = Handle::start(client.core(), machine, updates, controller, schemas).await?;
+    Ok(Link { handle, topic })
 }
 
 /// A Checkpoint consumer: a reader on every segment of a topic, and no subscription on the brokers (*client-api*
@@ -270,7 +279,7 @@ pub struct CheckpointConsumer<T, Api = ThreadSafe> {
 }
 
 struct Shared {
-    link: Link,
+    link: Link<Reader>,
     consumer_name: Option<String>,
     /// The thread-safe client's loop, to count the consumer off its load.
     _slot: Option<LoopSlot>,
@@ -289,7 +298,7 @@ impl<T, Api> std::fmt::Debug for CheckpointConsumer<T, Api> {
 }
 
 impl<T: 'static, Api> CheckpointConsumer<T, Api> {
-    fn from_link(link: Link, schema: Schema<T>, consumer_name: Option<String>, slot: Option<LoopSlot>) -> Self {
+    fn from_link(link: Link<Reader>, schema: Schema<T>, consumer_name: Option<String>, slot: Option<LoopSlot>) -> Self {
         let shared = Shared { link, consumer_name, _slot: slot };
         Self { shared: Arc::new(shared), schema, _api: PhantomData }
     }
@@ -311,14 +320,14 @@ impl<T: 'static, Api> CheckpointConsumer<T, Api> {
     /// Receives are answered in the order they are first polled. A receive dropped before it completes loses no
     /// message: the next receive gets it, and checkpoints taken meanwhile don't count it as received.
     pub async fn receive(&self) -> Result<Message<T>> {
-        let mut messages = self.shared.link.receive(1, None).await?;
+        let mut messages = self.shared.link.handle.receive(1, None).await?;
         Ok(self.message(messages.pop().expect("a receive without a deadline gets its message")))
     }
 
     /// The next message, or `None` if none comes within `timeout`. Fails only with
     /// [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed), once the consumer is closed.
     pub async fn receive_timeout(&self, timeout: Duration) -> Result<Option<Message<T>>> {
-        let messages = self.shared.link.receive(1, Some(deadline(timeout))).await?;
+        let messages = self.shared.link.handle.receive(1, Some(deadline(timeout))).await?;
         Ok(messages.into_iter().next().map(|message| self.message(message)))
     }
 
@@ -329,7 +338,7 @@ impl<T: 'static, Api> CheckpointConsumer<T, Api> {
         if max == 0 {
             return Err(invalid("a batch receive takes at least one message"));
         }
-        let messages = self.shared.link.receive(max, Some(deadline(timeout))).await?;
+        let messages = self.shared.link.handle.receive(max, Some(deadline(timeout))).await?;
         Ok(messages.into_iter().map(|message| self.message(message)).collect())
     }
 
@@ -344,18 +353,16 @@ impl<T: 'static, Api> CheckpointConsumer<T, Api> {
     /// reading starts. A consumer created at it reads on from there. It asks nothing of the brokers. Fails only with
     /// [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed), once the consumer is closed.
     pub async fn checkpoint(&self) -> Result<Checkpoint> {
-        let (reply, checkpoint) = oneshot::channel();
-        self.shared.link.requests.unbounded_send(Request::Checkpoint { reply }).map_err(consumer_closed)?;
-        checkpoint.await.map(Checkpoint).map_err(consumer_closed)
+        self.shared.link.handle.call(|reader: &mut Reader, _| Checkpoint(reader.checkpoint())).await
     }
 
     /// Closes the consumer: closes every segment's reader, and leaves the group. The receives waiting fail with
     /// [`ErrorKind::AlreadyClosed`](crate::ErrorKind::AlreadyClosed). Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
-        self.shared.link.close().await
+        self.shared.link.handle.close().await
     }
 
-    fn message(&self, message: super::writers::Delivered) -> Message<T> {
+    fn message(&self, message: Delivered) -> Message<T> {
         self.shared.link.message(message, &self.schema)
     }
 }

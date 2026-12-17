@@ -18,26 +18,23 @@
 //! Consumers (docs/7-api.md §4) and the messages they receive (§5).
 
 mod checkpoint;
+mod membership;
 mod stream;
 mod stream_task;
-mod task;
-mod writers;
 
 pub use checkpoint::{CheckpointConsumer, CheckpointConsumerBuilder};
 pub use stream::{StreamConsumer, StreamConsumerBuilder};
-pub(crate) use task::Request;
 
 use std::marker::PhantomData;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use apache_pulsar_core::consumer::handle::Handle;
+use apache_pulsar_core::consumer::writers::{self, Delivered, Writer};
 use apache_pulsar_protocol::consumer::ConsumerOptions;
 use apache_pulsar_protocol::entry::ReceivedMessage;
-use apache_pulsar_protocol::layout::Layout;
 use apache_pulsar_protocol::proto::command_subscribe::InitialPosition;
 use apache_pulsar_protocol::queue_consumer::QueueConsumer as QueueMachine;
-use futures_channel::{mpsc, oneshot};
 use futures_util::Stream;
 
 use crate::client::{LoopSlot, PulsarClient};
@@ -47,8 +44,6 @@ use crate::local;
 use crate::message_id::MessageId;
 use crate::producer::{ApiClient, normalize_topic};
 use crate::schema::{Schema, SchemaInfo};
-use task::{Machine, Task};
-use writers::{Delivered, Writer, Writers};
 
 /// Where a new subscription starts on each segment (*client-api* §4).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -301,53 +296,27 @@ impl<T: 'static> QueueConsumerBuilder<T, Local> {
     }
 }
 
-/// What a subscribed consumer's handle holds of its task. Dropping it closes the consumer in the background: with
-/// the last handle, or when nobody is left to take it, as a subscribe dropped on another thread leaves it.
-pub(crate) struct Link {
-    requests: mpsc::UnboundedSender<Request>,
+/// What a subscribed consumer holds of its task: the handle on it, for the consumer `M` it runs, and the topic. Dropping
+/// it closes the consumer in the background: with the last handle, or when nobody is left to take it, as a subscribe
+/// dropped on another thread leaves it.
+pub(crate) struct Link<M> {
+    handle: Handle<M>,
     topic: Arc<str>,
 }
 
-impl Drop for Link {
-    fn drop(&mut self) {
-        let _ = self.requests.unbounded_send(Request::Close { reply: None });
-    }
-}
-
-/// Subscribes a Queue consumer on `client`'s loop, and waits for every segment to be subscribed.
-async fn subscribe_on(client: local::PulsarClient, topic: String, options: ConsumerOptions) -> Result<Link> {
-    let wanted = writers::wanted(&options);
-    let machine = move |layout| Machine::Queue(QueueMachine::new(options, layout, Instant::now()));
-    start(client, topic, Box::new(machine), wanted).await
-}
-
-/// Opens the topic's layout watch on `client`'s loop, starts the task of the consumer `machine` makes on the first
-/// layout, and waits until it is subscribed. A Checkpoint consumer in a group holds the watch only until then: its
-/// task's first look for the controller shares it. The task fetches the schemas of the messages if `writers`.
-async fn start(
+/// Subscribes a Queue consumer on `client`'s loop: opens the topic's layout watch, starts the consumer's task on the
+/// first layout, and waits for every segment to be subscribed.
+async fn subscribe_on(
     client: local::PulsarClient,
     topic: String,
-    machine: Box<dyn FnOnce(Rc<Layout>) -> Machine>,
-    writers: bool,
-) -> Result<Link> {
+    options: ConsumerOptions,
+) -> Result<Link<QueueMachine>> {
+    let schemas = writers::wanted(&options);
     let watch = client.watches().open(&client, &topic).await?;
-    let machine = machine(watch.current());
-    let resolved = Arc::from(machine.topic());
-    let (requests, receiver) = mpsc::unbounded();
-    let (subscribed, is_subscribed) = oneshot::channel();
-    let (layouts, _held) = match machine.follows_layouts() {
-        true => (Some(watch), None),
-        false => (None, Some(watch)),
-    };
-    let writers = Writers::new(client.clone(), writers);
-    let task = Task::new(machine, client.clone(), topic, layouts, receiver, subscribed, writers);
-    let closer = requests.clone();
-    let close = move || {
-        let _ = closer.unbounded_send(Request::Close { reply: None });
-    };
-    client.adopt(close, task.run())?;
-    is_subscribed.await.map_err(consumer_closed)??;
-    Ok(Link { requests, topic: resolved })
+    let machine = QueueMachine::new(options, watch.current(), Instant::now());
+    let topic = Arc::from(machine.topic());
+    let handle = Handle::start(client.core(), machine, Box::pin(watch), None, schemas).await?;
+    Ok(Link { handle, topic })
 }
 
 /// A Queue consumer: a Shared subscription on every segment of a topic, whose messages it delivers in no particular
@@ -362,54 +331,18 @@ pub struct QueueConsumer<T, Api = ThreadSafe> {
 }
 
 struct Shared {
-    link: Link,
+    link: Link<QueueMachine>,
     subscription: String,
     consumer_name: Option<String>,
     /// The thread-safe client's loop, to count the consumer off its load.
     _slot: Option<LoopSlot>,
 }
 
-impl Link {
-    /// Up to `max` messages: once there are, or at the deadline with what there is.
-    async fn receive(&self, max: usize, deadline: Option<Instant>) -> Result<Vec<Delivered>> {
-        let (reply, answer) = oneshot::channel();
-        let request = Request::Receive { max, deadline, reply };
-        self.requests.unbounded_send(request).map_err(consumer_closed)?;
-        let mut pending = Pending { answer, requests: self.requests.clone() };
-        let delivery = (&mut pending.answer).await.map_err(consumer_closed)?;
-        Ok(delivery.messages)
-    }
-
-    /// Closes the consumer, and waits for the close.
-    async fn close(&self) -> Result<()> {
-        let (reply, done) = oneshot::channel();
-        if self.requests.unbounded_send(Request::Close { reply: Some(reply) }).is_err() {
-            // The task is gone: closed already.
-            return Ok(());
-        }
-        done.await.unwrap_or(Ok(()))
-    }
-
+impl<M> Link<M> {
     /// A message, as the application gets it.
     fn message<T>(&self, (message, writer): Delivered, schema: &Schema<T>) -> Message<T> {
         let id = MessageId(message.id.clone());
         Message { id, message, topic: self.topic.clone(), schema: schema.clone(), writer }
-    }
-}
-
-/// A receive's answer on its way. Dropped with the answer in, it gives the messages back, for the next receives: a
-/// receive dropped before it completes loses no message.
-struct Pending {
-    answer: oneshot::Receiver<task::Delivery>,
-    requests: mpsc::UnboundedSender<Request>,
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        self.answer.close();
-        if let Ok(Some(delivery)) = self.answer.try_recv() {
-            let _ = self.requests.unbounded_send(Request::Return(delivery));
-        }
     }
 }
 
@@ -439,7 +372,7 @@ impl<T, Api> std::fmt::Debug for QueueConsumer<T, Api> {
 }
 
 impl<T: 'static, Api> QueueConsumer<T, Api> {
-    fn from_link(link: Link, schema: Schema<T>, settings: Settings, slot: Option<LoopSlot>) -> Self {
+    fn from_link(link: Link<QueueMachine>, schema: Schema<T>, settings: Settings, slot: Option<LoopSlot>) -> Self {
         let subscription = settings.subscription.unwrap_or_default();
         let shared = Shared { link, subscription, consumer_name: settings.consumer_name, _slot: slot };
         Self { shared: Arc::new(shared), schema, _api: PhantomData }
@@ -464,14 +397,14 @@ impl<T: 'static, Api> QueueConsumer<T, Api> {
     /// Receives are answered in the order they are first polled. A receive dropped before it completes loses no
     /// message: the next receive gets it.
     pub async fn receive(&self) -> Result<Message<T>> {
-        let mut messages = self.shared.link.receive(1, None).await?;
+        let mut messages = self.shared.link.handle.receive(1, None).await?;
         Ok(self.message(messages.pop().expect("a receive without a deadline gets its message")))
     }
 
     /// The next message, or `None` if none comes within `timeout`. Fails only with
     /// [`AlreadyClosed`](ErrorKind::AlreadyClosed), once the consumer is closed.
     pub async fn receive_timeout(&self, timeout: Duration) -> Result<Option<Message<T>>> {
-        let messages = self.shared.link.receive(1, Some(deadline(timeout))).await?;
+        let messages = self.shared.link.handle.receive(1, Some(deadline(timeout))).await?;
         Ok(messages.into_iter().next().map(|message| self.message(message)))
     }
 
@@ -482,7 +415,7 @@ impl<T: 'static, Api> QueueConsumer<T, Api> {
         if max == 0 {
             return Err(invalid("a batch receive takes at least one message"));
         }
-        let messages = self.shared.link.receive(max, Some(deadline(timeout))).await?;
+        let messages = self.shared.link.handle.receive(max, Some(deadline(timeout))).await?;
         Ok(messages.into_iter().map(|message| self.message(message)).collect())
     }
 
@@ -497,22 +430,22 @@ impl<T: 'static, Api> QueueConsumer<T, Api> {
     /// only with [`AlreadyClosed`](ErrorKind::AlreadyClosed), once the consumer is closed. A message of a segment the
     /// consumer no longer has is acknowledged already or gone: its ack does nothing, as in Java.
     pub async fn acknowledge(&self, id: &MessageId) -> Result<()> {
-        let (reply, done) = oneshot::channel();
-        self.shared.link.requests.unbounded_send(Request::Ack { id: id.0.clone(), reply }).map_err(consumer_closed)?;
-        done.await.map_err(consumer_closed)?
+        let id = id.0.clone();
+        self.shared.link.handle.call(move |queue: &mut QueueMachine, now| queue.acknowledge(&id, now)).await
     }
 
     /// Asks for a message again after the negative ack delay: the broker delivers its whole entry again. Fails only
     /// with [`AlreadyClosed`](ErrorKind::AlreadyClosed), once the consumer is closed.
     pub fn negative_acknowledge(&self, id: &MessageId) -> Result<()> {
-        self.shared.link.requests.unbounded_send(Request::Nack { id: id.0.clone() }).map_err(consumer_closed)
+        let id = id.0.clone();
+        self.shared.link.handle.apply(move |queue: &mut QueueMachine, now| queue.negative_acknowledge(&id, now))
     }
 
     /// Closes the consumer: sends the acks waiting, then closes every segment's consumer. The receives waiting fail
     /// with [`ErrorKind::AlreadyClosed`], and the messages not received yet go to the subscription's other
     /// consumers. Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
-        self.shared.link.close().await
+        self.shared.link.handle.close().await
     }
 
     fn message(&self, message: Delivered) -> Message<T> {

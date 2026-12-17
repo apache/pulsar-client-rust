@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use apache_pulsar_core::local::LocalClient;
 use apache_pulsar_protocol::lookup::{BrokerAddress, ServiceUrl};
-use apache_pulsar_protocol::proto;
 
 use crate::config::{ClientBuilder, Local};
 use crate::conn::ConnHandle;
@@ -136,12 +135,6 @@ impl PulsarClient {
     /// hosts, until the operation timeout.
     pub(crate) async fn lookup(&self, topic: &str) -> Result<BrokerAddress> {
         self.core.lookup(topic).await
-    }
-
-    /// The schema of `topic` at `version`, from a broker of the service URL: `None` if the topic has no schema of
-    /// that version.
-    pub(crate) async fn schema(&self, topic: &str, version: &[u8]) -> Result<Option<proto::Schema>> {
-        self.core.schema(topic, version).await
     }
 
     /// The loop's layout watches, which this API keeps in the loop's client (docs/9-classic-api.md §4).
