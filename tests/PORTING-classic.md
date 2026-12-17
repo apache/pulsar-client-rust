@@ -21,7 +21,7 @@ under the License.
 
 The classic crate's tests port the scenarios of the Java v4 client's tests, as [`PORTING.md`](PORTING.md) ports the V5
 client's ([9](../docs/9-classic-api.md) §9), and the Go client's where Go has the cleaner test of the same behaviour.
-This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in seven parts, each porting its own rows;
+This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in eight parts, each porting its own rows;
 the rest of Java's v4 tests are mapped with step 5.
 
 The Java tests are those of [apache/pulsar](https://github.com/apache/pulsar) at `v4.0.14` and `v5.0.1`, the Go tests
@@ -65,7 +65,7 @@ some unacknowledged; and it hashes a key sent in base64 without decoding it.
   consumer is told so before the answer. Unit: [`consumer.rs`][p-consumer] `news_of_the_active_consumer_is_passed_on`.
   Simulated cluster: [`world.rs`][tk-world] `a_failover_subscription_feeds_its_active_consumer`;
   [`subscription_types.rs`][tk-types] `the_active_consumer_of_a_partition_goes_by_priority_then_name`. The links' part,
-  passing the frame to a consumer whose subscribe is in flight, comes with part 3's consumer task in core.
+  passing the frame to a consumer whose subscribe is in flight, comes with part 3b, the classic consumer's machine.
 - Java `KeySharedPolicyTest`, 3 tests: 2 covered and 1 Java-only. Unit: [`consumer.rs`][p-consumer]
   `a_key_shared_consumer_by_key_declares_its_policy`, `sticky_ranges_are_checked_as_javas_key_shared_policy`.
   Java-only: `testExclusiveHashRange`: Java's sticky policy keeps the ranges it is given unchecked until the builder
@@ -270,7 +270,12 @@ Where the engine differs from Java:
 - The first subscribe fails at once if the topic is terminated or its name isn't valid, as Go's does. Java's tries again
   until the operation timeout.
 
-## 3. The classic consumer's machine, and one consumer task in core
+## 3a. One consumer task in core
+
+No rows of its own: `apache-pulsar`'s tests pass unchanged, its Queue and Checkpoint consumers running on core's
+consumer task.
+
+## 3b. The classic consumer's machine
 
 Not ported yet.
 

@@ -1570,7 +1570,7 @@ a helper of the command-line client's tests.
 [d-checkpoint-type]: ../crates/apache-pulsar/src/checkpoint.rs
 [d-clients]: ../crates/apache-pulsar/src/tests/clients.rs
 [d-consumer]: ../crates/apache-pulsar/src/consumer_tests.rs
-[d-consumer-task]: ../crates/apache-pulsar/src/consumer/task.rs
+[d-consumer-task]: ../crates/apache-pulsar-core/src/consumer/task.rs
 [d-driver]: ../crates/apache-pulsar/src/tests/driver.rs
 [d-errors]: ../crates/apache-pulsar/src/tests/errors.rs
 [d-generic]: ../crates/apache-pulsar-core/src/schema/generic.rs

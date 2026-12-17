@@ -57,6 +57,7 @@ use std::time::{Duration, Instant};
 
 use crate::backoff::{Backoff, Jitter};
 use crate::consumer::{self, ConsumerOptions, SegmentConsumer};
+use crate::consumer_machine::{self, Machine};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::layout::Layout;
@@ -444,5 +445,77 @@ impl QueueConsumer {
             self.state = State::Closed;
             self.actions.push_back(Action::Closed);
         }
+    }
+}
+
+/// The task that runs a Queue consumer drives it through [`Machine`]: each method is the consumer's own, of the same
+/// name, and an update is a layout ([`QueueConsumer::on_layout`]).
+impl Machine for QueueConsumer {
+    type Update = Rc<Layout>;
+
+    fn is_closed(&self) -> bool {
+        self.is_closed()
+    }
+
+    fn close(&mut self) {
+        self.close();
+    }
+
+    fn on_update(&mut self, layout: Rc<Layout>, now: Instant) {
+        self.on_layout(layout, now);
+    }
+
+    fn subscribe_command(&self, segment: u64, consumer_id: u64) -> Option<BaseCommand> {
+        self.subscribe_command(segment, consumer_id)
+    }
+
+    fn on_subscribed(&mut self, segment: u64, generation: u64, consumer_id: u64) {
+        self.on_subscribed(segment, generation, consumer_id);
+    }
+
+    fn on_subscribe_failed(&mut self, segment: u64, generation: u64, error: RegisterError, now: Instant) {
+        self.on_subscribe_failed(segment, generation, error, now);
+    }
+
+    fn on_message(&mut self, segment: u64, generation: u64, message: &CommandMessage, section: &PayloadSection) {
+        self.on_message(segment, generation, message, section);
+    }
+
+    fn on_reached_end_of_topic(&mut self, segment: u64, generation: u64) {
+        self.on_reached_end_of_topic(segment, generation);
+    }
+
+    fn on_disconnected(&mut self, segment: u64, generation: u64, now: Instant) {
+        self.on_disconnected(segment, generation, now);
+    }
+
+    fn on_closed(&mut self, segment: u64, generation: u64, _now: Instant) {
+        self.on_closed(segment, generation);
+    }
+
+    fn next_message(&mut self) -> Option<ReceivedMessage> {
+        self.next_message()
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.poll_timeout()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        self.handle_timeout(now);
+    }
+
+    fn poll_action(&mut self) -> Option<consumer_machine::Action> {
+        self.poll_action().map(|action| match action {
+            Action::Connect { segment, generation, topic } => {
+                consumer_machine::Action::Connect { segment, generation, topic }
+            }
+            Action::Send { segment, command } => consumer_machine::Action::Send { segment, command },
+            Action::CloseConsumer { segment, generation } => {
+                consumer_machine::Action::CloseConsumer { segment, generation }
+            }
+            Action::Subscribed(result) => consumer_machine::Action::Subscribed(result),
+            Action::Closed => consumer_machine::Action::Closed,
+        })
     }
 }

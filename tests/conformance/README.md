@@ -355,7 +355,7 @@ inside.**
 [d-producer]: ../../crates/apache-pulsar/src/producer_tests.rs
 [d-producer-task]: ../../crates/apache-pulsar/src/producer/task.rs
 [d-consumer]: ../../crates/apache-pulsar/src/consumer_tests.rs
-[d-consumer-task]: ../../crates/apache-pulsar/src/consumer/task.rs
+[d-consumer-task]: ../../crates/apache-pulsar-core/src/consumer/task.rs
 [d-stream]: ../../crates/apache-pulsar/src/stream_tests.rs
 [d-checkpoint]: ../../crates/apache-pulsar/src/checkpoint_tests.rs
 [d-checkpoint-type]: ../../crates/apache-pulsar/src/checkpoint.rs

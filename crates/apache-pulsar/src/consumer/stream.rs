@@ -23,13 +23,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apache_pulsar_core::consumer::writers::{self, Delivered, Writers};
 use apache_pulsar_protocol::consumer::ConsumerOptions;
 use apache_pulsar_protocol::stream_consumer::StreamConsumer as Machine;
 use futures_channel::{mpsc, oneshot};
 use futures_util::Stream;
 
 use super::stream_task::{Request, Task};
-use super::writers::{self, Delivered, Writers};
 use super::{Message, Settings, SubscriptionInitialPosition, consumer_closed, consumer_options, deadline, invalid};
 use crate::client::{LoopSlot, PulsarClient};
 use crate::config::{Blocking, Local, ThreadSafe};
@@ -235,7 +235,7 @@ async fn subscribe_on(
     let watch = client.watches().open(&client, &topic).await?;
     let layout = watch.current();
     let initial: BTreeSet<u64> = layout.segments().map(|segment| segment.id).collect();
-    let writers = Writers::new(client.clone(), writers::wanted(&options));
+    let writers = Writers::new(client.core().clone(), writers::wanted(&options));
     let machine = Machine::new(options, layout.topic().to_string(), name, initial, Instant::now());
     let resolved = Arc::from(machine.topic());
     let (requests, receiver) = mpsc::unbounded();

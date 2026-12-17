@@ -34,6 +34,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use apache_pulsar_core::consumer::task::subscribe_error;
+use apache_pulsar_core::consumer::writers::{Delivered, Writers};
 use apache_pulsar_core::links::consumer::{Link, Links};
 use apache_pulsar_protocol::assignment::AssignmentSession;
 use apache_pulsar_protocol::connection::IdKind;
@@ -50,8 +52,6 @@ use futures_channel::{mpsc, oneshot};
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
-use super::task::subscribe_error;
-use super::writers::{Delivered, Writers};
 use crate::conn::Push;
 use crate::error::Result;
 use crate::local;
