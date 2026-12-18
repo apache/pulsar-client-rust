@@ -449,42 +449,97 @@ queue, of size 0, isn't built.
 
 ## 4b. The other checks against 4.0.14 and 5.0.1
 
-Not ported yet: about 50 scenarios, in a PR of their own as step 2's checks were.
+Done. The checks run in [`tests/integration`][c-integration], beside the Java v4 client of each broker's image, which
+produces and subscribes for them through `ClassicTool.java`. They read what the broker did from a topic's stats and
+internal stats, which they ask the broker's admin REST API for: it answers in milliseconds, where `pulsar-admin`, which
+prints the same, starts a JVM. A 5.0 broker keeps the acks of a batch's messages by default, and a 4.0 broker doesn't:
+the ack checks expect of each what it does, and the one only a broker that keeps them passes is ignored on 4.0.14.
 
-- PLAN.md's: a Java v4 producer feeding Rust consumers of each type, and Java and Rust consumers on one subscription.
-- Subscription types. Java `PersistentTopicE2ETest.testSingleClientMultipleSubscriptions`,
-  `testMultipleClientsMultipleSubscriptions`, `testSubscriptionTypeTransitions`, `testMessageRedelivery`;
-  `PersistentQueueE2ETest.testSimpleConsumerEvents`, `testReplayOnConsumerDisconnect`;
-  `SimpleProducerConsumerTest.testPriorityConsumer`, `testSharedSamePriorityConsumer`.
-- Failover. Java `PersistentFailoverE2ETest.testActiveConsumerFailoverWithDelay`, with the stock one-second delay.
-- `Key_Shared`. Java `KeySharedSubscriptionTest`: sticky ranges, `testConsumerCrash...`, keyless messages, ordering
-  keys, `testHashRangeConflict`, `testWithMessageCompression`, `testCheckConsumersWithSameName`,
-  `testOrderingWhenAddingConsumers`, `testDeliveryOfRemainingMessagesWithoutDeadlock`; `testRemoveFirstConsumer` and
-  `testOrderingAfterReconnects` if they hold without the `unblockStuckSubscriptionEnabled=true` Java's class sets
-  (stock: off). Go `TestConsumerKeyShared`, `TestConsumerKeySharedWithOrderingKey` (with many keys: the stock brokers
-  hash consistently), `TestKeyBasedBatchProducerConsumerKeyShared` and its ordering twin (the Java producer batches by
-  key), `TestConsumerKeySharedWithDelayedMessages`.
-- Acks. On 5.0.1 only, whose broker acknowledges batch indexes: Java `BatchMessageIndexAckTest` (2),
-  `ConsumerAcknowledgmentGroupSizeTest.testFlushAtMaxGroupSize`, `NegativeAcksTest.testNegativeAcksWithBatch`; Go
-  `TestBatchIndexAck`. On 4.0.14 only, whose broker doesn't: Java `BatchMessageIndexAckDisableTest` (2). On each, with
-  its broker's sets: Go `TestAckIDList`. On both: Java `ConsumerDedupPermitsUpdateTest.testConsumerDedup`,
-  `SimpleProducerConsumerTest.testBackoffAndReconnect`,
-  `ConsumerRedeliveryTest.testMessageRedeliveryAfterUnloadedWithEarliestPosition`.
-- Negative acks and the ack timeout. Java `NegativeAcksTest.testNegativeAcks` (its non-partitioned variants),
-  `testNegativeAcksWithBatchAckEnabled`; `ExposeMessageRedeliveryCountTest.testRedeliveryCount`,
-  `testRedeliveryCountWhenConsumerDisconnected`; `ConsumerRedeliveryTest.testUnAckMessageRedeliveryWithReceiveAsync`;
-  `MessageRedeliveryTest.testDoNotRedeliveryMarkDeleteMessages`.
-- Seek. Java `SubscriptionSeekTest.testSeekForBatch`,
-  `testShouldCloseAllConsumersForMultipleConsumerDispatcherWhenSeek`,
-  `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`, `testSeekBoundaryDropDoesNotLeakPermit`.
-  Step 4's, with the reader's inclusive start: `testSeekForBatchMessageAndSpecifiedBatchIndex`,
-  `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos`.
-- Unsubscribe. Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe`.
-- Basics and flow. Java `SimpleProducerConsumerTest.testConsumerSubscriptionInitialize`,
-  `PersistentTopicE2ETest.testConsumerFlowControl`, `ConsumerRedeliveryTest.testConsumerWithPermitReceiveBatchMessages`.
-- Read compacted. A consumer that reads compacted gets every message before the topic is compacted, and the last of
-  each key after `pulsar-admin topics compact`: Java `CompactionTest.testReadCompactedBeforeCompaction`,
-  `testCompaction` (by name).
+- PLAN.md's, in `subscriptions.rs`: a Java v4 producer feeding Rust consumers of each type, with Go
+  `TestKeyBasedBatchProducerConsumerKeyShared` (covered), since the Java producer batches by key:
+  `rust_consumers_of_each_type_read_a_java_producer`. Java and Rust consumers on one subscription:
+  `java_and_rust_consumers_share_a_subscription`.
+- Subscription types, in `subscriptions.rs`, all covered.
+  - Java `PersistentTopicE2ETest.testSingleClientMultipleSubscriptions` and `testMultipleClientsMultipleSubscriptions`:
+    `a_second_exclusive_consumer_is_refused`. `testSubscriptionTypeTransitions`:
+    `a_subscription_changes_type_once_its_consumers_are_gone`. `testMessageRedelivery`:
+    `unacknowledged_messages_come_again_when_asked`.
+  - Java `PersistentQueueE2ETest.testSimpleConsumerEvents`: `shared_consumers_drain_a_backlog_between_them`.
+    `testReplayOnConsumerDisconnect`: `a_shared_consumer_that_goes_leaves_its_messages_to_the_other`.
+  - Java `SimpleProducerConsumerTest.testPriorityConsumer`: `a_lower_priority_consumer_waits_while_others_have_room`.
+    `testSharedSamePriorityConsumer`, with the limit of unacknowledged messages a namespace's policy, where Java sets
+    the broker's: `a_consumer_holding_too_many_unacknowledged_messages_gets_no_more`.
+- Failover. Java `PersistentFailoverE2ETest.testActiveConsumerFailoverWithDelay` (covered), with the stock delay of a
+  second: `failover_waits_a_second_then_gives_one_consumer_everything`.
+- `Key_Shared`, in `key_shared.rs`, all covered. The stock brokers place each auto-split consumer at 100 points of a
+  ring, from its name, so the tests name their consumers, and read the ranges each got from the topic's stats.
+  - Java `KeySharedSubscriptionTest`: the sticky ranges, by key, by ordering key and without a key
+    (`sticky_ranges_take_the_keys_whose_hash_they_hold`); `testHashRangeConflict`
+    (`a_sticky_range_that_overlaps_another_is_refused`);
+    `testConsumerCrashSendAndReceiveWithHashRangeAutoSplitStickyKeyConsumerSelector`, with Go `TestConsumerKeyShared`,
+    on a persistent topic and a non-persistent one (`auto_split_shares_the_keys_and_hands_them_over`); keyless
+    messages (`auto_split_shares_messages_without_a_key`); `testWithMessageCompression`
+    (`a_key_shared_consumer_reads_compressed_batches`); `testCheckConsumersWithSameName`
+    (`consumers_may_share_a_name`); `testOrderingWhenAddingConsumers` and `testRemoveFirstConsumer`
+    (`a_consumer_that_joins_waits_for_the_keys_it_takes`); `testDeliveryOfRemainingMessagesWithoutDeadlock`, without
+    its race (`a_consumer_that_comes_back_waits_for_its_keys`).
+  - Ordering keys: Java `testOrderingKeyWithHashRangeAutoSplitStickyKeyConsumerSelector`, Go
+    `TestConsumerKeySharedWithOrderingKey`, and the ordering keys of Go
+    `TestOrderingOfKeyBasedBatchProducerConsumerKeyShared`. `auto_split_goes_by_the_ordering_key`.
+  - Go `TestConsumerKeySharedWithDelayedMessages`, the messages delayed five seconds where Go's wait three, so that
+    the broker's count of those it holds is read in time: `delayed_messages_come_at_their_time`.
+- Acks, in `acks.rs`, all covered.
+  - Java `BatchMessageIndexAckTest.testBatchMessageIndexAckForSharedSubscription`, on 5.0.1:
+    `acks_within_a_batch_keep_its_messages_from_coming_again`.
+  - Java `BatchMessageIndexAckTest.testBatchMessageIndexAckForExclusiveSubscription` on 5.0.1, and
+    `BatchMessageIndexAckDisableTest.testBatchMessageIndexAckForExclusiveSubscription` on 4.0.14:
+    `a_cumulative_ack_within_a_batch_holds_where_the_broker_keeps_it`.
+  - Java `BatchMessageIndexAckDisableTest.testBatchMessageIndexAckForSharedSubscription`, on both, which deliver the
+    rest of the batch differently: `the_ack_timeout_brings_a_batch_again_less_what_the_broker_kept`.
+  - Java `ConsumerAcknowledgmentGroupSizeTest.testFlushAtMaxGroupSize`, with the broker's count of the messages not
+    acknowledged for Java's ack receipts, which shows the acks of a batch's messages on 5.0.1 only:
+    `acks_go_out_once_a_group_is_full`.
+  - Go `TestBatchIndexAck`, on each line with its broker's sets:
+    `batch_acks_outlive_the_consumer_where_the_broker_keeps_them`. Go `TestAckIDList`, with batch-index acks on and
+    off: `a_list_of_acks_holds_where_the_broker_keeps_them`.
+  - Java `ConsumerDedupPermitsUpdateTest.testConsumerDedup`, without the consumer of no queue: the held acks go out
+    before the consumer asks for messages again, so the broker delivers none again, and the consumer's dropping of
+    duplicates isn't reached. `held_acks_go_out_before_the_consumer_asks_for_more`.
+- Negative acks, the ack timeout and redeliveries, in `redelivery.rs`, all covered.
+  - Java `NegativeAcksTest.testNegativeAcks`, its rows on a topic that isn't partitioned, with the broker's count of
+    the messages delivered for Java's look at its ack-timeout tracker:
+    `negatively_acknowledged_messages_come_again_once`. `testNegativeAcksWithBatch`, on both lines, as it sends no
+    ack: `a_batch_comes_again_at_its_first_negative_ack_delay`. `testNegativeAcksWithBatchAckEnabled`:
+    `negatively_acknowledged_batches_come_again`.
+  - Java `ExposeMessageRedeliveryCountTest.testRedeliveryCount`: `the_redelivery_count_grows_with_each_ack_timeout`.
+    `testRedeliveryCountWhenConsumerDisconnected`: `messages_left_by_a_consumer_that_goes_come_again_uncounted`.
+  - Java `ConsumerRedeliveryTest.testUnAckMessageRedeliveryWithReceiveAsync`:
+    `receives_waiting_get_the_messages_and_the_ack_timeout_again`.
+    `testMessageRedeliveryAfterUnloadedWithEarliestPosition`:
+    `an_unloaded_topic_delivers_what_wasnt_acknowledged_again`.
+  - Java `MessageRedeliveryTest.testDoNotRedeliveryMarkDeleteMessages`, with the broker's count of the messages
+    delivered, since `pulsar-admin` takes too long for Java's check:
+    `the_ack_timeout_brings_back_no_message_the_backlog_dropped`.
+  - Not ported: Java `SimpleProducerConsumerTest.testBackoffAndReconnect`, which restarts the broker that every check
+    shares. Unloading the topic covers the consumer's subscribing again.
+- Seek, in `seek.rs`, all covered. Java `SubscriptionSeekTest.testSeekForBatch`, after the message, as the classic
+  consumer starts without `startMessageIdInclusive`: `a_seek_into_a_batch_resumes_after_the_message`.
+  `testShouldCloseAllConsumersForMultipleConsumerDispatcherWhenSeek`, on Shared and `Key_Shared`:
+  `a_seek_reconnects_every_consumer_of_a_shared_subscription`.
+  `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`, from either consumer:
+  `a_seek_on_failover_reconnects_only_the_active_consumer`. `testSeekBoundaryDropDoesNotLeakPermit`, and within a
+  batch: `a_seek_leaves_room_for_the_message_after`. Step 4's, with the reader's inclusive start:
+  `testSeekForBatchMessageAndSpecifiedBatchIndex`, `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos`.
+- Unsubscribe. Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe` (covered), without the forced
+  unsubscribe: `only_the_last_shared_consumer_may_unsubscribe`.
+- Basics and flow, all covered. Java `SimpleProducerConsumerTest.testConsumerSubscriptionInitialize`:
+  `a_new_subscription_starts_at_its_initial_position`. `PersistentTopicE2ETest.testConsumerFlowControl`:
+  `the_consumer_asks_for_more_as_it_takes_messages`.
+  `ConsumerRedeliveryTest.testConsumerWithPermitReceiveBatchMessages`:
+  `a_consumer_gets_whole_batches_whatever_it_asked_for`.
+- Read compacted, in `compaction.rs`, covered. Java `CompactionTest.testCompaction`, with keys that repeat in turn for
+  Java's random ones: `a_compacted_read_gets_the_last_message_of_each_key`. `testReadCompactedBeforeCompaction`:
+  `a_compacted_read_gets_every_message_before_compaction`.
 
 ## 5. Partitioned topics
 
@@ -516,10 +571,10 @@ Not ported yet.
 
 New tests, in the part named:
 
-- `allowOutOfOrderDelivery` as an application sees it (4b).
+- `allowOutOfOrderDelivery` as an application sees it (4b): `out_of_order_delivery_hands_a_key_over_at_once`.
 - The ack timeout on a partitioned Failover subscription (5).
-- Seek on `Key_Shared` (4b).
-- Subscription properties as the broker keeps them (4b).
+- Seek on `Key_Shared` (4b): `a_seek_delivers_each_key_in_order_again`.
+- Subscription properties as the broker keeps them (4b): `a_subscription_keeps_the_properties_it_was_created_with`.
 - Each partition's queue, `min(queue, 50000 / partitions)` (5).
 
 ## Not ported
@@ -539,7 +594,8 @@ New tests, in the part named:
   and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
   precision (question 2).
 - **Not built.** What question 2 leaves out. Pause and resume: Java `ConsumerBuilderImplTest.testStartPaused`,
-  `SimpleProducerConsumerTest.testPauseAndResume` and its unloading twin, `MultiTopicsConsumerPauseTest`. Forced
+  `SimpleProducerConsumerTest.testPauseAndResume` and its unloading twin, `MultiTopicsConsumerPauseTest`,
+  `KeySharedSubscriptionTest.testOrderingAfterReconnects`. Forced
   unsubscribe: `testUnsubscribeForce`. Non-durable subscriptions:
   `NonDurableSubscriptionTest.testNonDurableSubscription`, `ConsumerBuilderImplTest.testConsumerMode`, Go
   `TestConsumerNonDurable`. The end of a topic: `TopicTerminationTest`'s `testSimpleTerminationConsumer`,

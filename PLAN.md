@@ -326,8 +326,8 @@ subscription. Failover moves the active consumer when it closes. Seek works by i
 In progress, in eight parts: Failover and `Key_Shared` by key, in the engine; acks and redelivery, then seek,
 unsubscribe and permits, in the engine, in two; one consumer task in core, then the classic consumer's machine, in two;
 the classic crate's consumer on a topic that isn't partitioned, and its checks against real brokers, in two; and
-partitioned topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first six are
-in.
+partitioned topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first seven
+are in.
 `SegmentConsumer` subscribes Failover, and passes on what the broker says of the active consumer for its current
 subscription; it subscribes `Key_Shared` by key, auto-split, Java's default, or with sticky ranges, checked as Java's
 `KeySharedPolicy` checks them, beside the Stream consumer's entry buckets. The simulated broker picks Failover's active
@@ -350,7 +350,10 @@ the active consumer to a listener; its links close a subscribe that times out, a
 consumer runs `ClassicConsumer` on a topic that isn't partitioned, in the three APIs, with Java v4's builder and
 defaults, batch-index acks on and read-compacted subscriptions. Its first checks against 4.0.14 and 5.0.1 run what the
 simulated broker models: Failover's pick and handover, each key on one consumer, the ack timeout on Exclusive, a batch
-acknowledged over two ack groups, and seeks by id and by time.
+acknowledged over two ack groups, and seeks by id and by time. Its other checks there port Java's and Go's tests of
+each subscription type, Failover's delay, `Key_Shared`, acks, negative acks and the ack timeout, seeks, unsubscribes,
+permits and compacted reads, with the Java v4 client of each broker's image producing and subscribing beside it. A 5.0
+broker keeps the acks of a batch's messages and a 4.0 broker doesn't: the checks expect of each what it does.
 
 ### 4. Several topics, and the reader
 

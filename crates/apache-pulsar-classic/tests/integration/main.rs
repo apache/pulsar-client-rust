@@ -19,14 +19,21 @@
 //! the broker's image: what the Rust producer stores, the Java consumer reads; keys go to the partitions the Java
 //! producer sends them to; and message ids pass between the two as bytes (docs/9-classic-api.md §9). And the broker
 //! treats the Rust consumer as the simulated broker of `apache-pulsar-testkit`, which the crate's own tests run
-//! against, does: Failover's pick, `Key_Shared`'s keys, the redeliveries, the batch acks and the seeks. CI runs them
-//! against a broker of each supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
+//! against, does: Failover's pick, `Key_Shared`'s keys, the redeliveries, the batch acks and the seeks. The modules
+//! port Java's and Go's consumer tests by area (tests/PORTING-classic.md §4b). CI runs them against a broker of each
+//! supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
 //!
 //! `cargo test` skips this target; run it with `cargo test -p apache-pulsar-classic --test integration`. The broker
 //! starts before the first test, serves them all, and is removed when the run ends. On a failure, the last lines of
 //! its log are printed.
 
+mod acks;
+mod compaction;
 mod env;
+mod key_shared;
+mod redelivery;
+mod seek;
+mod subscriptions;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -44,7 +51,7 @@ use apache_pulsar_testkit::server::WorldServer;
 use env::{Env, Read};
 use futures::executor::block_on;
 use futures::future::join_all;
-use libtest_mimic::{Arguments, Trial};
+use libtest_mimic::{Arguments, Completion, Trial};
 
 /// A test's name, and the test.
 type Test = (&'static str, fn(&Env));
@@ -67,14 +74,28 @@ fn main() {
     let args = Arguments::from_args();
     // Listing the tests needs no environment.
     let env = (!args.list).then(|| Arc::new(Env::start()));
-    let trials = TESTS.iter().map(|&(name, test)| {
+    let modules =
+        [subscriptions::TESTS, key_shared::TESTS, seek::TESTS, acks::TESTS, redelivery::TESTS, compaction::TESTS];
+    let tests = TESTS.iter().chain(modules.into_iter().flatten()).map(|&(name, test)| {
         let env = env.clone();
         Trial::test(name, move || {
             test(env.as_deref().expect("the environment is started unless listing"));
             Ok(())
         })
     });
-    let conclusion = libtest_mimic::run(&args, trials.collect());
+    // Ignored on a broker that doesn't keep the acks of a batch's messages, as 4.0's doesn't by default.
+    let with_batch_acks = acks::ON_BROKERS_KEEPING_BATCH_ACKS.iter().map(|&(name, test)| {
+        let env = env.clone();
+        Trial::ignorable_test(name, move || {
+            let env = env.as_deref().expect("the environment is started unless listing");
+            if !env.acks_batch_indexes() {
+                return Ok(Completion::ignored_with("the broker doesn't keep the acks of a batch's messages"));
+            }
+            test(env);
+            Ok(Completion::Completed)
+        })
+    });
+    let conclusion = libtest_mimic::run(&args, tests.chain(with_batch_acks).collect());
     if conclusion.has_failed()
         && let Some(env) = &env
     {
@@ -119,6 +140,24 @@ fn partition_in(text: &str) -> i32 {
 /// The index in its batch of a message, from its id's text.
 fn batch_index(id: &MessageId) -> Option<i32> {
     id.to_string().split(':').nth(3).map(|index| index.parse().unwrap())
+}
+
+/// The ledger and the entry of a message, as `ledger:entry`, as the broker's internal stats write a position.
+fn entry(id: &MessageId) -> String {
+    let text = id.to_string();
+    let mut fields = text.split(':');
+    format!("{}:{}", fields.next().unwrap(), fields.next().unwrap())
+}
+
+/// Sends `values` to `topic` as one batch, of two messages at least, and returns their ids.
+async fn send_batch(client: &PulsarClient, topic: &str, values: &[String]) -> Vec<MessageId> {
+    let producer = client.new_producer(Schema::string()).topic(topic).batching_max_messages(values.len());
+    let producer = producer.batching_max_publish_delay(Duration::from_secs(3600)).create().await.unwrap();
+    let ids = join_all(values.iter().map(|value| producer.send(value.clone()))).await;
+    let ids: Vec<MessageId> = ids.into_iter().map(Result::unwrap).collect();
+    let one = ids.iter().all(|id| batch_index(id).is_some() && entry(id) == entry(&ids[0]));
+    assert!(one, "not one batch: {ids:?}");
+    ids
 }
 
 /// The partition a message was read from, from its topic's name: -1 for a topic that isn't partitioned.
@@ -363,6 +402,12 @@ fn numbered(range: Range<usize>) -> Vec<String> {
     range.map(|i| format!("my-message-{i}")).collect()
 }
 
+/// The `i` of a message `my-message-i`, as [`numbered`] names them, or `java-i`, as [`Env::produce`] does.
+fn index(value: &str) -> usize {
+    let i = value.strip_prefix("my-message-").or_else(|| value.strip_prefix("java-"));
+    i.and_then(|i| i.parse().ok()).unwrap_or_else(|| panic!("not a numbered message: {value}"))
+}
+
 /// Sends `values`, one after the other, and returns their ids.
 async fn send_each(producer: &Producer<String>, values: &[String]) -> Vec<MessageId> {
     let mut ids = Vec::new();
@@ -420,6 +465,26 @@ fn backlog(env: &Env, topic: &str) -> u64 {
 /// Waits for the acks to reach the broker, until [`SUBSCRIPTION`] of `topic` has `expected` entries to acknowledge.
 fn wait_for_backlog(env: &Env, topic: &str, expected: u64) {
     wait_for(&format!("the backlog of {topic}"), || backlog(env, topic), |backlog| *backlog == expected);
+}
+
+/// The stats of each consumer of [`SUBSCRIPTION`] of `topic`, from [`Env::stats`], by the consumer's name.
+fn consumer_stats(env: &Env, topic: &str) -> BTreeMap<String, serde_json::Value> {
+    let stats = env.stats(topic);
+    let consumers = stats["subscriptions"][SUBSCRIPTION]["consumers"].as_array().cloned().unwrap_or_default();
+    let named =
+        consumers.into_iter().map(|consumer| (consumer["consumerName"].as_str().unwrap().to_string(), consumer));
+    named.collect()
+}
+
+/// A number of the stats of consumer `name` of [`SUBSCRIPTION`] of `topic`, as `unackedMessages`: none while the broker
+/// doesn't list the consumer.
+fn consumer_stat(env: &Env, topic: &str, name: &str, stat: &str) -> Option<i64> {
+    consumer_stats(env, topic).get(name).and_then(|stats| stats[stat].as_i64())
+}
+
+/// The consumers of [`SUBSCRIPTION`] of `topic`, as the broker counts them.
+fn consumer_count(env: &Env, topic: &str) -> usize {
+    env.stats(topic)["subscriptions"][SUBSCRIPTION]["consumers"].as_array().map_or(0, Vec::len)
 }
 
 /// What a consumer's listener heard: whether it became the active consumer, and of which partition, each time.
@@ -521,6 +586,21 @@ fn failover_hands_over_as_the_simulated_broker_does(env: &Env) {
                 first.acknowledge(message.id()).await.unwrap();
             }
         }
+        // A broker that hands over while it still writes to the consumer that goes can start its next read, for the
+        // new one, before the delayed rewind, from past the end, and wait there for a message that doesn't come.
+        // Neither 4.0.14 nor 5.0.1 has apache/pulsar#27093, which fixes that: the consumer goes once the broker has
+        // written everything and waits for more.
+        let position = |value: &serde_json::Value| {
+            let (ledger, entry) = value.as_str().unwrap().split_once(':').unwrap();
+            (ledger.parse::<i64>().unwrap(), entry.parse::<i64>().unwrap())
+        };
+        let written = || {
+            let stats = env.internal_stats(&topic);
+            let cursor = &stats["cursors"][SUBSCRIPTION];
+            cursor["waitingReadOp"] == true
+                && position(&cursor["readPosition"]) > position(&stats["lastConfirmedEntry"])
+        };
+        wait_for("the broker done writing to the first consumer", written, |written| *written);
         first.close().await.unwrap();
         wait_for("the second consumer's news", || second_events.last(), |last| *last == Some((true, -1)));
         assert_eq!(first_events.take(), []);
