@@ -1743,6 +1743,16 @@ fn a_key_shared_consumer_declares_the_segments_buckets() {
     assert_eq!((command.subscribe.subType, command.subscribe.keySharedMeta.is_set()), (SubType::Exclusive, false));
 }
 
+/// A consumer that reads the topic as compaction left it says so as it subscribes; the others say nothing, as before.
+#[test]
+fn a_consumer_that_reads_compacted_says_so_as_it_subscribes() {
+    let read_compacted = |read_compacted| {
+        let options = ConsumerOptions { read_compacted, ..exclusive() };
+        Test::new(options).consumer.subscribe_command(7).subscribe.read_compacted
+    };
+    assert_eq!((read_compacted(true), read_compacted(false)), (Some(true), None));
+}
+
 /// A `Key_Shared` consumer by key declares its policy as Java v4 does: auto-split, the default, or sticky with its
 /// ranges, each saying whether out-of-order delivery is allowed.
 #[test]

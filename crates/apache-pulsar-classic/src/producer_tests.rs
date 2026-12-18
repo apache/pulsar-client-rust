@@ -48,11 +48,11 @@ fn world() -> World {
     world
 }
 
-fn run<F: Future>(f: F) -> F::Output {
+pub(crate) fn run<F: Future>(f: F) -> F::Output {
     compio::runtime::Runtime::new().unwrap().block_on(f)
 }
 
-async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+pub(crate) async fn wait_until(what: &str, condition: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(std::time::Instant::now() < deadline, "timed out waiting until {what}");
@@ -60,7 +60,7 @@ async fn wait_until(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
-async fn local_client(server: &WorldServer) -> local::PulsarClient {
+pub(crate) async fn local_client(server: &WorldServer) -> local::PulsarClient {
     local::PulsarClient::builder()
         .service_url(server.url())
         .operation_timeout(Duration::from_secs(5))
@@ -92,7 +92,7 @@ impl MessageRouter for ByRegion {
 
 /// Runs `test` on a thread of its own, while this thread's runtime serves `server`'s world, for the APIs that block
 /// or run their own loops.
-fn on_another_thread<R: Send>(rt: &compio::runtime::Runtime, test: impl FnOnce() -> R + Send) -> R {
+pub(crate) fn on_another_thread<R: Send>(rt: &compio::runtime::Runtime, test: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|scope| {
         let handle = scope.spawn(test);
         rt.block_on(async {
@@ -250,7 +250,7 @@ fn create_refuses_what_it_cant_produce_to() {
             }
             builder.create()
         };
-        for topic in [None, Some("topic://acme/sales/orders")] {
+        for topic in [None, Some(" "), Some("topic://acme/sales/orders")] {
             assert_eq!(create(topic).await.unwrap_err().kind(), ErrorKind::InvalidConfiguration, "{topic:?}");
         }
         // Routing settings that Java's builder refuses.

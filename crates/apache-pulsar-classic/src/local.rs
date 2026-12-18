@@ -33,6 +33,10 @@ pub type Producer<T> = crate::Producer<T, Local>;
 pub type ProducerBuilder<T> = crate::ProducerBuilder<T, Local>;
 /// A message being built: [`Producer::new_message`].
 pub type MessageBuilder<'a, T> = crate::MessageBuilder<'a, T, Local>;
+/// A consumer on this loop. See [`crate::Consumer`].
+pub type Consumer<T> = crate::Consumer<T, Local>;
+/// Builds a consumer on this loop: [`PulsarClient::new_consumer`].
+pub type ConsumerBuilder<T> = crate::ConsumerBuilder<T, Local>;
 
 /// The client of one event loop. Cheap to clone; clones are the same client.
 #[derive(Clone)]
@@ -61,8 +65,13 @@ impl PulsarClient {
         crate::ProducerBuilder::new_local(self.clone(), schema)
     }
 
-    /// Closes the producers, then every connection. Later operations fail with [`ErrorKind::AlreadyClosed`]. Can be
-    /// called again. Doesn't fail.
+    /// A consumer that decodes values with `schema`, on this loop. See [`crate::ConsumerBuilder`].
+    pub fn new_consumer<T: 'static>(&self, schema: Schema<T>) -> ConsumerBuilder<T> {
+        crate::ConsumerBuilder::new_local(self.clone(), schema)
+    }
+
+    /// Closes the producers and the consumers, then every connection. Later operations fail with
+    /// [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
         self.core.close().await
     }
@@ -70,7 +79,7 @@ impl PulsarClient {
 
 impl ClientBuilder<Local> {
     /// Creates the client. Must be called inside a compio runtime, which the client's tasks then run on. It connects
-    /// to no broker yet: the first producer does.
+    /// to no broker yet: the first producer or consumer does.
     ///
     /// # Errors
     ///

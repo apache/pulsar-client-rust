@@ -46,8 +46,8 @@ pub struct ProducerBuilder<T, Api = ThreadSafe> {
     _api: PhantomData<Api>,
 }
 
-/// The client a builder creates its producer with.
-enum ApiClient {
+/// The client a builder creates its producer or its consumer with.
+pub(crate) enum ApiClient {
     ThreadSafe(PulsarClient),
     Local(local::PulsarClient),
 }
@@ -620,8 +620,9 @@ impl<T: 'static, Api> MessageBuilder<'_, T, Api> {
 }
 
 /// The canonical form of a topic name, as Java's `TopicName.get` gives it: a short name is a `persistent://` topic in
-/// `public/default`, or in the namespace given.
-fn normalize_topic(topic: Option<&str>) -> Result<String> {
+/// `public/default`, or in the namespace given. A blank name is none, as Java's builders take it.
+pub(crate) fn normalize_topic(topic: Option<&str>) -> Result<String> {
+    let topic = topic.filter(|topic| !topic.trim().is_empty());
     let topic = topic.ok_or_else(|| invalid("a topic is required".into()))?;
     if let Some((domain, rest)) = topic.split_once("://") {
         return match domain {
@@ -641,11 +642,11 @@ fn normalize_topic(topic: Option<&str>) -> Result<String> {
     }
 }
 
-fn invalid(message: String) -> Error {
+pub(crate) fn invalid(message: String) -> Error {
     Error::new(ErrorKind::InvalidConfiguration, message)
 }
 
-fn millis(time: SystemTime) -> u64 {
+pub(crate) fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 

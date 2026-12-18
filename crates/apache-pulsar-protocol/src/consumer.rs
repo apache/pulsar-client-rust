@@ -115,6 +115,9 @@ pub struct ConsumerOptions {
     pub consumer_name: Option<String>,
     /// Where a new subscription starts.
     pub initial_position: InitialPosition,
+    /// Whether the subscription reads the topic as compaction left it: the last message of each key, up to where
+    /// compaction got, then every message. The broker allows it only on Exclusive and Failover subscriptions.
+    pub read_compacted: bool,
     /// How many messages the broker may push ahead of the application.
     pub receiver_queue_size: u32,
     /// How long acks wait to go out together.
@@ -217,6 +220,7 @@ impl Default for ConsumerOptions {
             sub_type: SubType::Shared,
             consumer_name: None,
             initial_position: InitialPosition::Latest,
+            read_compacted: false,
             receiver_queue_size: 1000,
             ack_group_time: Duration::from_millis(100),
             max_ack_group_size: 1000,
@@ -491,6 +495,7 @@ impl SegmentConsumer {
             metadata: key_values(&self.options.properties),
             schema: self.options.schema.clone().into(),
             initialPosition: Some(self.options.initial_position),
+            read_compacted: self.options.read_compacted.then_some(true),
             subscription_properties: key_values(&self.options.subscription_properties),
             keySharedMeta: (self.options.sub_type == SubType::Key_Shared).then(|| self.key_shared_meta()).into(),
             // A reader's subscription lasts as long as its consumer, and starts after its position.

@@ -156,8 +156,9 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 - **`Key_Shared`:** auto-split hash ranges, Java's default, or sticky ranges the application gives, checked as Java's
   `KeySharedPolicy` checks them. The engine subscribes `Key_Shared` by key for the classic consumer, and with
   entry-bucket dispatch for the V5 Stream consumer ([5](5-segment-engine.md) §3).
-- **Acks:** the engine's individual, cumulative and batch-index acks, grouped ([5](5-segment-engine.md) §3).
-  Batch-index acks can be turned off, as in Java. Either way a batch is acknowledged whole once all its messages are.
+- **Acks:** the engine's individual, cumulative and batch-index acks, grouped ([5](5-segment-engine.md) §3), of one
+  message or of a list. Batch-index acks are on by default, as in Java's client from 4.1, and can be turned off. Either
+  way a batch is acknowledged whole once all its messages are.
 - **Redelivery:** the engine's negative acks; the ack timeout, off by default as in Java; and everything not
   acknowledged on request, Java's `redeliverUnacknowledgedMessages()`. On Exclusive and Failover each brings everything
   back, in order ([5](5-segment-engine.md) §3). Redelivery backoff comes later ([5](5-segment-engine.md) §6,
@@ -167,6 +168,8 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   timeout at most, and while one is under way another fails ([5](5-segment-engine.md) §3).
 - **Unsubscribe:** it removes the subscription and closes the consumer. The broker lets only the subscription's last
   consumer do it.
+- **Read compacted:** the consumer reads a compacted topic's compacted view, as Java's `readCompacted` does: on a
+  persistent topic, with an Exclusive or Failover subscription.
 - **Subscribing again** as Java's `ConsumerImpl` does. `subscribe` completes once the broker takes the consumer, and
   fails if the broker refuses it, or if it keeps failing with errors worth retrying past the operation timeout. After
   that, the consumer subscribes again whenever its connection goes, after a backoff, and keeps trying through the
@@ -176,6 +179,9 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   another ([5](5-segment-engine.md) §1).
 - **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, with one receive
   queue. Partitions added later are subscribed, on the same one-minute check as the producer's.
+- **Not built:** Java's consumer without a receiver queue, of size 0, pause and resume, forced unsubscribe,
+  non-durable subscriptions and `hasReachedEndOfTopic`. `startMessageIdInclusive` and `getLastMessageId` come with the
+  reader (§6.4).
 
 ### 6.3 Several topics
 
