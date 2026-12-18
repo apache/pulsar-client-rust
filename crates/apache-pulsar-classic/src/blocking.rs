@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The blocking API: the thread-safe client and its producers, for code without an async runtime
+//! The blocking API: the thread-safe client, its producers and its consumers, for code without an async runtime
 //! (docs/7-api.md §1).
 //!
 //! Each call blocks the calling thread until its operation completes. Don't call them from inside an event loop
@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime};
 use futures_executor::block_on;
 
 use crate::config::{Blocking, ClientBuilder};
-use crate::{MessageId, Result, Schema};
+use crate::{Message, MessageId, Result, Schema};
 
 /// A blocking Pulsar client. `Send + Sync`, and cheap to clone.
 #[derive(Clone, Debug)]
@@ -44,7 +44,12 @@ impl PulsarClient {
         crate::ProducerBuilder::new_blocking(self.inner.clone(), schema)
     }
 
-    /// Closes the client, its producers first. Can be called again.
+    /// A consumer that decodes values with `schema`. See [`crate::ConsumerBuilder`].
+    pub fn new_consumer<T: 'static>(&self, schema: Schema<T>) -> crate::ConsumerBuilder<T, Blocking> {
+        crate::ConsumerBuilder::new_blocking(self.inner.clone(), schema)
+    }
+
+    /// Closes the client, its producers and its consumers first. Can be called again.
     pub fn close(&self) -> Result<()> {
         block_on(self.inner.close())
     }
@@ -169,5 +174,95 @@ impl<T: 'static> MessageBuilder<'_, T> {
     /// [`Producer::send`].
     pub fn send(self) -> Result<MessageId> {
         block_on(self.inner.send_and_flush())
+    }
+}
+
+/// A blocking consumer. `Send + Sync`, and cheap to clone. See [`crate::Consumer`].
+pub struct Consumer<T> {
+    inner: crate::Consumer<T>,
+}
+
+impl<T> Clone for Consumer<T> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl<T> std::fmt::Debug for Consumer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl<T: 'static> Consumer<T> {
+    pub(crate) fn new(inner: crate::Consumer<T>) -> Self {
+        Self { inner }
+    }
+
+    pub fn topic(&self) -> &str {
+        self.inner.topic()
+    }
+
+    pub fn subscription(&self) -> &str {
+        self.inner.subscription()
+    }
+
+    pub fn consumer_name(&self) -> &str {
+        self.inner.consumer_name()
+    }
+
+    /// Blocks until the next message. See [`crate::Consumer::receive`].
+    pub fn receive(&self) -> Result<Message<T>> {
+        block_on(self.inner.receive())
+    }
+
+    /// Blocks until the next message, or `timeout`. See [`crate::Consumer::receive_timeout`].
+    pub fn receive_timeout(&self, timeout: Duration) -> Result<Option<Message<T>>> {
+        block_on(self.inner.receive_timeout(timeout))
+    }
+
+    /// See [`crate::Consumer::acknowledge`].
+    pub fn acknowledge(&self, id: &MessageId) -> Result<()> {
+        block_on(self.inner.acknowledge(id))
+    }
+
+    /// See [`crate::Consumer::acknowledge_list`].
+    pub fn acknowledge_list(&self, ids: &[MessageId]) -> Result<()> {
+        block_on(self.inner.acknowledge_list(ids))
+    }
+
+    /// See [`crate::Consumer::acknowledge_cumulative`].
+    pub fn acknowledge_cumulative(&self, id: &MessageId) -> Result<()> {
+        block_on(self.inner.acknowledge_cumulative(id))
+    }
+
+    /// See [`crate::Consumer::negative_acknowledge`].
+    pub fn negative_acknowledge(&self, id: &MessageId) -> Result<()> {
+        self.inner.negative_acknowledge(id)
+    }
+
+    /// See [`crate::Consumer::redeliver_unacknowledged_messages`].
+    pub fn redeliver_unacknowledged_messages(&self) -> Result<()> {
+        self.inner.redeliver_unacknowledged_messages()
+    }
+
+    /// Blocks until the subscription moved. See [`crate::Consumer::seek`].
+    pub fn seek(&self, id: &MessageId) -> Result<()> {
+        block_on(self.inner.seek(id))
+    }
+
+    /// Blocks until the subscription moved. See [`crate::Consumer::seek_by_time`].
+    pub fn seek_by_time(&self, time: SystemTime) -> Result<()> {
+        block_on(self.inner.seek_by_time(time))
+    }
+
+    /// Blocks until the subscription is removed. See [`crate::Consumer::unsubscribe`].
+    pub fn unsubscribe(&self) -> Result<()> {
+        block_on(self.inner.unsubscribe())
+    }
+
+    /// See [`crate::Consumer::close`].
+    pub fn close(&self) -> Result<()> {
+        block_on(self.inner.close())
     }
 }

@@ -24,6 +24,7 @@ use apache_pulsar_core::client::{Client, LoopStarter};
 #[cfg(doc)]
 use crate::ErrorKind;
 use crate::config::{ClientBuilder, ThreadSafe};
+use crate::consumer::ConsumerBuilder;
 use crate::producer::ProducerBuilder;
 use crate::{Result, Schema};
 
@@ -49,15 +50,21 @@ impl PulsarClient {
         ProducerBuilder::new(self.clone(), schema)
     }
 
-    /// Closes the client: every loop closes its producers and its connections, then its thread exits. Later
-    /// operations fail with [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
+    /// A consumer that decodes values with `schema`. See [`ConsumerBuilder`].
+    pub fn new_consumer<T: 'static>(&self, schema: Schema<T>) -> ConsumerBuilder<T> {
+        ConsumerBuilder::new(self.clone(), schema)
+    }
+
+    /// Closes the client: every loop closes its producers, its consumers and its connections, then its thread exits.
+    /// Later operations fail with [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
         self.core.close().await
     }
 }
 
 impl ClientBuilder<ThreadSafe> {
-    /// Starts the event loops and creates the client. It connects to no broker yet: the first producer does.
+    /// Starts the event loops and creates the client. It connects to no broker yet: the first producer or
+    /// consumer does.
     ///
     /// # Errors
     ///

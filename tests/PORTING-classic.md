@@ -219,7 +219,7 @@ simulated cluster are in [`seek.rs`][tk-seek].
       `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`
       (`a_seek_closes_the_consumers_the_broker_delivers_to`).
     - Partly covered: `testSeekForBatch` (`a_seek_to_a_message_of_a_batch_receives_the_next_one`). Java's consumer
-      starts at the message itself, with `startMessageIdInclusive`, which waits on question 2.
+      starts at the message itself, with `startMessageIdInclusive`, which comes with the reader, in step 4.
     - Out of scope, with chunks: `testSeekBoundaryDropDoesNotLeakPermitForChunkedMessage`.
 - Unsubscribe.
   - Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe` (covered), which part 4b runs against real brokers
@@ -245,13 +245,14 @@ simulated cluster are in [`seek.rs`][tk-seek].
       `testSubscribeReplySendsCurrentEpochBeforeResizedQueuePermits` (`nothing_is_asked_for_again_while_not_subscribed`:
       the epoch doesn't go up while the consumer subscribes). And
       `testFailedUnsubscribeFromSubscribeCallbackRetainsInitialGrant`
-      (`a_refused_unsubscribe_leaves_the_consumer_as_it_was`), whose paused variant waits on question 2.
+      (`a_refused_unsubscribe_leaves_the_consumer_as_it_was`), whose paused variant isn't ported: the classic consumer
+      doesn't pause (question 2).
     - For part 5: `testParentInitializesQueuePermitsOnce` and
       `testStaleInitializationDoesNotBypassParentOnSameConnection`, where a partitioned consumer's children wait for it
       before they ask for messages.
     - Java-only: `testMemoryShrinkDuringFailedUnsubscribeRetainsPermitDebt` and
       `testMemoryTriggeredResizeDoesNotAcquireConsumerMonitor`, Java's receiver queue resized as memory runs short.
-- Waiting on question 2: pause, Java `ConsumerImplTest.testResumeFlushesPermitsToBroker`,
+- Not built (question 2): pause, Java `ConsumerImplTest.testResumeFlushesPermitsToBroker`,
   `testConsumerCreatedWhilePaused`. Java's pause stops asking for messages and still hands over what is queued; the
   engine's pause, which drains, stays the V5 consumers'.
 
@@ -332,36 +333,119 @@ has the tests named below without a file. Part 4a wraps it in the classic crate'
 
 ## 4a. The classic crate's consumer, on a topic that isn't partitioned
 
-Not ported yet.
+Done. The classic crate's consumer runs `ClassicConsumer` in core's consumer task, in the thread-safe, local and
+blocking APIs, with Java v4's builder and defaults, batch-index acks on as from Java 4.1 (question 4), and
+read-compacted subscriptions (question 2). Its tests, [`consumer_tests.rs`][c-consumer], run it against the simulated
+broker over loopback, and have the tests named below without a file. Its checks against 4.0.14 and 5.0.1 are in
+[`tests/integration/main.rs`][c-integration].
 
-- Builder. Java `ConsumerBuilderImplTest`: the defaults (`testLoadConfNotModified`, `testLoadConf`; batch-index acks
-  wait on question 4), the validation family (about 30); `UnAcknowledgedMessagesTimeoutTest.testAckTimeoutMinValue` (1 s
-  at least); `ConsumerImplTest.testAutoGenerateConsumerName`. Go `TestConsumerWithInvalidConf` (with Java's errors),
-  `TestConsumerWithInvalidPriorityLevel`, `TestConsumerNegativeReceiverQueueSize` (inverted: Java refuses it).
-- Basics. Go `TestProducerConsumer`, `TestBatchMessageReceive`, `TestConsumerSubscriptionEarliestPosition`,
-  `TestConsumerReceiveTimeout` (Java's shape: no message, not an error), `TestConsumerReceiveErrAfterClose`,
-  `TestConsumerName`, `TestConsumerEventTime`, `TestConsumerWithoutEventTime`, `TestProducerName`,
-  `TestConsumerMetadata`, `TestConsumerConnectError`, `TestConsumerKeepReconnectingAndThenCallClose`,
-  `TestConsumerCompression`, `TestConsumerMultiCompressions`, `TestConsumerCompressionWithBatches`. Java
-  `PersistentTopicE2ETest.testReceiveWithTimeout`; `SimpleProducerConsumerTest`'s close-fails-a-waiting-receive family
-  (4), `testInvalidSequence`.
-- Acks. Go `TestConsumerAck` (a close flushes the acks), `TestConsumerNoBatchCumulativeAck`,
-  `TestConsumerBatchCumulativeAck`, `TestConsumerAckCumulativeOnSharedSubShouldFailed`, `TestAckWithMessageID`,
-  `TestConsumerBatchIndexAckDisabled`; Java `KeySharedSubscriptionTest.testCannotUseAcknowledgeCumulative`,
-  `ConsumerAckTest` (3).
-- Negative acks and the ack timeout. Go `TestConsumerNack`, `TestGetDeliveryCount`, and `TestConsumerWithInterceptors`'
-  nack scenario, asserting Java's redelivery of everything on Exclusive; Java
-  `UnAcknowledgedMessagesTimeoutTest.testExclusiveSingleAckedNormalTopic`, `testExclusiveCumulativeAckedNormalTopic`;
-  `PerMessageUnAcknowledgedRedeliveryTest` (Exclusive, Failover).
-- Seek, unsubscribe, flow. Go `TestConsumerSeekByTime`, `TestConsumerUnSubscribe`, `TestConsumerFlow`; Java
-  `SubscriptionSeekTest.testSeekIsByReceive` (Java's seek, exclusive of the id), `ConsumerUnsubscribeTest`. Waiting on
-  question 2: Go `TestConsumerSeek` (an inclusive start).
-- Against 4.0.14 and 5.0.1, what the simulated broker models: Failover makes active the consumer the simulated broker
-  picks, and hands over when it closes (`testSimpleConsumerEventsWithoutPartition`); a key stays on one consumer
-  (`testSendAndReceiveWithHashRangeAutoSplitStickyKeyConsumerSelector`); on Exclusive, the ack timeout redelivers
-  everything (`PerMessageUnAcknowledgedRedeliveryTest`); a batch acknowledged over two ack groups isn't redelivered
-  (`ConsumerRedeliveryTest.testAckNotSent`, the client's batch-index acks off); seek by id and by time
-  (`SubscriptionSeekTest.testSeek`, `testSeekTime`).
+- Builder.
+  - Java `ConsumerBuilderImplTest`, for the settings the classic builder has (covered): the topic or the subscription
+    name missing or blank, the consumer name blank, a property's key or value blank, the priority level negative, and
+    `testMaxAcknowledgmentGroupSizeInvalid`. With `UnAcknowledgedMessagesTimeoutTest.testAckTimeoutMinValue` (1 s at
+    least), `ConsumerConfigurationTest.testReadCompactPersistentShared` and `testReadCompactNonPersistentExclusive`,
+    and Go `TestConsumerWithInvalidConf` (with Java's errors) and `TestConsumerWithInvalidPriorityLevel`:
+    `subscribe_refuses_invalid_settings`.
+  - Go `TestConsumerNegativeReceiverQueueSize` (covered, inverted): the size is unsigned, so it can't be negative, and
+    a queue of none is refused. `subscribe_refuses_invalid_settings`.
+  - Java `ConsumerBuilderImplTest.testLoadConfNotModified`, `ConsumerImplTest.testAutoGenerateConsumerName`, and Go
+    `TestConsumerName` (covered): `a_consumer_subscribes_with_java_v4s_defaults`.
+  - Go `TestConsumerMetadata`, Java `ConsumerBuilderImplTest.testConsumerBuilderImplWhenPropertiesAreCorrect`,
+    `ConsumerConfigurationTest.testReadCompactPersistentExclusive` and `testReadCompactPersistentFailover` (covered):
+    the builder's settings reach the broker. `the_builders_settings_reach_the_broker`.
+  - The rest of `ConsumerBuilderImplTest`. Java-only: its null checks; `testLoadConf`, a map of settings; a negative
+    delay, which a `Duration` can't be; the properties given as a map, which Java refuses empty; and the mocks of
+    `testConsumerBuilderImpl` and `testConsumerBuilderImplWhenNumericPropertiesAreValid`. Step 4's: the lists of
+    topics, the pattern's period, `testTopicConsumerBuilder`. Part 5's: the total receiver queue across partitions.
+    Out of scope: the crypto, dead-letter, batch-receive and redelivery-backoff settings. Not built (question 2):
+    `testStartPaused`, and `testConsumerMode`'s non-durable subscription. Not ported: `testReplicateSubscriptionState`,
+    a setting step 3 doesn't name.
+- Receives.
+  - Go `TestProducerConsumer`, `TestBatchMessageReceive`, `TestConsumerEventTime`, `TestProducerName` and
+    `TestConsumerWithoutEventTime` (covered): a message carries what its producer set.
+    `a_message_carries_what_its_producer_set`.
+  - Go `TestConsumerCompression`, `TestConsumerMultiCompressions` and `TestConsumerCompressionWithBatches` (covered):
+    `a_consumer_reads_what_each_codec_compressed`.
+  - Go `TestConsumerSubscriptionEarliestPosition` (covered): `a_new_subscription_starts_at_its_initial_position`.
+  - Go `TestConsumerReceiveTimeout`, as Java `PersistentTopicE2ETest.testReceiveWithTimeout` has it (covered): no
+    message within the timeout isn't an error. `a_receive_with_a_timeout_gives_nothing_when_no_message_comes`.
+  - Go `TestConsumerFlow` (covered): `a_consumer_with_a_small_receiver_queue_gets_every_message`.
+- Close.
+  - Go `TestConsumerReceiveErrAfterClose`, and Java `SimpleProducerConsumerTest.testFailReceiveAsyncOnConsumerClose`
+    and `testReceiveAsyncCompletedWhenClosing` on a topic that isn't partitioned (covered): a receive waiting fails
+    once the consumer closes, and so does whatever is asked of it after.
+    `a_closed_consumer_fails_what_waits_and_what_follows`. Their partitioned consumers are part 5's, and
+    `batchReceiveAsync` is out of scope.
+  - Java `SimpleProducerConsumerTest.testInvalidSequence`, the consumer's half (covered): a closed client subscribes
+    nothing (`subscribe_refuses_invalid_settings`), and a closed consumer neither receives nor unsubscribes
+    (`a_closed_consumer_fails_what_waits_and_what_follows`). Its ack of a message that a producer built, which has no
+    id, can't be written here.
+  - Go `TestConsumerKeepReconnectingAndThenCallClose` and `TestConsumerConnectError` (covered):
+    `a_consumer_whose_broker_went_still_closes`.
+- Acks.
+  - Go `TestConsumerAck` (a close sends the acks waiting) and `TestAckWithMessageID` (covered):
+    `acknowledged_messages_dont_come_again`.
+  - Go `TestConsumerNoBatchCumulativeAck`, `TestConsumerBatchCumulativeAck` and
+    `TestConsumerAckCumulativeOnSharedSubShouldFailed`, and Java
+    `KeySharedSubscriptionTest.testCannotUseAcknowledgeCumulative` (covered):
+    `a_cumulative_ack_acknowledges_every_message_up_to_its_own`.
+  - Java `ConsumerAckTest`, 6 tests. Partly covered, for their acks, without the interceptor and the stats they read:
+    `testIndividualAck` (`acknowledged_messages_dont_come_again`, and for a batch's messages
+    `batch_index_acks_are_on_by_default`), `testIndividualAckList` (`acknowledged_messages_dont_come_again`) and
+    `testCumulativeAck` (`a_cumulative_ack_acknowledges_every_message_up_to_its_own`). Out of scope: `testAckResponse`
+    (transactions) and `testAckReceipt` (broker-confirmed acks). Java-only: `testAcknowledgeWithNullMessageId`.
+  - Batch-index acks on by default, and Go `TestConsumerBatchIndexAckDisabled` (covered): a batch acknowledged in part
+    comes again without the messages acknowledged from a broker that keeps track of them, as 5.0's does, and whole from
+    one that doesn't, as 4.0's; without them, a batch's acks go out once all its messages are acknowledged.
+    `batch_index_acks_are_on_by_default`.
+- Negative acks and the ack timeout.
+  - Go `TestConsumerNack` and `TestGetDeliveryCount` (covered): `negatively_acknowledged_messages_come_again`.
+  - Go `TestConsumerWithInterceptors`' negative acks, asserting Java's redelivery of everything on Exclusive (covered,
+    without the interceptors), with messages still queued, which no Java or Go test has end to end:
+    `on_an_exclusive_subscription_a_negative_ack_has_everything_not_acknowledged_come_again`.
+  - Java `UnAcknowledgedMessagesTimeoutTest.testExclusiveSingleAckedNormalTopic` and
+    `testExclusiveCumulativeAckedNormalTopic` (covered): `the_ack_timeout_has_what_isnt_acknowledged_come_again`.
+  - Java `PerMessageUnAcknowledgedRedeliveryTest`, 5 tests. Covered: `testExclusiveAckedNormalTopic` and
+    `testFailoverAckedNormalTopic` (`on_exclusive_the_ack_timeout_has_what_isnt_acknowledged_come_again_each_time` and
+    its Failover twin). Partly covered: `testSharedAckedNormalTopic`, whose port, the Shared twin, waits for the ten
+    messages that come again the second time, where Java counts the first five. Part 5's:
+    `testSharedAckedPartitionedTopic`. Java-only: `testUnAckedMessageTrackerSize`, Java's tracker without an ack
+    timeout.
+  - Java's `redeliverUnacknowledgedMessages()` (new): `redeliver_unacknowledged_messages_has_them_come_again`.
+- Seek and unsubscribe.
+  - Java `SubscriptionSeekTest.testSeekIsByReceive` (Java's seek, exclusive of the id) and Go `TestConsumerSeekByTime`
+    (covered): `a_seek_moves_the_subscription`. And how a seek fails, as Java's does (new):
+    `a_seek_fails_as_javas_does`.
+  - Go `TestConsumerUnSubscribe` (covered), and Java `ConsumerUnsubscribeTest.testConsumerUnsubscribeReference`
+    (partly covered: Java counts the consumers its client holds, and here the broker has none left):
+    `an_unsubscribe_removes_the_subscription_and_closes_the_consumer`.
+  - Step 4's: Go `TestConsumerSeek`, from an inclusive start, which comes with the reader.
+- Subscription types, against the simulated broker.
+  - Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition` (covered): each consumer's listener
+    hears whether it is the active one, on partition -1. `a_failover_subscriptions_consumers_hear_which_is_active`.
+  - Go `TestConsumerKeyShared` and Java
+    `KeySharedSubscriptionTest.testSendAndReceiveWithHashRangeExclusiveStickyKeyConsumerSelector` (covered here, and
+    run against real brokers in part 4b): `key_shared_consumers_share_the_keys`.
+  - A non-persistent topic (new): `a_non_persistent_topic_has_consumers_too`.
+- The thread-safe and blocking APIs (new): `the_thread_safe_client_subscribes_on_its_loops`,
+  `the_blocking_api_consumes`.
+- Against 4.0.14 and 5.0.1, what the simulated broker models, in [`tests/integration/main.rs`][c-integration]:
+  - Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition` (covered): the broker makes active the
+    consumer that the simulated broker picks, and hands over when it closes.
+    `failover_hands_over_as_the_simulated_broker_does`.
+  - Java `KeySharedSubscriptionTest.testSendAndReceiveWithHashRangeAutoSplitStickyKeyConsumerSelector` (covered): a
+    key stays on one consumer. `key_shared_keeps_each_key_on_one_consumer`.
+  - Java `PerMessageUnAcknowledgedRedeliveryTest.testExclusiveAckedNormalTopic`, shortened (covered): on Exclusive,
+    the ack timeout redelivers everything not acknowledged, with messages still queued.
+    `the_ack_timeout_redelivers_everything_on_exclusive`.
+  - Java `ConsumerRedeliveryTest.testAckNotSent` (covered), with the client's batch-index acks off: a batch
+    acknowledged over two ack groups doesn't come again, and one acknowledged in part comes again whole.
+    `a_batch_comes_again_unless_all_its_messages_were_acked`.
+  - Java `SubscriptionSeekTest.testSeek` and `testSeekTime` (covered), with the ids before the topic's first ledger
+    and after its last: `a_seek_moves_the_subscription_by_id_and_by_time`.
+
+Where the classic consumer differs from Java: its receiver queue holds one message at least. Java's consumer without a
+queue, of size 0, isn't built.
 
 ## 4b. The other checks against 4.0.14 and 5.0.1
 
@@ -393,15 +477,14 @@ Not ported yet: about 50 scenarios, in a PR of their own as step 2's checks were
 - Seek. Java `SubscriptionSeekTest.testSeekForBatch`,
   `testShouldCloseAllConsumersForMultipleConsumerDispatcherWhenSeek`,
   `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`, `testSeekBoundaryDropDoesNotLeakPermit`.
-  Waiting on question 2: `testSeekForBatchMessageAndSpecifiedBatchIndex`,
-  `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos` (an inclusive start).
-- Unsubscribe. Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe`. Waiting on question 2:
-  `testUnsubscribeForce`.
+  Step 4's, with the reader's inclusive start: `testSeekForBatchMessageAndSpecifiedBatchIndex`,
+  `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos`.
+- Unsubscribe. Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe`.
 - Basics and flow. Java `SimpleProducerConsumerTest.testConsumerSubscriptionInitialize`,
   `PersistentTopicE2ETest.testConsumerFlowControl`, `ConsumerRedeliveryTest.testConsumerWithPermitReceiveBatchMessages`.
-  Waiting on question 2: `SimpleProducerConsumerTest.testPauseAndResume` and its unloading twin;
-  `ConsumerConfigurationTest.testReadCompact*`; `NonDurableSubscriptionTest.testNonDurableSubscription` and Go
-  `TestConsumerNonDurable`; `TopicTerminationTest` (3).
+- Read compacted. A consumer that reads compacted gets every message before the topic is compacted, and the last of
+  each key after `pulsar-admin topics compact`: Java `CompactionTest.testReadCompactedBeforeCompaction`,
+  `testCompaction` (by name).
 
 ## 5. Partitioned topics
 
@@ -410,7 +493,7 @@ Not ported yet.
 - Engine and API. Java `UnAckedTopicMessageRedeliveryTrackerTest` (`-partition-1` isn't `-partition-10`); the
   partition rows of master's `MultiTopicsConsumerImplTest` (by name); Go's invariant from
   `TestInternalTopicSubscribeToPartitions...` (a new partition's consumer is subscribed before its first permits).
-  Waiting on question 2: `MultiTopicsConsumerPauseTest` (new partitions stay paused).
+  Java `PerMessageUnAcknowledgedRedeliveryTest.testSharedAckedPartitionedTopic`.
 - Real. Java `PartitionedProducerConsumerTest`: `testRoundRobinProducer`, `testAsyncPartitionedProducerConsumer` and
   its queue-size-one twin, `testFairDistributionForPartitionConsumers`, `testMessageIdForSubscribeToSinglePartition`,
   `testAutoUpdatePartitionsForProducerConsumer`. `SimpleProducerConsumerTest.testPartitionedTopicWithOnePartition`,
@@ -426,14 +509,14 @@ Not ported yet.
   `TestPartitionTopic_ActiveConsumerChanged`, `TestConsumerSeekByTimeOnPartitionedTopic`.
 - Waiting on question 3: seek by a received id on a partitioned consumer; Java
   `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`.
-- Waiting on question 2: Go `TestConsumerGetLastMessageIDs`, `TestPartitionConsumerGetLastMessageIDs`.
+- Step 4's, with the reader's `getLastMessageId`: Go `TestConsumerGetLastMessageIDs`,
+  `TestPartitionConsumerGetLastMessageIDs`.
 
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
 
 - `allowOutOfOrderDelivery` as an application sees it (4b).
-- A negative ack or the ack timeout on Exclusive or Failover with messages still queued, end to end (4a).
 - The ack timeout on a partitioned Failover subscription (5).
 - Seek on `Key_Shared` (4b).
 - Subscription properties as the broker keeps them (4b).
@@ -455,6 +538,13 @@ New tests, in the part named:
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
   and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
   precision (question 2).
+- **Not built.** What question 2 leaves out. Pause and resume: Java `ConsumerBuilderImplTest.testStartPaused`,
+  `SimpleProducerConsumerTest.testPauseAndResume` and its unloading twin, `MultiTopicsConsumerPauseTest`. Forced
+  unsubscribe: `testUnsubscribeForce`. Non-durable subscriptions:
+  `NonDurableSubscriptionTest.testNonDurableSubscription`, `ConsumerBuilderImplTest.testConsumerMode`, Go
+  `TestConsumerNonDurable`. The end of a topic: `TopicTerminationTest`'s `testSimpleTerminationConsumer`,
+  `testSubscribeOnTerminatedTopic` and `testSubscribeOnTerminatedTopicWithNoMessages`. And a consumer without a
+  receiver queue, of size 0, which the builder refuses: `ZeroQueueSizeTest` (9).
 - **Step 4's.** Per-topic settings (`ConsumerImplTest.testTopicPriorityLevel`), consumers on several topics or a
   pattern, and readers.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference.
@@ -465,18 +555,20 @@ New tests, in the part named:
 ## Questions
 
 1. **The ack timeout now, redelivery backoff later?** Decided: yes ([5](../docs/5-segment-engine.md) §6, question 1).
-2. **Java v4's consumer options that step 3 doesn't name:** pause and resume with `startPaused`,
-   `startMessageIdInclusive`, forced unsubscribe, non-durable subscriptions, `readCompacted`, `getLastMessageId`,
-   `hasReachedEndOfTopic`. Proposed: later, with the message listener. Decided for one more, the nack precision: later.
+2. **Java v4's consumer options that step 3 doesn't name.** Decided: `readCompacted` in part 4a; pause and resume
+   with `startPaused`, forced unsubscribe, non-durable subscriptions and `hasReachedEndOfTopic` not built; the nack
+   precision later. Proposed: `startMessageIdInclusive` and `getLastMessageId` with the reader, in step 4.
 3. **The topic in the ids the consumer hands out**, as Java's `TopicMessageId`, so that a partitioned consumer seeks by
    a received id: the same bytes, and a change to the published `MessageId`.
-4. **Batch-index acks by default?** Java 4.0.14's client defaults to off, and 4.1's and later to on. Proposed: on. A
-   4.0 broker ignores the partial acks, and part 2a acknowledges each batch whole once all its messages are.
+4. **Batch-index acks by default?** Decided: on, as Java's client from 4.1; 4.0.14's defaults to off. A 4.0 broker
+   ignores the partial acks, and part 2a acknowledges each batch whole once all its messages are.
 
 Behaviour inside step 3 that the ports pin down, with no question: redelivered messages already acknowledged are
 dropped; subscribe errors are retried as Java retries them; a consumer without a name gets one; the negative-ack delay
 is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`.
 
+[c-consumer]: ../crates/apache-pulsar-classic/src/consumer_tests.rs
+[c-integration]: ../crates/apache-pulsar-classic/tests/integration/main.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs

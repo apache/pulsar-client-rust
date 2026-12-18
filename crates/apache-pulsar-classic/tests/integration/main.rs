@@ -17,7 +17,9 @@
 
 //! Integration tests against a real broker, which the harness starts in Docker (`env.rs`), beside the Java v4 client of
 //! the broker's image: what the Rust producer stores, the Java consumer reads; keys go to the partitions the Java
-//! producer sends them to; and message ids pass between the two as bytes (docs/9-classic-api.md §9). CI runs them
+//! producer sends them to; and message ids pass between the two as bytes (docs/9-classic-api.md §9). And the broker
+//! treats the Rust consumer as the simulated broker of `apache-pulsar-testkit`, which the crate's own tests run
+//! against, does: Failover's pick, `Key_Shared`'s keys, the redeliveries, the batch acks and the seeks. CI runs them
 //! against a broker of each supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
 //!
 //! `cargo test` skips this target; run it with `cargo test -p apache-pulsar-classic --test integration`. The broker
@@ -27,12 +29,18 @@
 mod env;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::fmt::Debug;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apache_pulsar_classic::{
-    CompressionType, HashingScheme, MessageId, MessageRoutingMode, PulsarClient, Schema, blocking,
+    CompressionType, Consumer, ConsumerBuilder, ConsumerEventListener, ErrorKind, HashingScheme, Message, MessageId,
+    MessageRoutingMode, Producer, PulsarClient, Schema, SubscriptionType, blocking,
 };
+use apache_pulsar_protocol::message_id::EntryId;
+use apache_pulsar_testkit::scalable::World;
+use apache_pulsar_testkit::server::WorldServer;
 use env::{Env, Read};
 use futures::executor::block_on;
 use futures::future::join_all;
@@ -48,6 +56,11 @@ const TESTS: &[Test] = &[
     ("message_ids_round_trip_with_java", message_ids_round_trip_with_java),
     ("the_producer_follows_partitions_added_later", the_producer_follows_partitions_added_later),
     ("a_non_persistent_topic_takes_messages", a_non_persistent_topic_takes_messages),
+    ("failover_hands_over_as_the_simulated_broker_does", failover_hands_over_as_the_simulated_broker_does),
+    ("key_shared_keeps_each_key_on_one_consumer", key_shared_keeps_each_key_on_one_consumer),
+    ("the_ack_timeout_redelivers_everything_on_exclusive", the_ack_timeout_redelivers_everything_on_exclusive),
+    ("a_batch_comes_again_unless_all_its_messages_were_acked", a_batch_comes_again_unless_all_its_messages_were_acked),
+    ("a_seek_moves_the_subscription_by_id_and_by_time", a_seek_moves_the_subscription_by_id_and_by_time),
 ];
 
 fn main() {
@@ -330,4 +343,355 @@ fn a_non_persistent_topic_takes_messages(env: &Env) {
     client.close().unwrap();
     let read: Vec<Vec<u8>> = env.read(consumer).into_iter().map(|message| message.value).collect();
     assert_eq!(read, sent);
+}
+
+/// The subscription of the consumer tests.
+const SUBSCRIPTION: &str = "sub";
+
+/// A string consumer of `topic`'s [`SUBSCRIPTION`], Exclusive and from the latest message, as by default.
+fn consumer(client: &PulsarClient, topic: &str) -> ConsumerBuilder<String> {
+    client.new_consumer(Schema::string()).topic(topic).subscription_name(SUBSCRIPTION)
+}
+
+/// A string producer of `topic` that sends each message as an entry of its own.
+async fn producer(client: &PulsarClient, topic: &str) -> Producer<String> {
+    client.new_producer(Schema::string()).topic(topic).enable_batching(false).create().await.unwrap()
+}
+
+/// `my-message-i`, for each `i` of `range`, as Java's tests name their messages.
+fn numbered(range: Range<usize>) -> Vec<String> {
+    range.map(|i| format!("my-message-{i}")).collect()
+}
+
+/// Sends `values`, one after the other, and returns their ids.
+async fn send_each(producer: &Producer<String>, values: &[String]) -> Vec<MessageId> {
+    let mut ids = Vec::new();
+    for value in values {
+        ids.push(producer.send(value.clone()).await.unwrap());
+    }
+    ids
+}
+
+/// The next message, which comes within 30 seconds.
+async fn next(consumer: &Consumer<String>) -> Message<String> {
+    let message = consumer.receive_timeout(Duration::from_secs(30)).await.unwrap();
+    message.expect("a message within 30 seconds")
+}
+
+/// The next `count` messages.
+async fn receive_messages(consumer: &Consumer<String>, count: usize) -> Vec<Message<String>> {
+    let mut messages = Vec::new();
+    for _ in 0..count {
+        messages.push(next(consumer).await);
+    }
+    messages
+}
+
+fn values(messages: &[Message<String>]) -> Vec<String> {
+    messages.iter().map(|message| message.value().unwrap()).collect()
+}
+
+/// Checks that `consumer` gets no message within `time`.
+async fn assert_quiet(consumer: &Consumer<String>, time: Duration) {
+    let message = consumer.receive_timeout(time).await.unwrap();
+    assert!(message.is_none(), "{message:?} came");
+}
+
+/// Probes until `done` holds, for up to 30 seconds, and returns the last probe.
+fn wait_for<T: Debug>(what: &str, probe: impl Fn() -> T, done: impl Fn(&T) -> bool) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let probed = probe();
+        if done(&probed) {
+            return probed;
+        }
+        assert!(Instant::now() < deadline, "{what}: still {probed:?} after 30 seconds");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The entries that [`SUBSCRIPTION`] of `topic` has not acknowledged, as the broker counts them.
+fn backlog(env: &Env, topic: &str) -> u64 {
+    let stats = env.stats(topic);
+    let backlog = stats["subscriptions"][SUBSCRIPTION]["msgBacklog"].as_u64();
+    backlog.unwrap_or_else(|| panic!("no backlog of {SUBSCRIPTION} in {stats}"))
+}
+
+/// Waits for the acks to reach the broker, until [`SUBSCRIPTION`] of `topic` has `expected` entries to acknowledge.
+fn wait_for_backlog(env: &Env, topic: &str, expected: u64) {
+    wait_for(&format!("the backlog of {topic}"), || backlog(env, topic), |backlog| *backlog == expected);
+}
+
+/// What a consumer's listener heard: whether it became the active consumer, and of which partition, each time.
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<(bool, i32)>>>);
+
+impl Events {
+    fn last(&self) -> Option<(bool, i32)> {
+        self.0.lock().unwrap().last().copied()
+    }
+
+    fn take(&self) -> Vec<(bool, i32)> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+impl ConsumerEventListener for Events {
+    fn became_active(&mut self, partition: i32) {
+        self.0.lock().unwrap().push((true, partition));
+    }
+
+    fn became_inactive(&mut self, partition: i32) {
+        self.0.lock().unwrap().push((false, partition));
+    }
+}
+
+/// Failover consumers `c1` and `c2` of `topic`, each with a listener, once one has heard that it is the active
+/// consumer and the other that it isn't: the active one first. A stock broker tells them a second after it picks.
+async fn failover_pair(client: &PulsarClient, topic: &str) -> [(Consumer<String>, Events); 2] {
+    let subscribe = async |name: &str| {
+        let events = Events::default();
+        let failover = consumer(client, topic).subscription_type(SubscriptionType::Failover).consumer_name(name);
+        (failover.consumer_event_listener(events.clone()).subscribe().await.unwrap(), events)
+    };
+    let (c1, c2) = (subscribe("c1").await, subscribe("c2").await);
+    let heard = wait_for(
+        "one consumer active and the other not",
+        || [c1.1.last(), c2.1.last()],
+        |heard| matches!(heard, [Some((true, -1)), Some((false, -1))] | [Some((false, -1)), Some((true, -1))]),
+    );
+    if heard[0] == Some((true, -1)) { [c1, c2] } else { [c2, c1] }
+}
+
+/// The consumer of [`failover_pair`] that the simulated broker of `apache-pulsar-testkit` makes active on `topic`. It
+/// serves the topic on this thread, while the consumers subscribe on another.
+fn simulated_pick(topic: &str) -> String {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let mut world = World::default();
+    world.create_legacy_topic(topic, 0);
+    let server = rt.block_on(WorldServer::start(world));
+    let url = server.url();
+    std::thread::scope(|scope| {
+        let pick = scope.spawn(|| {
+            block_on(async {
+                let client = PulsarClient::builder().service_url(url).build().await.unwrap();
+                let [(active, _), _] = failover_pair(&client, topic).await;
+                let name = active.consumer_name().to_string();
+                client.close().await.unwrap();
+                name
+            })
+        });
+        rt.block_on(async {
+            while !pick.is_finished() {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        pick.join().unwrap()
+    })
+}
+
+/// Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition`: of two Failover consumers, the broker
+/// makes active the one the simulated broker does, and tells each whether it is the active one; only that one
+/// receives. When it closes, the other hears that it is active now, and gets what the first didn't acknowledge, then
+/// the rest, in order. A closed consumer can't unsubscribe; the last one can, which removes the subscription.
+fn failover_hands_over_as_the_simulated_broker_does(env: &Env) {
+    let topic = topic(env, "failover", 0);
+    let picked = simulated_pick(&topic);
+    block_on(async {
+        let client = client().await;
+        let [(first, first_events), (second, second_events)] = failover_pair(&client, &topic).await;
+        assert_eq!(first.consumer_name(), picked, "{topic}");
+        first_events.take();
+        second_events.take();
+        let producer = producer(&client, &topic).await;
+        send_each(&producer, &numbered(0..20)).await;
+        assert_quiet(&second, Duration::from_millis(100)).await;
+        for value in numbered(0..20) {
+            let message = next(&first).await;
+            assert_eq!(message.value().unwrap(), value);
+            first.acknowledge(message.id()).await.unwrap();
+        }
+        wait_for_backlog(env, &topic, 0);
+
+        send_each(&producer, &numbered(0..20)).await;
+        for (i, value) in numbered(0..10).into_iter().enumerate() {
+            let message = next(&first).await;
+            assert_eq!(message.value().unwrap(), value);
+            if i < 5 {
+                first.acknowledge(message.id()).await.unwrap();
+            }
+        }
+        first.close().await.unwrap();
+        wait_for("the second consumer's news", || second_events.last(), |last| *last == Some((true, -1)));
+        assert_eq!(first_events.take(), []);
+        for value in numbered(5..20) {
+            let message = next(&second).await;
+            assert_eq!(message.value().unwrap(), value);
+            second.acknowledge(message.id()).await.unwrap();
+        }
+        assert_quiet(&second, Duration::from_millis(100)).await;
+        wait_for_backlog(env, &topic, 0);
+
+        assert_eq!(first.unsubscribe().await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+        second.unsubscribe().await.unwrap();
+        let stats = env.stats(&topic);
+        assert!(stats["subscriptions"].get(SUBSCRIPTION).is_none(), "{stats}");
+        client.close().await.unwrap();
+    });
+}
+
+/// The messages that `consumers` get, each with its consumer's index, until they got `count` of them, within 30
+/// seconds.
+async fn receive_from(consumers: &[Consumer<String>], count: usize) -> Vec<(usize, Message<String>)> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut received = Vec::new();
+    while received.len() < count {
+        assert!(Instant::now() < deadline, "{} messages of {count} within 30 seconds", received.len());
+        for (at, consumer) in consumers.iter().enumerate() {
+            while let Some(message) = consumer.receive_timeout(Duration::from_millis(10)).await.unwrap() {
+                received.push((at, message));
+            }
+        }
+    }
+    received
+}
+
+/// Java `KeySharedSubscriptionTest.testSendAndReceiveWithHashRangeAutoSplitStickyKeyConsumerSelector`: the consumers of
+/// an auto-split `Key_Shared` subscription get each message once, all those of a key going to the same consumer. The
+/// stock brokers place each consumer at points of a ring, where the simulated one splits the hashes evenly, so the
+/// test doesn't check which consumer gets a key, nor how many each gets.
+fn key_shared_keeps_each_key_on_one_consumer(env: &Env) {
+    let topic = topic(env, "key-shared", 0);
+    block_on(async {
+        let client = client().await;
+        let mut consumers = Vec::new();
+        for _ in 0..3 {
+            consumers.push(consumer(&client, &topic).subscription_type(SubscriptionType::KeyShared).subscribe().await);
+        }
+        let consumers: Vec<Consumer<String>> = consumers.into_iter().map(Result::unwrap).collect();
+        let producer = producer(&client, &topic).await;
+        for (i, value) in numbered(0..300).into_iter().enumerate() {
+            producer.new_message().key(format!("key-{}", i % 100)).value(value).send().await.unwrap();
+        }
+        let mut by_key: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut received = BTreeSet::new();
+        for (at, message) in receive_from(&consumers, 300).await {
+            consumers[at].acknowledge(message.id()).await.unwrap();
+            by_key.entry(message.key().unwrap().to_string()).or_default().insert(at);
+            assert!(received.insert(message.value().unwrap()), "{message:?} came twice");
+        }
+        assert_eq!(received, numbered(0..300).into_iter().collect());
+        let shared: Vec<_> = by_key.iter().filter(|(_, consumers)| consumers.len() > 1).collect();
+        assert!(shared.is_empty(), "keys on more than one consumer: {shared:?}");
+        // Every consumer gets keys, so that the check means something.
+        assert_eq!(by_key.values().flatten().collect::<BTreeSet<_>>().len(), 3, "{by_key:?}");
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `PerMessageUnAcknowledgedRedeliveryTest.testExclusiveAckedNormalTopic`, shortened: on an Exclusive
+/// subscription, once a message isn't acknowledged within the ack timeout, every message not acknowledged comes again,
+/// in order, the ones still queued behind it too, but not one acknowledged.
+fn the_ack_timeout_redelivers_everything_on_exclusive(env: &Env) {
+    let topic = topic(env, "ack-timeout", 0);
+    block_on(async {
+        let client = client().await;
+        let consumer = consumer(&client, &topic).ack_timeout(Duration::from_secs(1));
+        let consumer = consumer.ack_timeout_tick_time(Duration::from_millis(100)).subscribe().await.unwrap();
+        let producer = producer(&client, &topic).await;
+        send_each(&producer, &numbered(0..10)).await;
+        let received = receive_messages(&consumer, 2).await;
+        assert_eq!(values(&received), numbered(0..2));
+        consumer.acknowledge(received[1].id()).await.unwrap();
+        // The first message times out within 1.1 seconds, while the last eight wait in the receiver queue.
+        std::thread::sleep(Duration::from_secs(3));
+        let again = receive_messages(&consumer, 9).await;
+        let expected: Vec<String> = numbered(0..10).into_iter().filter(|value| value != "my-message-1").collect();
+        assert_eq!(values(&again), expected);
+        consumer.acknowledge_cumulative(again[8].id()).await.unwrap();
+        assert_quiet(&consumer, Duration::from_millis(2500)).await;
+        wait_for_backlog(env, &topic, 0);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ConsumerRedeliveryTest.testAckNotSent`, with the client's batch-index acks off: once all the messages of a
+/// batch are acknowledged, here over two ack groups, the batch doesn't come again on a redelivery, and one of which
+/// only some are comes again whole, whether the acks are individual or cumulative.
+fn a_batch_comes_again_unless_all_its_messages_were_acked(env: &Env) {
+    for cumulative in [false, true] {
+        let topic = topic(env, "ack-not-sent", 0);
+        block_on(async {
+            let client = client().await;
+            let consumer = consumer(&client, &topic).enable_batch_index_acknowledgment(false).subscribe().await;
+            let consumer = consumer.unwrap();
+            let producer = client.new_producer(Schema::string()).topic(&topic).batching_max_messages(5);
+            let producer = producer.batching_max_publish_delay(Duration::from_secs(3600)).create().await.unwrap();
+            for batch in [0..5, 5..10] {
+                let ids = join_all(numbered(batch).into_iter().map(|value| producer.send(value))).await;
+                let ids: Vec<MessageId> = ids.into_iter().map(Result::unwrap).collect();
+                assert!(ids.iter().all(|id| batch_index(id).is_some()), "a batch: {ids:?}");
+            }
+            let messages = receive_messages(&consumer, 10).await;
+            assert_eq!(values(&messages), numbered(0..10));
+            if cumulative {
+                // The first batch whole, and the second up to its third message.
+                consumer.acknowledge_cumulative(messages[7].id()).await.unwrap();
+            } else {
+                // The first batch over two ack groups, and three messages of the second.
+                for message in &messages[..3] {
+                    consumer.acknowledge(message.id()).await.unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                for message in &messages[3..8] {
+                    consumer.acknowledge(message.id()).await.unwrap();
+                }
+            }
+            consumer.redeliver_unacknowledged_messages().unwrap();
+            assert_eq!(values(&receive_messages(&consumer, 5).await), numbered(5..10), "cumulative: {cumulative}");
+            assert_quiet(&consumer, Duration::from_secs(2)).await;
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `SubscriptionSeekTest.testSeek` and `testSeekTime`: a seek moves the subscription to the latest message, the
+/// earliest, a message's id, an id before the topic's first ledger and one after its last, or a time, as the backlog
+/// shows. After a seek to a message's id, the consumer receives the message after it, as Java's does.
+fn a_seek_moves_the_subscription_by_id_and_by_time(env: &Env) {
+    let topic = topic(env, "seek", 0);
+    block_on(async {
+        let client = client().await;
+        let consumer = consumer(&client, &topic).subscribe().await.unwrap();
+        let producer = producer(&client, &topic).await;
+        let ids = send_each(&producer, &numbered(0..10)).await;
+        // A time after every message's publish time, which the broker compares in milliseconds, keeping those at the
+        // time.
+        std::thread::sleep(Duration::from_millis(10));
+        let sent = SystemTime::now();
+        assert_eq!(backlog(env, &topic), 10);
+        consumer.seek(&MessageId::latest()).await.unwrap();
+        assert_eq!(backlog(env, &topic), 0);
+        consumer.seek(&MessageId::earliest()).await.unwrap();
+        assert_eq!(backlog(env, &topic), 10);
+        consumer.seek(&ids[5]).await.unwrap();
+        assert_eq!(backlog(env, &topic), 5);
+        assert_eq!(next(&consumer).await.value().unwrap(), "my-message-6");
+        // The id of the sixth message, in the ledger before or after its own.
+        let in_ledger = |shift: i64| {
+            let mut entry = EntryId::from_bytes(&ids[5].to_bytes()).unwrap();
+            entry.ledger_id += shift;
+            MessageId::from_bytes(&entry.to_bytes()).unwrap()
+        };
+        consumer.seek(&in_ledger(-1)).await.unwrap();
+        assert_eq!(backlog(env, &topic), 10);
+        consumer.seek(&in_ledger(1)).await.unwrap();
+        assert_eq!(backlog(env, &topic), 0);
+
+        consumer.seek_by_time(sent).await.unwrap();
+        assert_eq!(backlog(env, &topic), 0);
+        consumer.seek_by_time(sent - Duration::from_secs(100)).await.unwrap();
+        assert_eq!(backlog(env, &topic), 10);
+        client.close().await.unwrap();
+    });
 }
