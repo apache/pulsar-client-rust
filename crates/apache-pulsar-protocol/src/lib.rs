@@ -25,6 +25,7 @@ pub mod assignment;
 pub mod backoff;
 pub mod checkpoint;
 pub mod checkpoint_consumer;
+pub mod classic_consumer;
 pub mod classic_producer;
 pub mod compression;
 pub mod connection;

@@ -18,37 +18,39 @@
 //! The links of a task's segment consumers to their brokers (docs/5-segment-engine.md §1).
 //!
 //! For each segment consumer its task asks for, [`Links`] looks up the topic, connects, and subscribes the consumer
-//! there. It then sends the consumer's commands on that connection, asks it for the segment's last message id, hands
-//! back what the broker pushes for it, and closes it. It knows nothing of layouts or assignments: a consumer is known by
-//! its segment and the generation of its subscription, whatever the task follows to decide on them.
+//! there. It then sends the consumer's commands on that connection, asks the broker what the consumer asks (the
+//! segment's last message id, a seek, an unsubscribe), hands back what the broker pushes for it, and closes it. It
+//! knows nothing of layouts or assignments: a consumer is known by its segment and the generation of its subscription,
+//! whatever the task follows to decide on them.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{self, Future};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use apache_pulsar_protocol::connection::IdKind;
+use apache_pulsar_protocol::consumer_machine::{Answer, Ask};
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseConsumer, CommandGetLastMessageId};
+use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseConsumer, CommandGetLastMessageId, CommandUnsubscribe};
 use buffa::MessageView;
 use futures_channel::mpsc;
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
 use crate::conn::{ConnHandle, Push};
+use crate::error::{Error, ErrorKind, Result};
 use crate::local::LocalClient;
 
 /// A subscribe under way.
 type Attempt = Pin<Box<dyn Future<Output = Subscribed>>>;
 type Closing = Pin<Box<dyn Future<Output = (u64, u64)>>>;
-/// A last message id asked for a segment's subscription of a generation: the id, or `None` if the broker didn't give
-/// it.
-type Asking = Pin<Box<dyn Future<Output = (u64, u64, Option<EntryId>)>>>;
+/// What a segment's subscription of a generation was asked: the broker's answer.
+type Asking = Pin<Box<dyn Future<Output = (u64, u64, Answer)>>>;
 type Pushes = Pin<Box<dyn Stream<Item = (u64, u64, Push)>>>;
 /// Where a subscribe in flight registered its consumer id, once it did.
 type Registering = Rc<RefCell<Option<(ConnHandle, u64)>>>;
@@ -143,8 +145,8 @@ impl Links {
         self.closes.poll_next_unpin(cx)
     }
 
-    /// A last message id asked for, with its segment and generation: the id, or `None` if the broker didn't give it.
-    pub fn poll_last_message_id(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64, Option<EntryId>)>> {
+    /// The answer to what a segment consumer's subscription was asked, with its segment and generation.
+    pub fn poll_answer(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64, Answer)>> {
         self.asks.poll_next_unpin(cx)
     }
 
@@ -172,14 +174,19 @@ impl Links {
         let _ = link.connection.send(command);
     }
 
-    /// Asks for the segment's last message id on its consumer's connection. Without a link, the connection just went:
-    /// the task heard it from the pushes, and its consumer forgot what it asked.
-    pub fn get_last_message_id(&mut self, segment: u64, generation: u64) {
-        let Some(link) = self.links.get(&segment) else { return };
+    /// Asks the broker `ask` for the segment consumer's subscription of `generation`, on its connection. Without that
+    /// link, the connection just went, as the task heard from the pushes: the answer is at once that there is none.
+    pub fn ask(&mut self, segment: u64, generation: u64, ask: Ask) {
+        let Some(link) = self.links.get(&segment).filter(|link| link.generation == generation) else {
+            let gone = Err(Error::new(ErrorKind::NotConnected, "the consumer's connection closed"));
+            self.asks.push(Box::pin(future::ready((segment, generation, answer(&ask, gone)))));
+            return;
+        };
         let (connection, consumer_id) = (link.connection.clone(), link.consumer_id);
         self.asks.push(Box::pin(async move {
-            let response = connection.request(move |request_id| last_message_id_command(consumer_id, request_id)).await;
-            (segment, generation, response.ok().and_then(|frame| last_message_id(&frame)))
+            let command = ask.clone();
+            let response = connection.request(move |request_id| ask_command(command, consumer_id, request_id)).await;
+            (segment, generation, answer(&ask, response))
         }));
     }
 
@@ -221,13 +228,22 @@ async fn subscribe(
     let link = Link { generation, connection, consumer_id };
     command.subscribe.get_or_insert_default().consumer_id = consumer_id;
     *registered.borrow_mut() = Some((link.connection.clone(), consumer_id));
-    link.connection
+    let response = link
+        .connection
         .request(move |request_id| {
             let mut command = command;
             command.subscribe.get_or_insert_default().request_id = request_id;
             command
         })
-        .await?;
+        .await;
+    if let Err(error) = &response
+        && error.kind() == ErrorKind::Timeout
+    {
+        // The broker may still create the consumer, and one it keeps would refuse the next subscribe to an Exclusive
+        // subscription. Java's v4 consumer closes it on the same connection, without waiting.
+        link.connection.send_request(move |request_id| close_command(consumer_id, request_id));
+    }
+    response?;
     Ok((link, pushes))
 }
 
@@ -239,11 +255,32 @@ fn close_command(consumer_id: u64, request_id: u64) -> BaseCommand {
     }
 }
 
-fn last_message_id_command(consumer_id: u64, request_id: u64) -> BaseCommand {
-    BaseCommand {
-        r#type: Type::GET_LAST_MESSAGE_ID.into(),
-        getLastMessageId: CommandGetLastMessageId { consumer_id, request_id, ..Default::default() }.into(),
-        ..Default::default()
+/// The request that asks the broker `ask` for the consumer `consumer_id`.
+fn ask_command(ask: Ask, consumer_id: u64, request_id: u64) -> BaseCommand {
+    match ask {
+        Ask::LastMessageId => BaseCommand {
+            r#type: Type::GET_LAST_MESSAGE_ID.into(),
+            getLastMessageId: CommandGetLastMessageId { consumer_id, request_id, ..Default::default() }.into(),
+            ..Default::default()
+        },
+        Ask::Seek(mut command) => {
+            command.seek.get_or_insert_default().request_id = request_id;
+            *command
+        }
+        Ask::Unsubscribe => BaseCommand {
+            r#type: Type::UNSUBSCRIBE.into(),
+            unsubscribe: CommandUnsubscribe { consumer_id, request_id, ..Default::default() }.into(),
+            ..Default::default()
+        },
+    }
+}
+
+/// The answer to `ask`, from the broker's response or the request's failure.
+fn answer(ask: &Ask, response: Result<Frame>) -> Answer {
+    match ask {
+        Ask::LastMessageId => Answer::LastMessageId(response.ok().and_then(|frame| last_message_id(&frame))),
+        Ask::Seek(_) => Answer::Sought(response.map(drop).map_err(RegisterError::from)),
+        Ask::Unsubscribe => Answer::Unsubscribed(response.map(drop).map_err(RegisterError::from)),
     }
 }
 

@@ -822,6 +822,21 @@ fn a_seek_starts_a_subscription_again_at_an_entry() {
     }
 }
 
+/// A seek the broker fails moves nothing: the consumer stays, and the next seek moves the subscription.
+#[test]
+fn a_failed_seek_moves_nothing() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    subscribe(&mut world, conn, shared(SUB, 1));
+    world.fail_seeks.push_back(ServerError::UnknownError);
+    let refused = seek(&mut world, conn, 1, id(0));
+    assert_eq!((types(&refused), refused[0].error.error), (vec![Type::ERROR], ServerError::UnknownError));
+    assert_eq!(world.consumer_count(TOPIC, 0, SUB), 1);
+    let moved = seek(&mut world, conn, 1, id(0));
+    assert_eq!(types(&moved), [Type::CLOSE_CONSUMER, Type::SUCCESS]);
+}
+
 /// The broker refuses a seek or an unsubscribe of a consumer that the connection doesn't have.
 #[test]
 fn an_unknown_consumer_neither_seeks_nor_unsubscribes() {

@@ -326,7 +326,7 @@ subscription. Failover moves the active consumer when it closes. Seek works by i
 In progress, in eight parts: Failover and `Key_Shared` by key, in the engine; acks and redelivery, then seek,
 unsubscribe and permits, in the engine, in two; one consumer task in core, then the classic consumer's machine, in two;
 the classic crate's consumer on a topic that isn't partitioned, and its checks against real brokers, in two; and
-partitioned topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first four are
+partitioned topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first five are
 in.
 `SegmentConsumer` subscribes Failover, and passes on what the broker says of the active consumer for its current
 subscription; it subscribes `Key_Shared` by key, auto-split, Java's default, or with sticky ranges, checked as Java's
@@ -344,7 +344,9 @@ through the broker's refusals, as Java v4's does. On a seek, the simulated broke
 as 4.0 and 5.0 do: every one, but only Failover's active one ([5](docs/5-segment-engine.md) §3). The Queue and
 Checkpoint consumers' task is in core, as the producers' is: it runs any consumer `Machine`, and a Checkpoint consumer
 in a group registers with the topic's controller through what `apache-pulsar` gives the task
-([9](docs/9-classic-api.md) §7).
+([9](docs/9-classic-api.md) §7). `ClassicConsumer` runs a `SegmentConsumer` on a topic that isn't partitioned, as that
+task's `Machine`. The task tells the application how its seeks and unsubscribes went, and passes Failover's news of
+the active consumer to a listener; its links close a subscribe that times out, as Java v4 does.
 
 ### 4. Several topics, and the reader
 

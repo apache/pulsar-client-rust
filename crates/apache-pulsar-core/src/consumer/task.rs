@@ -15,15 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The task that runs one consumer on its loop: `apache-pulsar`'s Queue or Checkpoint consumer
-//! (docs/9-classic-api.md §7).
+//! The task that runs one consumer on its loop: `apache-pulsar`'s Queue or Checkpoint consumer, or the classic
+//! consumer (docs/9-classic-api.md §7).
 //!
 //! It owns the sans-IO consumer, a [`Machine`], and the stream of its updates (the layouts it follows), and does what
 //! the consumer asks: its segments' consumers are looked up, connected, subscribed, sent their flows, acks and
-//! redelivery requests, asked for their last message ids and closed through their [`Links`]. It feeds back the
-//! outcome, the commands the brokers push for each segment's consumer, the updates and the passing of time. It hands
-//! the application its messages as receives ask for them, in the order they asked, and does on the consumer what the
-//! application asks: its acks, its checkpoints, its close. Everything is polled from one future.
+//! redelivery requests, asked for their last message ids, seeks and unsubscribes, and closed through their [`Links`].
+//! It feeds back the outcome, the commands the brokers push for each segment's consumer, the broker's answers, the
+//! updates and the passing of time. It hands the application its messages as receives ask for them, in the order they
+//! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
+//! its close. It tells the application how each seek and unsubscribe went, and passes the news of Failover's active
+//! consumer to its [`Listener`]. Everything is polled from one future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
@@ -34,6 +36,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use apache_pulsar_protocol::consumer::{SeekError, UnsubscribeError};
 use apache_pulsar_protocol::consumer_machine::{Action, Machine};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::frame::Frame;
@@ -58,6 +61,14 @@ pub(crate) enum Request<M> {
     Return(Delivery),
     /// Something to do on the consumer, with the time: an ack, a negative ack, a checkpoint.
     Apply(Work<M>),
+    /// A seek to start on the consumer, answered once [`Action::Sought`] tells how it went, or at once if refused.
+    Seek { seek: Start<M, SeekError>, reply: oneshot::Sender<std::result::Result<(), SeekError>> },
+    /// An unsubscribe to start on the consumer, answered once [`Action::Unsubscribed`] tells how it went, or at once if
+    /// refused.
+    Unsubscribe {
+        unsubscribe: Start<M, UnsubscribeError>,
+        reply: oneshot::Sender<std::result::Result<(), UnsubscribeError>>,
+    },
     /// `None` when the last handle dropped, or the client is closing: close in the background.
     Close { reply: Option<oneshot::Sender<Result<()>>> },
 }
@@ -65,11 +76,21 @@ pub(crate) enum Request<M> {
 /// What the application does on the consumer `M`.
 pub(crate) type Work<M> = Box<dyn FnOnce(&mut M, Instant) + Send>;
 
+/// What starts an operation on the consumer `M` whose end comes later, as an action, or refuses it.
+pub(crate) type Start<M, E> = Box<dyn FnOnce(&mut M, Instant) -> std::result::Result<(), E> + Send>;
+
+/// What hears the news of Failover's active consumer, for a consumer that passes it on
+/// ([`Action::ActiveConsumerChange`]): the segment, and whether its consumer is the active one.
+pub type Listener = Box<dyn FnMut(u64, bool)>;
+
 /// The answer to a receive: its messages, and what to undo on the consumer if they come back
 /// ([`Machine::undeliver`]).
 pub(crate) struct Delivery {
     pub(crate) messages: Vec<Delivered>,
     undo: Vec<(i64, u64, EntryId)>,
+    /// How many seeks had moved the subscription when the receive was answered: messages that come back from before
+    /// a seek go.
+    seeks: u64,
 }
 
 /// What a consumer's updates come from: the layout watch of a consumer that follows the topic's layouts.
@@ -105,6 +126,7 @@ pub(crate) struct Task<M: Machine> {
     client: LocalClient,
     updates: Updates<M>,
     controller: Option<Box<dyn Controller<M>>>,
+    listener: Option<Listener>,
     /// The client keeps a sender of its own, to close the consumer: the channel doesn't end while the task runs.
     requests: mpsc::UnboundedReceiver<Request<M>>,
     links: Links,
@@ -115,6 +137,11 @@ pub(crate) struct Task<M: Machine> {
     /// The schemas the messages were written with, for a consumer that decodes with them.
     writers: Writers,
     subscribed: Option<oneshot::Sender<Result<()>>>,
+    /// The seeks and unsubscribes under way, in the order they started.
+    seeking: VecDeque<oneshot::Sender<std::result::Result<(), SeekError>>>,
+    unsubscribing: VecDeque<oneshot::Sender<std::result::Result<(), UnsubscribeError>>>,
+    /// How many seeks moved the subscription.
+    seeks: u64,
     close_replies: Vec<oneshot::Sender<Result<()>>>,
     closed: bool,
     timer: Option<(Instant, Sleep)>,
@@ -135,16 +162,26 @@ impl<M: Machine> Task<M> {
             client,
             updates,
             controller,
+            listener: None,
             requests,
             links: Links::default(),
             waiters: VecDeque::new(),
             returned: VecDeque::new(),
             writers,
             subscribed: Some(subscribed),
+            seeking: VecDeque::new(),
+            unsubscribing: VecDeque::new(),
+            seeks: 0,
             close_replies: Vec::new(),
             closed: false,
             timer: None,
         }
+    }
+
+    /// Passes the news of Failover's active consumer to `listener`, for a consumer that passes it on.
+    pub(crate) fn with_listener(mut self, listener: Option<Listener>) -> Self {
+        self.listener = listener;
+        self
     }
 
     /// Runs the consumer until it is closed.
@@ -165,7 +202,9 @@ impl<M: Machine> Task<M> {
             progressed |= self.poll_subscriptions(cx);
             progressed |= self.poll_pushes(cx);
             progressed |= self.poll_closes(cx);
-            progressed |= self.poll_asks(cx);
+            // After the pushes: what the broker sent before an answer reaches the consumer first, as the messages from
+            // before a seek must.
+            progressed |= self.poll_answers(cx);
             // Before the timer: a receive whose time is up takes the messages in first.
             progressed |= self.serve();
             // After serving, which may start a fetch.
@@ -195,6 +234,18 @@ impl<M: Machine> Task<M> {
                 }
                 Request::Return(delivery) => self.take_back(delivery),
                 Request::Apply(apply) => apply(&mut self.consumer, Instant::now()),
+                Request::Seek { seek, reply } => match seek(&mut self.consumer, Instant::now()) {
+                    Ok(()) => self.seeking.push_back(reply),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                },
+                Request::Unsubscribe { unsubscribe, reply } => match unsubscribe(&mut self.consumer, Instant::now()) {
+                    Ok(()) => self.unsubscribing.push_back(reply),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                },
                 Request::Close { reply } => {
                     self.close_replies.extend(reply);
                     self.consumer.close();
@@ -254,8 +305,12 @@ impl<M: Machine> Task<M> {
                 self.consumer.on_message(segment, generation, &command.message, section);
             }
             EnumValue::Known(Type::REACHED_END_OF_TOPIC) => self.consumer.on_reached_end_of_topic(segment, generation),
+            EnumValue::Known(Type::ACTIVE_CONSUMER_CHANGE) => {
+                let active = command.active_consumer_change.is_active == Some(true);
+                self.consumer.on_active_consumer_change(segment, generation, active);
+            }
             // The broker closed the consumer (an unload, a deleted segment) or moved the topic: the only other
-            // commands it pushes to a Shared consumer or a reader.
+            // commands it pushes to a consumer.
             _ => self.unlink(segment, generation),
         }
     }
@@ -276,11 +331,11 @@ impl<M: Machine> Task<M> {
         progressed
     }
 
-    fn poll_asks(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_answers(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        while let Poll::Ready(Some((segment, generation, id))) = self.links.poll_last_message_id(cx) {
+        while let Poll::Ready(Some((segment, generation, answer))) = self.links.poll_answer(cx) {
             progressed = true;
-            self.consumer.on_last_message_id(segment, generation, id, Instant::now());
+            self.consumer.on_answer(segment, generation, answer, Instant::now());
         }
         progressed
     }
@@ -357,7 +412,7 @@ impl<M: Machine> Task<M> {
     /// next ones.
     fn answer(&mut self, waiter: Waiter) {
         let undo = self.deliver(&waiter.got);
-        if let Err(delivery) = waiter.reply.send(Delivery { messages: waiter.got, undo }) {
+        if let Err(delivery) = waiter.reply.send(Delivery { messages: waiter.got, undo, seeks: self.seeks }) {
             self.take_back(delivery);
         }
     }
@@ -378,8 +433,11 @@ impl<M: Machine> Task<M> {
     }
 
     /// Takes back messages that didn't reach the application, for the next receives. A Checkpoint consumer's
-    /// checkpoint names what it named before them again.
+    /// checkpoint names what it named before them again. Messages from before a seek go: the subscription moved.
     fn take_back(&mut self, delivery: Delivery) {
+        if delivery.seeks != self.seeks {
+            return;
+        }
         self.consumer.undeliver(&delivery.undo);
         for (message, _) in delivery.messages.into_iter().rev() {
             self.returned.push_front(message);
@@ -391,19 +449,16 @@ impl<M: Machine> Task<M> {
         while let Some(action) = self.consumer.poll_action() {
             progressed = true;
             match action {
-                Action::Register { generation } => {
-                    let controller = self.controller.as_mut().expect("a consumer that registers has a controller");
-                    controller.register(&self.consumer, generation);
-                }
-                Action::Unregister { generation } => {
-                    let controller = self.controller.as_mut().expect("a consumer that registers has a controller");
-                    controller.unregister(generation);
-                }
+                Action::Register { generation } => self.register(generation),
+                Action::Unregister { generation } => self.unregister(generation),
                 Action::Connect { segment, generation, topic } => self.connect(segment, generation, topic),
                 Action::Send { segment, command } => self.links.send(segment, *command),
                 Action::CloseConsumer { segment, generation } => self.close_consumer(segment, generation),
-                Action::GetLastMessageId { segment, generation } => self.links.get_last_message_id(segment, generation),
+                Action::Ask { segment, generation, ask } => self.links.ask(segment, generation, ask),
                 Action::Subscribed(result) => self.subscribed(result),
+                Action::Sought(result) => self.sought(result),
+                Action::Unsubscribed(result) => self.unsubscribed(result),
+                Action::ActiveConsumerChange { segment, active } => self.active_consumer_changed(segment, active),
                 Action::Closed => {
                     self.closed = true;
                     for reply in self.close_replies.drain(..) {
@@ -415,6 +470,18 @@ impl<M: Machine> Task<M> {
         progressed
     }
 
+    /// Registers the consumer with its controller: a Checkpoint consumer in a group.
+    fn register(&mut self, generation: u64) {
+        let controller = self.controller.as_mut().expect("a consumer that registers has a controller");
+        controller.register(&self.consumer, generation);
+    }
+
+    /// Leaves the controller.
+    fn unregister(&mut self, generation: u64) {
+        let controller = self.controller.as_mut().expect("a consumer that registers has a controller");
+        controller.unregister(generation);
+    }
+
     /// Tells whoever waits for the subscribe how it went.
     fn subscribed(&mut self, result: std::result::Result<(), RegisterError>) {
         let subscribed = self.subscribed.take().expect("a consumer subscribes once");
@@ -422,6 +489,33 @@ impl<M: Machine> Task<M> {
         // that nobody takes.
         if subscribed.send(result.map_err(subscribe_error)).is_err() {
             self.consumer.close();
+        }
+    }
+
+    /// Tells whoever waits for the seek how it went. Once the subscription moved, the messages the receives hold, and
+    /// those that came back, are from before the seek: they go, and so do those that come back later from before it.
+    fn sought(&mut self, result: std::result::Result<(), SeekError>) {
+        if result.is_ok() {
+            self.seeks += 1;
+            self.returned.clear();
+            for waiter in &mut self.waiters {
+                waiter.got.clear();
+            }
+        }
+        let reply = self.seeking.pop_front().expect("a seek waits for its answer");
+        let _ = reply.send(result);
+    }
+
+    /// Tells whoever waits for the unsubscribe how it went.
+    fn unsubscribed(&mut self, result: std::result::Result<(), UnsubscribeError>) {
+        let reply = self.unsubscribing.pop_front().expect("an unsubscribe waits for its answer");
+        let _ = reply.send(result);
+    }
+
+    /// Passes the news of Failover's active consumer to the listener, if there is one.
+    fn active_consumer_changed(&mut self, segment: u64, active: bool) {
+        if let Some(listener) = &mut self.listener {
+            listener(segment, active);
         }
     }
 

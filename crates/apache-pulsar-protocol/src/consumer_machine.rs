@@ -15,16 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The consumers as one task runs them (docs/9-classic-api.md §7): the [`QueueConsumer`] and the
-//! [`CheckpointConsumer`], through [`Machine`]. The driver feeds a consumer its updates, what happens to the consumers
-//! of its segments, each known by its `segment` and the generation of its subscription, and the passing of time. It
-//! hands the application the consumer's messages, and does what the consumer asks ([`Action`]).
+//! The consumers as one task runs them (docs/9-classic-api.md §7): the [`QueueConsumer`], the [`CheckpointConsumer`]
+//! and the [`ClassicConsumer`], through [`Machine`]. The driver feeds a consumer its updates, what happens to the
+//! consumers of its segments, each known by its `segment` and the generation of its subscription, the broker's
+//! answers to what it asks, and the passing of time. It hands the application the consumer's messages, does what the
+//! consumer asks ([`Action`]), and tells the application what the consumer has for it: how a seek or an unsubscribe
+//! went, and the news of Failover's active consumer.
 //!
 //! [`QueueConsumer`]: crate::queue_consumer::QueueConsumer
 //! [`CheckpointConsumer`]: crate::checkpoint_consumer::CheckpointConsumer
+//! [`ClassicConsumer`]: crate::classic_consumer::ClassicConsumer
 
 use std::time::Instant;
 
+use crate::consumer::{SeekError, UnsubscribeError};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::message_id::EntryId;
@@ -47,13 +51,43 @@ pub enum Action {
     /// Close the segment's consumer on the broker with `CommandCloseConsumer`, then report with
     /// [`Machine::on_closed`].
     CloseConsumer { segment: u64, generation: u64 },
-    /// Ask for the segment's last message id, with `CommandGetLastMessageId` on its consumer's subscription of
-    /// `generation`. Report with [`Machine::on_last_message_id`].
-    GetLastMessageId { segment: u64, generation: u64 },
+    /// Ask the broker something on the segment consumer's subscription of `generation`, with a request id of the
+    /// driver's. Report the answer with [`Machine::on_answer`], after all that came before it on the connection. If
+    /// that subscription is gone, as its connection just went, report at once that there is no answer.
+    Ask { segment: u64, generation: u64, ask: Ask },
     /// How the subscribe went. Not sent if the consumer is closed before.
     Subscribed(Result<(), RegisterError>),
+    /// How a seek went, for the application.
+    Sought(Result<(), SeekError>),
+    /// How an unsubscribe went, for the application.
+    Unsubscribed(Result<(), UnsubscribeError>),
+    /// The broker says whether the segment's consumer is the active one of its Failover subscription: news for the
+    /// application, each time it comes, the same news again too.
+    ActiveConsumerChange { segment: u64, active: bool },
     /// The consumer is closed: [`Machine::close`] is complete, or the subscribe failed and closed it.
     Closed,
+}
+
+/// What a consumer asks the broker on a subscription: [`Action::Ask`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    /// The segment's last message id, with `CommandGetLastMessageId`.
+    LastMessageId,
+    /// To move the subscription: the `CommandSeek` to send.
+    Seek(Box<BaseCommand>),
+    /// To remove the subscription, with `CommandUnsubscribe`.
+    Unsubscribe,
+}
+
+/// The broker's answer to an [`Ask`]: [`Machine::on_answer`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// The id, or `None` if the broker didn't give it.
+    LastMessageId(Option<EntryId>),
+    /// The broker moved the subscription, or why the seek failed.
+    Sought(Result<(), RegisterError>),
+    /// The broker removed the subscription, or why the unsubscribe failed.
+    Unsubscribed(Result<(), RegisterError>),
 }
 
 /// A sans-IO consumer as its driver runs it. See the module documentation.
@@ -92,8 +126,11 @@ pub trait Machine {
     /// Our `CommandCloseConsumer` for the segment's consumer of `generation` was answered, or its connection closed.
     fn on_closed(&mut self, segment: u64, generation: u64, now: Instant);
 
-    /// The answer to [`Action::GetLastMessageId`]: the id, or `None` if the broker didn't give it.
-    fn on_last_message_id(&mut self, _segment: u64, _generation: u64, _id: Option<EntryId>, _now: Instant) {}
+    /// The broker says whether the segment's consumer of `generation` is the active one of its Failover subscription.
+    fn on_active_consumer_change(&mut self, _segment: u64, _generation: u64, _active: bool) {}
+
+    /// The answer to [`Action::Ask`], on the segment consumer's subscription of `generation`.
+    fn on_answer(&mut self, _segment: u64, _generation: u64, _answer: Answer, _now: Instant) {}
 
     /// The next message for the application, if one is in.
     fn next_message(&mut self) -> Option<ReceivedMessage>;
