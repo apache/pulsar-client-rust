@@ -79,7 +79,7 @@ use crate::assignment::{self, Assignment, AssignmentSession, Outcome};
 use crate::backoff::{Backoff, Jitter};
 use crate::checkpoint::Checkpoint;
 use crate::consumer::{self, ConsumerOptions, SegmentConsumer, reached};
-use crate::consumer_machine::{self, Machine};
+use crate::consumer_machine::{self, Answer, Ask, Machine};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::layout::Layout;
@@ -929,8 +929,10 @@ impl Machine for CheckpointConsumer {
     }
 
     /// The consumer's own: [`CheckpointConsumer::on_last_message_id`] with an id, or
-    /// [`CheckpointConsumer::on_last_message_id_failed`].
-    fn on_last_message_id(&mut self, segment: u64, generation: u64, id: Option<EntryId>, now: Instant) {
+    /// [`CheckpointConsumer::on_last_message_id_failed`]. It asks nothing else.
+    fn on_answer(&mut self, segment: u64, generation: u64, answer: Answer, now: Instant) {
+        // It asks for nothing else.
+        let Answer::LastMessageId(id) = answer else { return };
         match id {
             Some(id) => CheckpointConsumer::on_last_message_id(self, segment, generation, id, now),
             None => self.on_last_message_id_failed(segment, generation, now),
@@ -972,7 +974,7 @@ impl Machine for CheckpointConsumer {
                 consumer_machine::Action::CloseConsumer { segment, generation }
             }
             Action::GetLastMessageId { segment, generation } => {
-                consumer_machine::Action::GetLastMessageId { segment, generation }
+                consumer_machine::Action::Ask { segment, generation, ask: Ask::LastMessageId }
             }
             Action::Subscribed(result) => consumer_machine::Action::Subscribed(result),
             Action::Closed => consumer_machine::Action::Closed,

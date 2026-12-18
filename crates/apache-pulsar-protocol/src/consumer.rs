@@ -285,12 +285,15 @@ pub enum SeekError {
     Failed(RegisterError),
 }
 
-/// Why [`SegmentConsumer::unsubscribe`] asks the broker nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why an unsubscribe failed: [`SegmentConsumer::unsubscribe`] asked the broker nothing, or the broker refused it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnsubscribeError {
     Closed,
     /// The consumer lost its connection, and hasn't subscribed again yet.
     NotSubscribed,
+    /// The broker refused it, or didn't answer: the consumer goes on as it was. Its driver reports that, not
+    /// [`SegmentConsumer::unsubscribe`].
+    Failed(RegisterError),
 }
 
 /// A seek under way.
@@ -983,6 +986,11 @@ impl SegmentConsumer {
     /// Whether it is a `Key_Shared` consumer by entry bucket, which keeps what it gave the application in order.
     fn by_bucket(&self) -> bool {
         self.options.sub_type == SubType::Key_Shared && matches!(self.options.key_shared, KeyShared::Buckets(_))
+    }
+
+    /// Whether the consumer is closed, or closing: by the application, or as it gave up.
+    pub fn is_closed(&self) -> bool {
+        matches!(self.link, Link::Abandoned { .. } | Link::Closing { .. } | Link::Closed)
     }
 
     /// Whether the consumer is closed and nothing of it is left on a connection: no subscribe or close in flight.

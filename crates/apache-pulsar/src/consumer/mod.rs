@@ -315,7 +315,7 @@ async fn subscribe_on(
     let watch = client.watches().open(&client, &topic).await?;
     let machine = QueueMachine::new(options, watch.current(), Instant::now());
     let topic = Arc::from(machine.topic());
-    let handle = Handle::start(client.core(), machine, Box::pin(watch), None, schemas).await?;
+    let handle = Handle::start(client.core(), machine, Box::pin(watch), None, None, schemas).await?;
     Ok(Link { handle, topic })
 }
 

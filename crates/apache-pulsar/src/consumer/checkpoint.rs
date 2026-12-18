@@ -260,7 +260,7 @@ async fn create_on(
             None => (Reader::new(options, start, layout, now), Box::pin(watch), None, None),
         };
     let topic = Arc::from(machine.topic());
-    let handle = Handle::start(client.core(), machine, updates, controller, schemas).await?;
+    let handle = Handle::start(client.core(), machine, updates, controller, None, schemas).await?;
     Ok(Link { handle, topic })
 }
 

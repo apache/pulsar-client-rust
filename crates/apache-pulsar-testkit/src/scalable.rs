@@ -248,6 +248,8 @@ pub struct World {
     /// While set, the answers to seeks are held back, until [`World::release_seeks`]. The broker moves the subscription
     /// and closes its consumers first, and can even answer their next subscribes before the seek.
     pub hold_seeks: bool,
+    /// Errors to answer the next seeks with, one each, instead of moving the subscription.
+    pub fail_seeks: VecDeque<ServerError>,
     /// While set, `CommandGetLastMessageId` waits unanswered until [`World::release_last_message_ids`].
     pub hold_last_message_ids: bool,
     /// Errors to answer the next `CommandGetLastMessageId` with, one each.
@@ -300,6 +302,7 @@ impl Default for World {
             fail_subscribes_to: HashMap::new(),
             hold_subscribes_to: BTreeSet::new(),
             hold_seeks: false,
+            fail_seeks: VecDeque::new(),
             hold_last_message_ids: false,
             fail_last_message_ids: VecDeque::new(),
             hold_schemas: false,

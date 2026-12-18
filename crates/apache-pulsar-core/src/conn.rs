@@ -124,6 +124,13 @@ impl ConnHandle {
         response.await.map_err(not_connected)?
     }
 
+    /// Sends a request built from its request id, and doesn't wait for the response. Nothing tells whether the
+    /// connection is gone.
+    pub fn send_request(&self, build: impl FnOnce(u64) -> BaseCommand + 'static) {
+        let (reply, _) = oneshot::channel();
+        let _ = self.inner.commands.unbounded_send(Command::Request { build: Box::new(build), reply });
+    }
+
     /// Allocates an id of `kind` on this connection, and returns it with the commands the broker pushes for it.
     /// After the connection closes, the receiver gets [`Push::Closed`] and ends. Ids are per connection: an owner
     /// that moves to another connection registers again there.

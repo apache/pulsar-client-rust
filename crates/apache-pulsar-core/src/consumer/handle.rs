@@ -16,15 +16,16 @@
 // under the License.
 
 //! A consumer's handle on its task, which the consumers of `apache-pulsar` wrap (docs/9-classic-api.md §7): it starts
-//! the task on its loop, and passes it the application's receives, what the application does on the consumer, and
-//! its close.
+//! the task on its loop, and passes it the application's receives, what the application does on the consumer, its
+//! seeks and unsubscribes, and its close.
 
 use std::time::Instant;
 
+use apache_pulsar_protocol::consumer::{SeekError, UnsubscribeError};
 use apache_pulsar_protocol::consumer_machine::Machine;
 use futures_channel::{mpsc, oneshot};
 
-use crate::consumer::task::{Controller, Delivery, Request, Task, Updates};
+use crate::consumer::task::{Controller, Delivery, Listener, Request, Task, Updates};
 use crate::consumer::writers::{Delivered, Writers};
 use crate::error::{Error, ErrorKind, Result};
 use crate::local::LocalClient;
@@ -47,18 +48,21 @@ impl<M> Drop for Handle<M> {
 impl<M: Machine + 'static> Handle<M> {
     /// Starts `consumer`'s task on `client`'s loop, owned by the client, which closes it as it closes, and waits for
     /// the consumer to be subscribed. The task applies `updates` to it, registers it through `controller` if it asks
-    /// to, and fetches the schemas of its messages if `schemas` ([`wanted`](crate::consumer::writers::wanted)).
+    /// to, passes the news of Failover's active consumer to `listener`, and fetches the schemas of its messages if
+    /// `schemas` ([`wanted`](crate::consumer::writers::wanted)).
     pub async fn start(
         client: &LocalClient,
         consumer: M,
         updates: Updates<M>,
         controller: Option<Box<dyn Controller<M>>>,
+        listener: Option<Listener>,
         schemas: bool,
     ) -> Result<Self> {
         let (requests, receiver) = mpsc::unbounded();
         let (subscribed, is_subscribed) = oneshot::channel();
         let writers = Writers::new(client.clone(), schemas);
         let task = Task::new(consumer, client.clone(), updates, controller, receiver, subscribed, writers);
+        let task = task.with_listener(listener);
         let closer = requests.clone();
         let close = move || {
             let _ = closer.unbounded_send(Request::Close { reply: None });
@@ -95,6 +99,37 @@ impl<M> Handle<M> {
             let _ = reply.send(call(consumer, now));
         })?;
         done.await.map_err(consumer_closed)
+    }
+
+    /// Moves the consumer's subscription: `seek` starts the seek on the consumer, in its task, with the time, or
+    /// refuses it. Returns how it went, once the consumer tells ([`Action::Sought`]). Fails with [`SeekError::Closed`]
+    /// once the consumer is closing or closed. The messages that the receives waiting hold, and those that come back
+    /// from receives answered before, go once the subscription moved: the next receives get what follows the seek.
+    ///
+    /// [`Action::Sought`]: apache_pulsar_protocol::consumer_machine::Action::Sought
+    pub async fn seek(
+        &self,
+        seek: impl FnOnce(&mut M, Instant) -> std::result::Result<(), SeekError> + Send + 'static,
+    ) -> std::result::Result<(), SeekError> {
+        let (reply, sought) = oneshot::channel();
+        let request = Request::Seek { seek: Box::new(seek), reply };
+        self.requests.unbounded_send(request).map_err(|_| SeekError::Closed)?;
+        sought.await.unwrap_or(Err(SeekError::Closed))
+    }
+
+    /// Removes the consumer's subscription: `unsubscribe` starts the unsubscribe on the consumer, in its task, with the
+    /// time, or refuses it. Returns how it went, once the consumer tells ([`Action::Unsubscribed`]). Fails with
+    /// [`UnsubscribeError::Closed`] once the consumer is closing or closed.
+    ///
+    /// [`Action::Unsubscribed`]: apache_pulsar_protocol::consumer_machine::Action::Unsubscribed
+    pub async fn unsubscribe(
+        &self,
+        unsubscribe: impl FnOnce(&mut M, Instant) -> std::result::Result<(), UnsubscribeError> + Send + 'static,
+    ) -> std::result::Result<(), UnsubscribeError> {
+        let (reply, unsubscribed) = oneshot::channel();
+        let request = Request::Unsubscribe { unsubscribe: Box::new(unsubscribe), reply };
+        self.requests.unbounded_send(request).map_err(|_| UnsubscribeError::Closed)?;
+        unsubscribed.await.unwrap_or(Err(UnsubscribeError::Closed))
     }
 
     /// Closes the consumer, and waits for its close. The receives waiting fail with [`ErrorKind::AlreadyClosed`].

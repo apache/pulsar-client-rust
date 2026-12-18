@@ -171,8 +171,9 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   fails if the broker refuses it, or if it keeps failing with errors worth retrying past the operation timeout. After
   that, the consumer subscribes again whenever its connection goes, after a backoff, and keeps trying through the
   broker's refusals, such as `ConsumerBusy` while the broker still has its former connection. Only a deleted topic
-  closes it. `apache-pulsar`'s segment consumers differ: a refusal closes one, and the scalable layer subscribes another
-  ([5](5-segment-engine.md) §1).
+  closes it. A subscribe that times out is closed on its connection, as Java's is, since the broker may create the
+  consumer still. `apache-pulsar`'s segment consumers differ: a refusal closes one, and the scalable layer subscribes
+  another ([5](5-segment-engine.md) §1).
 - **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, with one receive
   queue. Partitions added later are subscribed, on the same one-minute check as the producer's.
 
@@ -200,19 +201,22 @@ code is cut that way:
   (§6.1). `ClassicProducer` runs one on a topic that isn't partitioned, as Java's v4 `ProducerImpl` does, and one per
   partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
   `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for. The
-  Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs.
+  Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs. So is `ClassicConsumer`,
+  which runs one on a topic that isn't partitioned, as Java's v4 `ConsumerImpl` does.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
-  there, write to it, hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
-  controller's assignments, and the application's requests. The consumer task in core takes the layouts as a stream
-  of updates, and a Checkpoint consumer in a group registers with the topic's controller through the `Controller`
-  that `apache-pulsar` gives its task: the controller is found with the topic's layout. The Stream consumer, which
-  only follows the controller, keeps its own task in `apache-pulsar`.
+  there, write to it, ask the broker what a consumer asks (its last message id, a seek, an unsubscribe), hand back
+  what the broker pushes for it, and close it. The task keeps the layout watch, or the controller's assignments, and
+  the application's requests. The consumer task in core takes the layouts as a stream of updates, and a Checkpoint
+  consumer in a group registers with the topic's controller through the `Controller` that `apache-pulsar` gives its
+  task: the controller is found with the topic's layout. It tells the application how a seek or an unsubscribe went,
+  and passes the news of Failover's active consumer to a listener. The Stream consumer, which only follows the
+  controller, keeps its own task in `apache-pulsar`.
 - `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition counts,
-  the `Links`, the producer task, which runs either API's producer, the consumer task, which runs the Queue and
-  Checkpoint consumers, and the handles the APIs' producers and consumers hold on them, the connections and their
-  pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the producers' access
-  modes and codecs.
+  the `Links`, the producer task, which runs either API's producer, the consumer task, which runs the Queue,
+  Checkpoint and classic consumers, and the handles the APIs' producers and consumers hold on them, the connections
+  and their pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the producers'
+  access modes and codecs.
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without

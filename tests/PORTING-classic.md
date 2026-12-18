@@ -65,7 +65,7 @@ some unacknowledged; and it hashes a key sent in base64 without decoding it.
   consumer is told so before the answer. Unit: [`consumer.rs`][p-consumer] `news_of_the_active_consumer_is_passed_on`.
   Simulated cluster: [`world.rs`][tk-world] `a_failover_subscription_feeds_its_active_consumer`;
   [`subscription_types.rs`][tk-types] `the_active_consumer_of_a_partition_goes_by_priority_then_name`. The links' part,
-  passing the frame to a consumer whose subscribe is in flight, comes with part 3b, the classic consumer's machine.
+  passing the frame to a consumer whose subscribe is in flight, is part 3b's.
 - Java `KeySharedPolicyTest`, 3 tests: 2 covered and 1 Java-only. Unit: [`consumer.rs`][p-consumer]
   `a_key_shared_consumer_by_key_declares_its_policy`, `sticky_ranges_are_checked_as_javas_key_shared_policy`.
   Java-only: `testExclusiveHashRange`: Java's sticky policy keeps the ranges it is given unchecked until the builder
@@ -277,14 +277,57 @@ consumer task.
 
 ## 3b. The classic consumer's machine
 
-Not ported yet.
+Done. `ClassicConsumer` runs a `SegmentConsumer` on a topic that isn't partitioned, as the consumer task's `Machine`
+([9](../docs/9-classic-api.md) §7). Its unit tests drive it by hand, in [`classic_consumer.rs`][p-classic]; core's
+tests run it in its task over loopback, against the simulated broker, in [`tests/consumer.rs`][core-consumer], which
+has the tests named below without a file. Part 4a wraps it in the classic crate's consumer.
 
-- Java `ConsumerImplTest.testNotifyPendingReceivedCallback_*`, `testReceiveAsyncCanBeCancelled`, `testClose`,
-  `testMessageEnqueuedAfterCloseIsDiscarded`; `ConsumerCloseTest` (2: a waiting receive ends on close, and on a
-  deleted topic).
-- The links' subscribe. Go `TestGrabConn_HandlerRegisteredBeforeSubscribe`, `_MessageReceivedDuringSubscribe_NilConn`,
-  `_HandlerRemovedOnSubscribeFailure`, `_HandlerRemovedOnSubscribeTimeout` (on a timeout, the consumer is closed on the
-  same connection), and the rest of `TestGrabConn_BrokerFrameDuringSubscribe` (part 1).
+- Receives.
+  - Java `ConsumerImplTest.testNotifyPendingReceivedCallback_EmptyQueueNotThrowsException` and `_WorkNormally`
+    (covered): a message that comes while no receive waits stays for the next one, and a receive waiting gets the next
+    message. `a_message_stays_for_the_next_receive`, `a_waiting_receive_gets_the_next_message`.
+  - Java `ConsumerImplTest.testReceiveAsyncCanBeCancelled` (covered): a receive dropped while it waits is gone, and
+    nothing is lost, nor when it is dropped once answered. `a_dropped_receive_loses_nothing`.
+  - Java `_CompleteWithException` and `_CompleteWithExceptionWhenMessageIsNull` (Java-only): Java's internals complete a
+    receive with an error, or with no message. A receive here fails only once the consumer is closed.
+  - Java `_InterceptorsWorksWithPrefetchDisabled` and `testBatchReceiveAsyncCanBeCancelled` (out of scope):
+    interceptors, and batch receive.
+- Close.
+  - Java `ConsumerImplTest.testClose` (covered): a negative ack of a message the consumer never had doesn't keep it from
+    closing. `closes_after_a_negative_ack_of_a_message_it_never_had`.
+  - Java `ConsumerImplTest.testMessageEnqueuedAfterCloseIsDiscarded`, only on master (covered): a message that comes
+    once the consumer is closing is dropped. Unit: [`classic_consumer.rs`][p-classic]
+    `a_message_that_comes_after_close_is_discarded`.
+  - Java `ConsumerCloseTest.testReceiveWillDoneAfterClosedConsumer` and `testReceiveWillDoneAfterTopicDeleted`
+    (covered): a receive waiting ends once the consumer closes, or once its topic is deleted, which closes it.
+    `a_waiting_receive_ends_once_the_consumer_closes`, `a_waiting_receive_ends_once_the_topic_is_deleted`.
+- Subscribing again. Java `ConsumerImplTest.testCorrectBackoffConfiguration` (covered): the consumer waits 100 ms
+  before it subscribes again, then twice as long each time, up to 60 s. Unit: [`classic_consumer.rs`][p-classic]
+  `subscribes_again_through_refusals_until_the_topic_is_gone`, and the backoff's own `doubles_up_to_the_max`.
+- The links' subscribe.
+  - Go `TestGrabConn_HandlerRegisteredBeforeSubscribe` and the rest of `TestGrabConn_BrokerFrameDuringSubscribe` (part
+    1) (covered): the consumer listens before it subscribes, so what the broker says of Failover's active consumer
+    before it answers reaches the application. `the_news_of_the_active_consumer_reaches_the_listener`. Unit:
+    [`classic_consumer.rs`][p-classic] `passes_on_the_news_of_the_active_consumer`.
+  - Go `TestGrabConn_HandlerRemovedOnSubscribeFailure` (partly covered): a refused subscribe leaves nothing behind, and
+    the consumer subscribes again as another one. That the consumer id is unregistered isn't observable.
+    `a_refused_subscribe_leaves_nothing_behind`.
+  - Go `TestGrabConn_HandlerRemovedOnSubscribeTimeout` (covered), as Java's v4 consumer does it: a subscribe that times
+    out is closed on its connection, in case the broker creates the consumer still, and the one tried next is the only
+    one that holds a consumer. `a_subscribe_that_times_out_is_closed`.
+  - Go `TestGrabConn_MessageReceivedDuringSubscribe_NilConn` (Go-only): Go's consumer read a connection it didn't have
+    yet. Here what the broker pushes during a subscribe waits for its answer.
+- New, as no Java or Go test covers them at this layer.
+  - The task's seeks and unsubscribes. `a_seek_moves_the_subscription`,
+    `a_refused_seek_leaves_the_subscription_where_it_was`, `a_seek_drops_what_a_waiting_receive_holds`,
+    `a_seek_drops_what_a_dropped_receive_gave_back`, `a_seek_drops_what_a_receive_answered_before_it_gives_back`,
+    `an_unsubscribe_removes_the_subscription_once_the_consumer_is_its_last_one`. Unit:
+    [`classic_consumer.rs`][p-classic] `a_seek_asks_the_broker_and_ends_with_its_answer`,
+    `an_unsubscribe_closes_the_consumer_once_the_broker_removed_the_subscription`. Simulated cluster: a seek the
+    broker fails, [`world.rs`][tk-world] `a_failed_seek_moves_nothing`.
+  - A Failover consumer without a listener, as Java's v4 consumer without a `ConsumerEventListener`, drops the news of
+    the active consumer. `a_consumer_without_a_listener_works_without_the_news_of_the_active_consumer`.
+  - An ask for a consumer whose connection closed is answered at once. `an_ask_without_a_link_is_answered_at_once`.
 - `apache-pulsar`'s tests pass unchanged.
 
 ## 4a. The classic crate's consumer, on a topic that isn't partitioned
@@ -405,7 +448,9 @@ New tests, in the part named:
   `TestConsumerWithBackoffPolicy`; the `OnClose` interceptor tests; the memory-limit and auto-scaled queue tests;
   `TopicTerminated` as not retriable; a single-slot sticky range refused.
 - **Java-only.** Protocol v11 variants, Java's scheduling (`AcknowledgmentsGroupingFlushesTest`), autoscaling
-  (`ConsumerImplTest.testMaxReceiverQueueSize`), memory, buffer-release, lock and race tests.
+  (`ConsumerImplTest.testMaxReceiverQueueSize`, `testUpdateAutoScaleReceiverQueueHintRaceWithConcurrentDrain`), a null
+  schema (`testCreateConsumerWhenSchemaIsNull`), the pool's count of a connection's users
+  (`testConnectionOpenedAfterConsumerCloseReleasesConnection`), memory, buffer-release, lock and race tests.
 - **Out of scope.** What [9](../docs/9-classic-api.md) §2 leaves for later: broker-confirmed acks (Go
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
   and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
@@ -432,6 +477,8 @@ Behaviour inside step 3 that the ports pin down, with no question: redelivered m
 dropped; subscribe errors are retried as Java retries them; a consumer without a name gets one; the negative-ack delay
 is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`.
 
+[core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
+[p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
 [tk-consumer]: ../crates/apache-pulsar-testkit/tests/consumer.rs
 [tk-seek]: ../crates/apache-pulsar-testkit/tests/seek.rs

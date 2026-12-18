@@ -1,0 +1,487 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//! The consumer task running the classic consumer, over real loopback sockets, against the simulated world of
+//! `apache-pulsar-testkit`.
+//!
+//! The classic consumer's decisions are tested deterministically in the protocol crate, and the task's runs of the V5
+//! consumers in `apache-pulsar`'s tests; these tests check what the task does for the classic consumer: its receives,
+//! as Java's v4 consumer answers them, its seeks and unsubscribes, the news of Failover's active consumer, and the
+//! links' subscribe, as Go's tests check its own.
+
+use std::cell::RefCell;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use apache_pulsar_core::config::ClientOptions;
+use apache_pulsar_core::consumer::handle::Handle;
+use apache_pulsar_core::consumer::task::Listener;
+use apache_pulsar_core::consumer::writers::Delivered;
+use apache_pulsar_core::error::{ErrorKind, Result};
+use apache_pulsar_core::links::consumer::Links;
+use apache_pulsar_core::local::LocalClient;
+use apache_pulsar_protocol::classic_consumer::ClassicConsumer;
+use apache_pulsar_protocol::consumer::{ConsumerOptions, SeekError, SeekTo, UnsubscribeError};
+use apache_pulsar_protocol::consumer_machine::{Answer, Ask};
+use apache_pulsar_protocol::message_id::EntryId;
+use apache_pulsar_protocol::producer::RegisterError;
+use apache_pulsar_protocol::proto::base_command::Type;
+use apache_pulsar_protocol::proto::command_subscribe::SubType;
+use apache_pulsar_protocol::proto::{MessageMetadata, ServerError};
+use apache_pulsar_testkit::scalable::World;
+use apache_pulsar_testkit::server::WorldServer;
+use bytes::Bytes;
+
+const TOPIC: &str = "persistent://acme/sales/orders";
+
+/// A world with [`TOPIC`], which isn't partitioned.
+fn world() -> World {
+    let mut world = World::default();
+    world.create_legacy_topic(TOPIC, 0);
+    world
+}
+
+fn run<F: Future>(f: F) -> F::Output {
+    compio::runtime::Runtime::new().unwrap().block_on(f)
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A client of `server`, whose requests time out after `operation_timeout`.
+fn client(server: &WorldServer, operation_timeout: Duration) -> LocalClient {
+    let options = ClientOptions { service_url: Some(server.url()), operation_timeout, ..Default::default() };
+    LocalClient::new(options.into_config().unwrap())
+}
+
+/// A consumer of the subscription `sub` that takes two messages in at most, and asks for more after each one it
+/// hands out: the flows the world receives count them.
+fn options(sub_type: SubType) -> ConsumerOptions {
+    ConsumerOptions {
+        subscription: "sub".into(),
+        sub_type,
+        receiver_queue_size: 2,
+        operation_timeout: Duration::from_secs(10),
+        ..Default::default()
+    }
+}
+
+/// A classic consumer on [`TOPIC`], subscribed, which passes the news of Failover's active consumer to `listener`.
+async fn subscribe(
+    client: &LocalClient,
+    options: ConsumerOptions,
+    listener: Option<Listener>,
+) -> Result<Handle<ClassicConsumer>> {
+    let consumer = ClassicConsumer::new(options, TOPIC.into(), Instant::now());
+    Handle::start(client, consumer, Box::pin(futures_util::stream::pending()), None, listener, false).await
+}
+
+/// Stores `value` on [`TOPIC`], published at `time`, as another client would.
+fn publish(server: &WorldServer, value: &str, time: u64) {
+    let metadata = MessageMetadata { producer_name: "other".into(), publish_time: time, ..Default::default() };
+    server.with(|w| w.publish_raw(TOPIC, 0, metadata, Bytes::copy_from_slice(value.as_bytes())));
+}
+
+fn values(messages: &[Delivered]) -> Vec<String> {
+    messages.iter().map(|(message, _)| String::from_utf8(message.payload.to_vec()).unwrap()).collect()
+}
+
+/// The values of the next `count` messages, which come within a second.
+async fn receive(consumer: &Handle<ClassicConsumer>, count: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    values(&consumer.receive(count, Some(deadline)).await.unwrap())
+}
+
+/// Seeks `consumer` to `to`. The seek ends within 10 seconds.
+async fn seek(consumer: &Handle<ClassicConsumer>, to: SeekTo) -> std::result::Result<(), SeekError> {
+    let seek = consumer.seek(move |consumer, now| consumer.seek(to, now));
+    compio::time::timeout(Duration::from_secs(10), seek).await.expect("the seek timed out")
+}
+
+/// Unsubscribes `consumer`. The unsubscribe ends within 10 seconds.
+async fn unsubscribe(consumer: &Handle<ClassicConsumer>) -> std::result::Result<(), UnsubscribeError> {
+    let unsubscribe = consumer.unsubscribe(|consumer, _| consumer.unsubscribe());
+    compio::time::timeout(Duration::from_secs(10), unsubscribe).await.expect("the unsubscribe timed out")
+}
+
+/// Polls `future` once, which doesn't complete: a receive is then waiting in the task.
+async fn begin<F: Future + Unpin>(future: &mut F) {
+    std::future::poll_fn(|cx| {
+        assert!(Pin::new(&mut *future).poll(cx).is_pending(), "it completed at once");
+        Poll::Ready(())
+    })
+    .await;
+}
+
+/// Passes the news of Failover's active consumer, all on segment 0, to `heard`.
+fn listener(heard: &Rc<RefCell<Vec<bool>>>) -> Option<Listener> {
+    let heard = heard.clone();
+    Some(Box::new(move |segment, active| {
+        assert_eq!(segment, 0);
+        heard.borrow_mut().push(active);
+    }))
+}
+
+/// Java `ConsumerImplTest.testNotifyPendingReceivedCallback_EmptyQueueNotThrowsException`: a message that comes while
+/// no receive waits stays for the next one.
+#[test]
+fn a_message_stays_for_the_next_receive() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        publish(&server, "a", 1);
+        compio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+    });
+}
+
+/// Java `ConsumerImplTest.testNotifyPendingReceivedCallback_WorkNormally`: a receive waiting gets the next message.
+#[test]
+fn a_waiting_receive_gets_the_next_message() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut waiting = Box::pin(consumer.receive(1, None));
+        begin(&mut waiting).await;
+        publish(&server, "a", 1);
+        assert_eq!(values(&waiting.await.unwrap()), ["a"]);
+    });
+}
+
+/// Java `ConsumerImplTest.testReceiveAsyncCanBeCancelled`: a receive dropped while it waits is gone, and so is one
+/// dropped once answered, which gives its message back. Nothing is lost: the next receive gets it.
+#[test]
+fn a_dropped_receive_loses_nothing() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut dropped = Box::pin(consumer.receive(1, None));
+        begin(&mut dropped).await;
+        drop(dropped);
+        let mut answered = Box::pin(consumer.receive(1, None));
+        begin(&mut answered).await;
+        publish(&server, "a", 1);
+        // The consumer asks for a message more once it hands one out.
+        wait_until("the receive has the message", || server.received(Type::FLOW) == 2).await;
+        drop(answered);
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+    });
+}
+
+/// Java `ConsumerImplTest.testClose`: a negative ack of a message the consumer never had doesn't keep it from closing.
+#[test]
+fn closes_after_a_negative_ack_of_a_message_it_never_had() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let never = EntryId { ledger_id: 0, entry_id: 0, partition: -1, batch_index: -1, batch_size: 0 };
+        consumer.apply(move |consumer, now| consumer.negative_acknowledge(&never, now)).unwrap();
+        consumer.close().await.unwrap();
+    });
+}
+
+/// Java `ConsumerCloseTest.testReceiveWillDoneAfterClosedConsumer`: a receive waiting ends once the consumer closes.
+#[test]
+fn a_waiting_receive_ends_once_the_consumer_closes() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut waiting = Box::pin(consumer.receive(1, None));
+        begin(&mut waiting).await;
+        consumer.close().await.unwrap();
+        assert_eq!(waiting.await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+    });
+}
+
+/// Java `ConsumerCloseTest.testReceiveWillDoneAfterTopicDeleted`: a receive waiting ends once the topic is deleted,
+/// which closes the consumer.
+#[test]
+fn a_waiting_receive_ends_once_the_topic_is_deleted() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut waiting = Box::pin(consumer.receive(1, None));
+        begin(&mut waiting).await;
+        server.with(|w| w.delete_segment(TOPIC, 0));
+        assert_eq!(waiting.await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+    });
+}
+
+/// A seek moves the subscription, to a publish time or after a message: the next receives get what follows it. One
+/// more is refused while it is under way, and any once the consumer is closed.
+#[test]
+fn a_seek_moves_the_subscription() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        for (value, time) in [("a", 1), ("b", 2), ("c", 3)] {
+            publish(&server, value, time);
+        }
+        let first = consumer.receive(3, Some(Instant::now() + Duration::from_secs(1))).await.unwrap();
+        assert_eq!(values(&first), ["a", "b", "c"]);
+        seek(&consumer, SeekTo::PublishTime(2)).await.unwrap();
+        assert_eq!(receive(&consumer, 2).await, ["b", "c"]);
+
+        server.with(|w| w.hold_seeks = true);
+        let a = first[0].0.id.entry;
+        let mut seeking = Box::pin(seek(&consumer, SeekTo::Message(a)));
+        begin(&mut seeking).await;
+        let again = seek(&consumer, SeekTo::PublishTime(1)).await;
+        assert_eq!(again, Err(SeekError::InProgress));
+        wait_until("the broker has the seek", || server.received(Type::SEEK) == 2).await;
+        server.with(|w| {
+            w.hold_seeks = false;
+            w.release_seeks();
+        });
+        seeking.await.unwrap();
+        assert_eq!(receive(&consumer, 2).await, ["b", "c"]);
+
+        consumer.close().await.unwrap();
+        let closed = seek(&consumer, SeekTo::PublishTime(1)).await;
+        assert_eq!(closed, Err(SeekError::Closed));
+    });
+}
+
+/// A seek the broker refuses, as it refuses one while it moves the subscription already, leaves the subscription where
+/// it was, as Java's v4 consumer does: a receive waiting keeps what it holds, and the next seek moves the subscription.
+#[test]
+fn a_refused_seek_leaves_the_subscription_where_it_was() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut batch = Box::pin(consumer.receive(3, Some(Instant::now() + Duration::from_secs(10))));
+        begin(&mut batch).await;
+        publish(&server, "a", 1);
+        publish(&server, "b", 2);
+        wait_until("the receive holds both", || server.received(Type::FLOW) == 3).await;
+        server.with(|w| w.fail_seeks.push_back(ServerError::UnknownError));
+        let refused = seek(&consumer, SeekTo::PublishTime(1)).await.unwrap_err();
+        let failed = matches!(&refused, SeekError::Failed(RegisterError::Server { error, .. })
+            if *error == ServerError::UnknownError);
+        assert!(failed, "{refused:?}");
+        publish(&server, "c", 3);
+        assert_eq!(values(&batch.await.unwrap()), ["a", "b", "c"]);
+        seek(&consumer, SeekTo::PublishTime(1)).await.unwrap();
+        assert_eq!(receive(&consumer, 2).await, ["a", "b"]);
+    });
+}
+
+/// A seek drops the messages that a receive waiting for more holds: they are from before it. The receive gets what
+/// follows the seek instead.
+#[test]
+fn a_seek_drops_what_a_waiting_receive_holds() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut batch = Box::pin(consumer.receive(3, Some(Instant::now() + Duration::from_secs(10))));
+        begin(&mut batch).await;
+        publish(&server, "a", 1);
+        publish(&server, "b", 2);
+        wait_until("the receive holds both", || server.received(Type::FLOW) == 3).await;
+        seek(&consumer, SeekTo::Message(EntryId::EARLIEST)).await.unwrap();
+        publish(&server, "c", 3);
+        assert_eq!(values(&batch.await.unwrap()), ["a", "b", "c"]);
+    });
+}
+
+/// A seek drops the messages that a receive dropped once answered gave back before it: they are from before the seek.
+/// The next receive gets what follows the seek.
+#[test]
+fn a_seek_drops_what_a_dropped_receive_gave_back() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut answered = Box::pin(consumer.receive(1, None));
+        begin(&mut answered).await;
+        publish(&server, "a", 1);
+        wait_until("the receive has the message", || server.received(Type::FLOW) == 2).await;
+        drop(answered);
+        seek(&consumer, SeekTo::Message(EntryId::EARLIEST)).await.unwrap();
+        publish(&server, "b", 2);
+        assert_eq!(receive(&consumer, 2).await, ["a", "b"]);
+    });
+}
+
+/// A seek drops the messages that a receive answered before it gives back after it, as the application dropped it:
+/// they are from before the seek. The next receive gets what follows the seek.
+#[test]
+fn a_seek_drops_what_a_receive_answered_before_it_gives_back() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let mut answered = Box::pin(consumer.receive(1, None));
+        begin(&mut answered).await;
+        publish(&server, "a", 1);
+        wait_until("the receive has the message", || server.received(Type::FLOW) == 2).await;
+        seek(&consumer, SeekTo::Message(EntryId::EARLIEST)).await.unwrap();
+        drop(answered);
+        publish(&server, "b", 2);
+        assert_eq!(receive(&consumer, 2).await, ["a", "b"]);
+    });
+}
+
+/// An unsubscribe removes the subscription and closes the consumer, but the broker refuses it unless the consumer is
+/// the subscription's last one: the consumer then goes on as it was. It is refused while the consumer subscribes again.
+#[test]
+fn an_unsubscribe_removes_the_subscription_once_the_consumer_is_its_last_one() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Shared), None).await.unwrap();
+        let other = subscribe(&client, options(SubType::Shared), None).await.unwrap();
+        let refused = unsubscribe(&consumer).await.unwrap_err();
+        let shared = matches!(&refused, UnsubscribeError::Failed(RegisterError::Server { error, .. })
+            if *error == ServerError::MetadataError);
+        assert!(shared, "{refused:?}");
+        other.close().await.unwrap();
+        server.with(|w| {
+            w.hold_subscribes = true;
+            w.unload(TOPIC, 0);
+        });
+        wait_until("the consumer subscribes again", || server.received(Type::SUBSCRIBE) == 3).await;
+        let subscribing = unsubscribe(&consumer).await;
+        assert_eq!(subscribing, Err(UnsubscribeError::NotSubscribed));
+        server.with(|w| {
+            w.hold_subscribes = false;
+            w.release_subscribes();
+        });
+        publish(&server, "a", 1);
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+
+        unsubscribe(&consumer).await.unwrap();
+        assert_eq!(server.with(|w| w.consumer_count(TOPIC, 0, "sub")), 0);
+        assert_eq!(consumer.receive(1, None).await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+        let again = unsubscribe(&consumer).await;
+        assert_eq!(again, Err(UnsubscribeError::Closed));
+    });
+}
+
+/// Go `TestGrabConn_HandlerRegisteredBeforeSubscribe` and `TestGrabConn_BrokerFrameDuringSubscribe`: the broker tells a
+/// consumer that joins a Failover subscription without becoming its active one so before it answers the subscribe,
+/// and the news reaches the application all the same. Then each change reaches the consumers it concerns.
+#[test]
+fn the_news_of_the_active_consumer_reaches_the_listener() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let failover = |priority| ConsumerOptions { priority_level: Some(priority), ..options(SubType::Failover) };
+        let (first_heard, second_heard) = (Rc::default(), Rc::default());
+        let first = subscribe(&client, failover(0), listener(&first_heard)).await.unwrap();
+        wait_until("the first consumer is active", || *first_heard.borrow() == [true]).await;
+        let second = subscribe(&client, failover(1), listener(&second_heard)).await.unwrap();
+        assert_eq!(*second_heard.borrow(), [false]);
+        first.close().await.unwrap();
+        wait_until("the second consumer is active", || *second_heard.borrow() == [false, true]).await;
+        assert_eq!(*first_heard.borrow(), [true]);
+        second.close().await.unwrap();
+    });
+}
+
+/// The news of Failover's active consumer goes nowhere for a consumer without a listener, as it does for Java's v4
+/// consumer without a `ConsumerEventListener`. The consumer works all the same.
+#[test]
+fn a_consumer_without_a_listener_works_without_the_news_of_the_active_consumer() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Failover), None).await.unwrap();
+        // The broker tells it it is the active consumer before it delivers.
+        publish(&server, "a", 1);
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+    });
+}
+
+/// Go `TestGrabConn_HandlerRemovedOnSubscribeFailure`: a subscribe the broker refuses leaves nothing behind. The
+/// consumer subscribes again, as another consumer, and works.
+#[test]
+fn a_refused_subscribe_leaves_nothing_behind() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        server.with(|w| w.fail_subscribes.push_back(ServerError::ServiceNotReady));
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let ids: Vec<u64> =
+            server.with(|w| w.received(Type::SUBSCRIBE).iter().map(|c| c.subscribe.consumer_id).collect());
+        assert!(ids.len() == 2 && ids[0] != ids[1], "{ids:?}");
+        assert_eq!(server.with(|w| w.consumer_count(TOPIC, 0, "sub")), 1);
+        // Only a subscribe that times out may have created a consumer.
+        assert_eq!(server.received(Type::CLOSE_CONSUMER), 0);
+        publish(&server, "a", 1);
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+    });
+}
+
+/// Go `TestGrabConn_HandlerRemovedOnSubscribeTimeout`, as Java's v4 consumer does it: once a subscribe times out, the
+/// consumer is closed on the same connection, in case the broker creates it still, and the subscribe it tries next is
+/// the only one that holds a consumer.
+#[test]
+fn a_subscribe_that_times_out_is_closed() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        server.with(|w| w.hold_subscribes = true);
+        // The client's requests time out at once; the consumer keeps trying.
+        let client = client(&server, Duration::from_millis(300));
+        let release = async {
+            wait_until("the subscribe that timed out is closed", || server.received(Type::CLOSE_CONSUMER) == 1).await;
+            server.with(|w| {
+                w.hold_subscribes = false;
+                w.release_subscribes();
+            });
+        };
+        let (consumer, ()) =
+            futures_util::future::join(subscribe(&client, options(SubType::Exclusive), None), release).await;
+        let consumer = consumer.unwrap();
+        let (subscribes, closed) = server.with(|w| {
+            let subscribes: Vec<u64> = w.received(Type::SUBSCRIBE).iter().map(|c| c.subscribe.consumer_id).collect();
+            (subscribes, w.received(Type::CLOSE_CONSUMER)[0].close_consumer.consumer_id)
+        });
+        assert!(subscribes.len() == 2 && subscribes[0] == closed, "{subscribes:?}, closed {closed}");
+        assert_eq!(server.with(|w| w.consumer_count(TOPIC, 0, "sub")), 1);
+        publish(&server, "a", 1);
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+    });
+}
+
+/// An ask for a consumer whose link is gone, as its connection closed, is answered at once, as Java's v4 consumer fails
+/// a seek on a closed connection: nothing waits for an answer that can't come.
+#[test]
+fn an_ask_without_a_link_is_answered_at_once() {
+    run(async {
+        let mut links = Links::default();
+        links.ask(0, 1, Ask::Unsubscribe);
+        let answer = std::future::poll_fn(|cx| links.poll_answer(cx)).await;
+        let unavailable = matches!(answer, Some((0, 1, Answer::Unsubscribed(Err(RegisterError::Unavailable(_))))));
+        assert!(unavailable, "{answer:?}");
+    });
+}

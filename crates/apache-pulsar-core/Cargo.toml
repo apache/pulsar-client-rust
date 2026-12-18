@@ -27,6 +27,8 @@ rust-version.workspace = true
 readme = "README.md"
 keywords = ["pulsar", "messaging", "pubsub"]
 categories = ["network-programming", "asynchronous"]
+# The tests need the unpublished testkit: they stay out of the package.
+exclude = ["/tests"]
 
 [lints]
 workspace = true
@@ -58,6 +60,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 apache-avro = { version = "0.23", features = ["derive"] }
+apache-pulsar-testkit = { path = "../apache-pulsar-testkit" }
 buffa-types = { version = "=0.9.2", features = ["reflect"] }
 prost-types = "0.14"
 serde = { version = "1", features = ["derive"] }

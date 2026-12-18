@@ -177,6 +177,9 @@ impl World {
         let Some((topic, segment, name)) = self.consumer(conn, seek.consumer_id) else {
             return self.push(conn, reply::error(seek.request_id, ServerError::MetadataError, "Consumer not found"));
         };
+        if let Some(error) = self.fail_seeks.pop_front() {
+            return self.push(conn, reply::error(seek.request_id, error, "the seek failed"));
+        }
         let seg = &self.topics[&topic].segments[&segment];
         let (ledger, entries) = (seg.ledger_id, &seg.entries);
         let start = match seek.message_id.as_option() {
