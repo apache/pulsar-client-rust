@@ -445,6 +445,49 @@ fn the_blocking_api_sends_and_flushes() {
     assert_eq!(rt.block_on(async { stored_values(&server) }), ["a", "b", "c", "d"]);
 }
 
+/// A thread that panics while it holds a producer unwinds as it would holding anything else: the producer closes on
+/// its loop as it drops, and the process lives on. An abort would take the whole test binary with it, so the test runs
+/// itself again in a child process, and checks how that one exits.
+#[test]
+fn a_thread_that_panics_holding_a_producer_unwinds() {
+    const CHILD: &str = "APACHE_PULSAR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test = "producer_tests::a_thread_that_panics_holding_a_producer_unwinds";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let output = format!("{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        // A child that ran no test would exit well too.
+        let passed = child.status.success() && output.contains("1 passed");
+        assert!(passed, "the child process failed: {}\n{output}", child.status);
+        return;
+    }
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (server, url) = rt.block_on(async {
+        let server = WorldServer::start(world()).await;
+        let url = server.url();
+        (server, url)
+    });
+    let client = on_another_thread(&rt, || {
+        futures_executor::block_on(async {
+            let client = PulsarClient::builder().service_url(url).build().await.unwrap();
+            let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _held = producer;
+                panic!("a panic while holding a producer");
+            }));
+            assert!(panicked.is_err());
+            client
+        })
+    });
+    rt.block_on(async {
+        wait_until("the dropped producer closed", || server.received(Type::CLOSE_PRODUCER) == 1).await;
+        client.close().await.unwrap();
+    });
+}
+
 #[test]
 fn the_client_builder_takes_java_v4s_settings() {
     run(async {

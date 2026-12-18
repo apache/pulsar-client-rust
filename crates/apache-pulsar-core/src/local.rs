@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
+use std::thread::ThreadId;
 use std::time::Instant;
 
 use compio::runtime::JoinHandle;
@@ -109,7 +111,7 @@ impl LocalClient {
         self.check_open()?;
         let mut tasks = self.inner.tasks.borrow_mut();
         tasks.retain(|(_, task)| !task.is_finished());
-        tasks.push((Box::new(close), compio::runtime::spawn(task)));
+        tasks.push((Box::new(close), compio::runtime::spawn(wake_from_any_thread(task))));
         Ok(())
     }
 
@@ -229,6 +231,47 @@ impl LocalClient {
 
     pub fn pool(&self) -> &Pool {
         &self.inner.pool
+    }
+}
+
+/// Runs `task` with a waker that any thread can wake it with, also one that is unwinding from a panic: compio-executor
+/// 0.1 aborts the process when such a thread wakes a task of another thread's runtime (compio-rs/compio#1089, fixed
+/// in 0.2), as an application thread does when it panics holding a thread-safe producer or consumer, whose handle
+/// asks its task to close as it drops.
+async fn wake_from_any_thread(task: impl Future<Output = ()>) {
+    let mut task = std::pin::pin!(task);
+    let mut relay = None;
+    std::future::poll_fn(|cx| {
+        // compio polls a task on its runtime's thread, with the same waker every time: the relay passes the wakes on
+        // to it.
+        let relay = relay.get_or_insert_with(|| {
+            Waker::from(Arc::new(Relay { task: cx.waker().clone(), home: std::thread::current().id() }))
+        });
+        task.as_mut().poll(&mut Context::from_waker(relay))
+    })
+    .await
+}
+
+/// A task's waker, which [`wake_from_any_thread`] gives its task: it wakes the task from the waking thread, unless that
+/// is another thread than the task's and unwinding, which leaves the wake to a thread of its own.
+struct Relay {
+    task: Waker,
+    /// The thread of the task's runtime: compio lets it wake its own tasks while it unwinds.
+    home: ThreadId,
+}
+
+impl Wake for Relay {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !std::thread::panicking() || std::thread::current().id() == self.home {
+            return self.task.wake_by_ref();
+        }
+        let task = self.task.clone();
+        // Without a thread, the wake is lost: the task waits for its next one, at the latest the client's close.
+        let _ = std::thread::Builder::new().name("pulsar-wake".into()).spawn(move || task.wake());
     }
 }
 
