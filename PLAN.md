@@ -323,11 +323,11 @@ sends them to, with either hashing scheme; ids pass between the clients as bytes
 **Checks:** a Java v4 producer and a Rust consumer on each subscription type, and Java and Rust consumers on one
 subscription. Failover moves the active consumer when it closes. Seek works by id and by time.
 
-In progress, in eight parts: Failover and `Key_Shared` by key, in the engine; acks and redelivery, then seek,
+In progress, in nine parts: Failover and `Key_Shared` by key, in the engine; acks and redelivery, then seek,
 unsubscribe and permits, in the engine, in two; one consumer task in core, then the classic consumer's machine, in two;
 the classic crate's consumer on a topic that isn't partitioned, and its checks against real brokers, in two; and
-partitioned topics. Each ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first seven
-are in.
+partitioned topics, in two: the consumer, with a few checks against real brokers, then its other checks there. Each
+ports the Java v4 and Go tests that `tests/PORTING-classic.md` maps to it. The first eight are in.
 `SegmentConsumer` subscribes Failover, and passes on what the broker says of the active consumer for its current
 subscription; it subscribes `Key_Shared` by key, auto-split, Java's default, or with sticky ranges, checked as Java's
 `KeySharedPolicy` checks them, beside the Stream consumer's entry buckets. The simulated broker picks Failover's active
@@ -354,6 +354,15 @@ acknowledged over two ack groups, and seeks by id and by time. Its other checks 
 each subscription type, Failover's delay, `Key_Shared`, acks, negative acks and the ack timeout, seeks, unsubscribes,
 permits and compacted reads, with the Java v4 client of each broker's image producing and subscribing beside it. A 5.0
 broker keeps the acks of a batch's messages and a 4.0 broker doesn't: the checks expect of each what it does.
+On a partitioned topic, `ClassicConsumer` runs a `SegmentConsumer` per partition, as Java's `MultiTopicsConsumerImpl`
+runs a `ConsumerImpl` per partition: it subscribes on all of them at once, fails the subscribe as the first that fails
+and closes the others, and holds back every partition's permits until all have subscribed. Each partition holds its
+share of the receiver queue, as in Java, and receives take the partitions' messages in turn. Acks, negative acks and
+seeks to a message go to the partition whose index the id carries, as the broker stamps it, which the simulated broker
+now does too; seeks by time, redeliveries and unsubscribes go to every partition. Every interval, the consumer asks its
+task to look up the partition count, and subscribes on the partitions added since. Its checks against 4.0.14 and 5.0.1
+read every partition at the ids of a Java producer's receipts, Failover's active consumer on each partition, the
+partitions added later, and a seek by time and an unsubscribe on every partition.
 
 ### 4. Several topics, and the reader
 

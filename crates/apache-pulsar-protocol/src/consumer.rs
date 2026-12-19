@@ -26,7 +26,9 @@
 //! - **Flow control.** Once subscribed, it grants the broker the receiver queue size in permits, then grants more,
 //!   in one `CommandFlow`, each time the application has taken half as many messages. A message it leaves out
 //!   (a duplicate, compacted out, or in an entry it can't read) counts as taken. Those the broker says are acknowledged
-//!   already, in a batch it delivers again, don't: it counts no permit for them.
+//!   already, in a batch it delivers again, don't: it counts no permit for them. A consumer held back
+//!   ([`SegmentConsumer::hold`]) grants its first permits only once released, however often it subscribes before: as
+//!   Java v4's consumer of a partition waits for the partitioned consumer it belongs to.
 //! - **Acknowledgments** are grouped: those made within the ack group time go out in one `CommandAck`, or at once
 //!   when the group reaches its maximum size. A batch is acknowledged whole once every message of it is. Until then,
 //!   with batch-index acks, an ack of it names the messages left, the only ones the broker delivers again: if it keeps
@@ -287,6 +289,9 @@ pub enum SeekError {
     Timeout,
     /// The broker refused it, or didn't answer: then the subscription may have moved or not.
     Failed(RegisterError),
+    /// The message named is of none of the partitions of a classic consumer on a partitioned topic, and isn't the
+    /// earliest or the latest position either.
+    NotOwned,
 }
 
 /// Why an unsubscribe failed: [`SegmentConsumer::unsubscribe`] asked the broker nothing, or the broker refused it.
@@ -307,6 +312,17 @@ enum Seek {
     Waiting { to: SeekTo, deadline: Instant },
     /// For the broker's answer, on the subscription of `generation`.
     Sent { to: SeekTo, generation: u64 },
+}
+
+/// Whether a consumer's first permits wait for [`SegmentConsumer::release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// They don't, or no longer.
+    Off,
+    /// They do.
+    On,
+    /// They do, and the subscription of `generation` started without them.
+    Withheld { generation: u64 },
 }
 
 /// The consumer's registration on a connection.
@@ -359,6 +375,8 @@ pub struct SegmentConsumer {
     incoming: VecDeque<ReceivedMessage>,
     /// Messages taken, or left out, since the last permits went out.
     taken: u32,
+    /// Whether its first permits wait for [`SegmentConsumer::release`].
+    hold: Hold,
     /// Acks waiting to go out: of whole entries, and of a part of a batch, whatever `unacked` doesn't have of it.
     acks: BTreeSet<EntryKey>,
     batch_acks: BTreeSet<EntryKey>,
@@ -421,6 +439,7 @@ impl SegmentConsumer {
             jitter: Jitter::new(now.elapsed().as_nanos() as u64),
             incoming: VecDeque::new(),
             taken: 0,
+            hold: Hold::Off,
             acks: BTreeSet::new(),
             batch_acks: BTreeSet::new(),
             unacked: BTreeMap::new(),
@@ -547,7 +566,7 @@ impl SegmentConsumer {
         // A reader at the latest position waits for where that is, and a consumer whose seek is out for whether the
         // subscription moved.
         if self.position != Some(EntryId::LATEST) && !self.is_seek_out() {
-            self.start(consumer_id);
+            self.start(generation, consumer_id);
         }
     }
 
@@ -558,12 +577,13 @@ impl SegmentConsumer {
         let Link::Ready { generation: current, consumer_id } = self.link else { return };
         if current == generation && self.position == Some(EntryId::LATEST) {
             self.position = Some(position);
-            self.start(consumer_id);
+            self.start(generation, consumer_id);
         }
     }
 
-    /// Completes the first subscribe, grants the broker its permits, and sends the seek waiting for that, if any.
-    fn start(&mut self, consumer_id: u64) {
+    /// Completes the first subscribe, grants the broker its permits on the subscription of `generation`, unless they
+    /// are held back, and sends the seek waiting for that, if any.
+    fn start(&mut self, generation: u64, consumer_id: u64) {
         if !std::mem::replace(&mut self.subscribed_once, true) {
             self.actions.push_back(Action::Subscribed(Ok(())));
         }
@@ -573,7 +593,11 @@ impl SegmentConsumer {
         self.nacks.clear();
         self.ack_timeout.clear();
         self.taken = 0;
-        self.send(flow(consumer_id, self.options.receiver_queue_size));
+        if self.hold == Hold::Off {
+            self.send(flow(consumer_id, self.options.receiver_queue_size));
+        } else {
+            self.hold = Hold::Withheld { generation };
+        }
         self.send_seek();
     }
 
@@ -937,7 +961,7 @@ impl SegmentConsumer {
                 }
             }
             // Subscribed again before the answer came.
-            Link::Ready { consumer_id, .. } => self.start(consumer_id),
+            Link::Ready { generation: current, consumer_id } => self.start(current, consumer_id),
             _ => {}
         }
         self.actions.push_back(Action::Sought(result.map_err(SeekError::Failed)));
@@ -975,6 +999,22 @@ impl SegmentConsumer {
     /// broker to deliver again once it does. For good.
     pub fn pause(&mut self) {
         self.paused = true;
+    }
+
+    /// Holds back its first permits until [`SegmentConsumer::release`]: it subscribes, and asks for no message.
+    pub fn hold(&mut self) {
+        self.hold = Hold::On;
+    }
+
+    /// Grants the broker the first permits held back: at once if its subscription started without them, else as it
+    /// starts. Again, it does nothing.
+    pub fn release(&mut self) {
+        let hold = std::mem::replace(&mut self.hold, Hold::Off);
+        if let (Hold::Withheld { generation }, Link::Ready { generation: current, consumer_id }) = (hold, self.link)
+            && generation == current
+        {
+            self.send(flow(consumer_id, self.options.receiver_queue_size));
+        }
     }
 
     /// Whether the application acknowledged every message it was given: each one on a `Key_Shared` subscription by

@@ -468,7 +468,7 @@ fn sticky_key(metadata: &MessageMetadata) -> Vec<u8> {
 }
 
 /// A partition's index, from its name, as the broker's `TopicName.getPartitionIndex` finds it.
-fn partition_index(name: &str) -> Option<usize> {
+pub(super) fn partition_index(name: &str) -> Option<usize> {
     name.rsplit_once("-partition-").and_then(|(_, index)| index.parse().ok())
 }
 

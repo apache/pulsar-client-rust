@@ -177,15 +177,27 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   closes it. A subscribe that times out is closed on its connection, as Java's is, since the broker may create the
   consumer still. `apache-pulsar`'s segment consumers differ: a refusal closes one, and the scalable layer subscribes
   another ([5](5-segment-engine.md) §1).
-- **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, with one receive
-  queue. Partitions added later are subscribed, on the same one-minute check as the producer's.
+- **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, as Java's
+  `MultiTopicsConsumerImpl` runs a `ConsumerImpl` per partition. `subscribe` subscribes on every partition at once, and
+  fails as the first partition's fails, closing the others; no partition asks for messages before all have subscribed.
+  Each holds `min(queue, 50000 / partitions)` messages, Java's share, and receives take the partitions' messages in
+  turn. A message's id carries its partition's index, which the broker stamps: acks, negative acks and seeks to a
+  message go to that partition. An ack or a seek with an id of none of the partitions is refused, and a negative ack
+  ignored. Seeks by time or to the earliest or latest position, redeliveries and unsubscribes go to every partition. An
+  unsubscribe is refused while a partition isn't subscribed, and if the broker refuses it on some partitions, the
+  consumer goes on with those, where Java's unsubscribes the partitions it can and turns `Failed`, failing its acks and
+  any other unsubscribe. Partitions added later are subscribed, on the same one-minute check as the producer's, each
+  with its share of the new count, where Java gives them the whole queue. Each partition keeps its own ack timeout,
+  which on Exclusive and Failover brings back that partition's messages only, where Java's brings back every
+  partition's. A seek of one partition keeps the others' messages, as master's Java does.
 - **Not built:** Java's consumer without a receiver queue, of size 0, pause and resume, forced unsubscribe,
   non-durable subscriptions and `hasReachedEndOfTopic`. `startMessageIdInclusive` and `getLastMessageId` come with the
   reader (§6.4).
 
 ### 6.3 Several topics
 
-A consumer on a list of topics, or on the topics of one namespace that match a pattern. As in Java, the pattern's
+A consumer on a list of topics, or on the topics of one namespace that match a pattern. The ids it hands out name
+their topic, as Java's `TopicMessageId` does, so that acks and seeks go to it. As in Java, the pattern's
 topics come from `CommandGetTopicsOfNamespace`, then from the topic-list watch (`CommandWatchTopicList`) where the
 broker advertises `supports_topic_watchers`, which the connection reads already. A check every minute by default
 reconciles the list, through the watch when it is connected and with `CommandGetTopicsOfNamespace` otherwise. The V5
@@ -207,8 +219,10 @@ code is cut that way:
   (§6.1). `ClassicProducer` runs one on a topic that isn't partitioned, as Java's v4 `ProducerImpl` does, and one per
   partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
   `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for. The
-  Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs. So is `ClassicConsumer`,
-  which runs one on a topic that isn't partitioned, as Java's v4 `ConsumerImpl` does.
+  Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs, which also looks up the
+  partition counts a classic consumer asks for. So is `ClassicConsumer`, which runs one on a topic that isn't
+  partitioned, as Java's v4 `ConsumerImpl` does, and one per partition on a partitioned topic, as
+  `MultiTopicsConsumerImpl` does.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, ask the broker what a consumer asks (its last message id, a seek, an unsubscribe), hand back

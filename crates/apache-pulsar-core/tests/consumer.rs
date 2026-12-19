@@ -199,7 +199,7 @@ fn closes_after_a_negative_ack_of_a_message_it_never_had() {
         let client = client(&server, Duration::from_secs(5));
         let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
         let never = EntryId { ledger_id: 0, entry_id: 0, partition: -1, batch_index: -1, batch_size: 0 };
-        consumer.apply(move |consumer, now| consumer.negative_acknowledge(&never, now)).unwrap();
+        consumer.apply(move |consumer, now| consumer.negative_acknowledge(&never, now).unwrap()).unwrap();
         consumer.close().await.unwrap();
     });
 }

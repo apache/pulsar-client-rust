@@ -37,8 +37,8 @@ use futures_util::FutureExt;
 
 use crate::producer_tests::{local_client, on_another_thread, run, wait_until};
 use crate::{
-    CompressionType, ConsumerEventListener, ErrorKind, KeySharedPolicy, Message, MessageId, PulsarClient, Schema,
-    SubscriptionInitialPosition, SubscriptionType, blocking, local,
+    CompressionType, ConsumerEventListener, ErrorKind, KeySharedPolicy, Message, MessageId, MessageRouter,
+    PulsarClient, RoutedMessage, Schema, SubscriptionInitialPosition, SubscriptionType, blocking, local,
 };
 
 const TOPIC: &str = "persistent://acme/sales/orders";
@@ -167,8 +167,8 @@ impl Events {
 /// `UnAcknowledgedMessagesTimeoutTest.testAckTimeoutMinValue`, `ConsumerConfigurationTest`'s read-compacted checks,
 /// and Go `TestConsumerWithInvalidConf` and `TestConsumerWithInvalidPriorityLevel`: `subscribe` refuses invalid
 /// settings with `InvalidConfiguration`, before it asks the broker anything. Go `TestConsumerNegativeReceiverQueueSize`
-/// turned round: the size can't be negative, and a queue of none is refused. Then a partitioned topic, which the
-/// consumer doesn't read yet, and Java `testInvalidSequence`: a closed client subscribes nothing.
+/// turned round: the size can't be negative, and a queue of none is refused. Then Java `testInvalidSequence`: a closed
+/// client subscribes nothing.
 #[test]
 fn subscribe_refuses_invalid_settings() {
     run(async {
@@ -197,6 +197,7 @@ fn subscribe_refuses_invalid_settings() {
             (exclusive().priority_level(-1), "priority level"),
             (exclusive().property("", "value"), "property's key and value"),
             (exclusive().property("key", " "), "property's key and value"),
+            (exclusive().auto_update_partitions_interval(Duration::ZERO), "interval of the partition updates"),
             (key_shared(Vec::new()), "must not be empty"),
             (key_shared(vec![RangeInclusive::new(10, 5)]), "ends before it starts"),
             (key_shared(vec![0..=10, 5..=20]), "overlap"),
@@ -211,11 +212,6 @@ fn subscribe_refuses_invalid_settings() {
         let schema = client.new_consumer(parts).topic(TOPIC).subscription_name(SUBSCRIPTION).subscribe().await;
         assert_eq!(schema.unwrap_err().kind(), ErrorKind::InvalidConfiguration);
         assert_eq!(server.received(Type::PARTITIONED_METADATA), 0);
-
-        let partitioned = client.new_consumer(Schema::string()).topic(PARTITIONED).subscription_name(SUBSCRIPTION);
-        let error = partitioned.subscribe().await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
-        assert!(error.to_string().contains("is partitioned"), "{error}");
         assert_eq!(server.received(Type::SUBSCRIBE), 0);
 
         client.close().await.unwrap();
@@ -444,14 +440,14 @@ fn a_receive_with_a_timeout_gives_nothing_when_no_message_comes() {
 
 /// Go `TestConsumerReceiveErrAfterClose`, and Java `testFailReceiveAsyncOnConsumerClose` and
 /// `testReceiveAsyncCompletedWhenClosing`: a receive waiting fails once the consumer closes, and so does whatever is
-/// asked of it after, but another close.
-#[test]
-fn a_closed_consumer_fails_what_waits_and_what_follows() {
+/// asked of it after, but another close. The consumer of each of the `partitions` of `topic` closes on the broker.
+fn a_closed_consumer_fails_what_waits_and_what_follows_on(topic: &str, partitions: usize) {
     run(async {
         let server = WorldServer::start(world()).await;
         let client = local_client(&server).await;
-        let consumer = builder(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
-        producer(&client).await.send("a".into()).await.unwrap();
+        let consumer = builder(&client, SubscriptionType::Exclusive).topic(topic).subscribe().await.unwrap();
+        let producer = client.new_producer(Schema::string()).topic(topic).create().await.unwrap();
+        producer.send("a".into()).await.unwrap();
         let a = next(&consumer).await;
         let mut waiting = Box::pin(consumer.receive());
         assert!(waiting.as_mut().now_or_never().is_none());
@@ -470,9 +466,19 @@ fn a_closed_consumer_fails_what_waits_and_what_follows() {
         assert_eq!(consumer.seek(a.id()).await.unwrap_err().kind(), closed);
         assert_eq!(consumer.unsubscribe().await.unwrap_err().kind(), closed);
         consumer.close().await.unwrap();
-        assert_eq!(server.received(Type::CLOSE_CONSUMER), 1);
+        assert_eq!(server.received(Type::CLOSE_CONSUMER), partitions);
         client.close().await.unwrap();
     });
+}
+
+#[test]
+fn a_closed_consumer_fails_what_waits_and_what_follows() {
+    a_closed_consumer_fails_what_waits_and_what_follows_on(TOPIC, 1);
+}
+
+#[test]
+fn a_closed_consumer_on_a_partitioned_topic_fails_what_waits_and_what_follows() {
+    a_closed_consumer_fails_what_waits_and_what_follows_on(PARTITIONED, 3);
 }
 
 /// Go `TestConsumerKeepReconnectingAndThenCallClose`: a consumer whose broker went keeps subscribing again, and closes
@@ -1110,8 +1116,9 @@ fn the_thread_safe_client_subscribes_on_its_loops() {
             let client = PulsarClient::builder().service_url(url).io_threads(2).build().await.unwrap();
             let consumer =
                 |topic: &str| client.new_consumer(Schema::string()).topic(topic).subscription_name(SUBSCRIPTION);
-            let failed = consumer(PARTITIONED).subscribe().await.unwrap_err();
-            assert_eq!(failed.kind(), ErrorKind::InvalidConfiguration);
+            // A failed subscribe gives its loop back.
+            let failed = consumer("acme/sales/missing").subscribe().await.unwrap_err();
+            assert_eq!(failed.kind(), ErrorKind::NotFound);
             let unnamed = client.new_consumer(Schema::string()).topic(TOPIC).subscribe().await.unwrap_err();
             assert_eq!(unnamed.kind(), ErrorKind::InvalidConfiguration);
             assert_eq!(client.core.loads(), [0, 0]);
@@ -1197,4 +1204,276 @@ fn the_blocking_api_consumes() {
         client.close().unwrap();
     });
     assert_eq!(rt.block_on(async { server.with(|w| w.consumer_count(TOPIC, 0, SUBSCRIPTION)) }), 0);
+}
+
+// A partitioned topic.
+
+/// A string consumer of [`PARTITIONED`]'s [`SUBSCRIPTION`], of `kind`.
+fn partitioned(client: &local::PulsarClient, kind: SubscriptionType) -> local::ConsumerBuilder<String> {
+    builder(client, kind).topic(PARTITIONED)
+}
+
+/// Routes a message to the partition its key names.
+struct ByKey;
+
+impl MessageRouter for ByKey {
+    fn choose_partition(&self, message: &RoutedMessage<'_>, _partitions: u32) -> u32 {
+        message.key().expect("a key").parse().expect("a partition")
+    }
+}
+
+/// A producer of [`PARTITIONED`] that sends each message as an entry of its own, to the partition its key names.
+async fn by_key(client: &local::PulsarClient) -> local::Producer<String> {
+    let producer = client.new_producer(Schema::string()).topic(PARTITIONED).enable_batching(false);
+    producer.message_router(ByKey).create().await.unwrap()
+}
+
+/// Sends `msg-i` to the partition `i % 3`, for each `i` of `range`, and returns their ids.
+async fn send_spread(producer: &local::Producer<String>, range: Range<usize>) -> Vec<MessageId> {
+    let mut ids = Vec::new();
+    for i in range {
+        let message = producer.new_message().key((i % 3).to_string()).value(format!("msg-{i}"));
+        ids.push(message.send().await.unwrap());
+    }
+    ids
+}
+
+fn sorted(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values
+}
+
+/// The messages of `subscription` of [`PARTITIONED`] not acknowledged, on all its partitions.
+fn partitioned_backlog(server: &WorldServer, subscription: &str) -> usize {
+    (0..3).map(|partition| server.world.borrow().backlog(PARTITIONED, partition, subscription)).sum()
+}
+
+/// Go `TestPartitionTopicsConsumerPubSub`: a consumer on a partitioned topic subscribes on each partition, and gets the
+/// messages of all of them, each with its partition's index in its id, and its partition as its topic. They are
+/// acknowledged on their partition. An id of none of the partitions is refused.
+#[test]
+fn a_consumer_on_a_partitioned_topic_gets_every_partitions_messages() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = partitioned(&client, SubscriptionType::Shared).subscribe().await.unwrap();
+        assert_eq!((consumer.topic(), server.received(Type::SUBSCRIBE)), (PARTITIONED, 3));
+        let ids = send_spread(&by_key(&client).await, 0..9).await;
+        let messages = receive_messages(&consumer, 9).await;
+        assert_eq!(sorted(values(&messages)), numbered(0..9));
+        for message in &messages {
+            let partition = message.id().0.partition;
+            assert_eq!(message.topic(), format!("{PARTITIONED}-partition-{partition}"));
+            consumer.acknowledge(message.id()).await.unwrap();
+        }
+        let received: BTreeSet<&MessageId> = messages.iter().map(Message::id).collect();
+        assert_eq!(received, ids.iter().collect());
+        wait_until("the acks reached the broker", || partitioned_backlog(&server, SUBSCRIPTION) == 0).await;
+
+        let elsewhere = producer(&client).await.send("x".into()).await.unwrap();
+        for stray in [&elsewhere, &MessageId::earliest()] {
+            let error = consumer.acknowledge(stray).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
+            assert!(error.to_string().contains("none of the consumer's partitions"), "{error}");
+            let list = consumer.acknowledge_list(&[ids[0].clone(), stray.clone()]).await.unwrap_err();
+            assert_eq!(list.kind(), ErrorKind::InvalidConfiguration);
+        }
+        assert_eq!(consumer.seek(&elsewhere).await.unwrap_err().kind(), ErrorKind::InvalidConfiguration);
+        consumer.negative_acknowledge(&elsewhere).unwrap();
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `PartitionedProducerConsumerTest.testMessageIdForSubscribeToSinglePartition`: the messages a producer sends to
+/// partition 2 have ids with its index, for a consumer on the partitioned topic as for one on the partition, which
+/// acknowledge them.
+#[test]
+fn a_messages_id_carries_its_partitions_index() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let earliest = SubscriptionInitialPosition::Earliest;
+        let on_topic = partitioned(&client, SubscriptionType::Exclusive).subscription_name("subscriber-partitioned");
+        let on_topic = on_topic.subscription_initial_position(earliest).subscribe().await.unwrap();
+        let partition_2 = format!("{PARTITIONED}-partition-2");
+        let on_partition = builder(&client, SubscriptionType::Exclusive).topic(&partition_2);
+        let on_partition = on_partition.subscription_name("subscriber-single").subscription_initial_position(earliest);
+        let on_partition = on_partition.subscribe().await.unwrap();
+        let producer = by_key(&client).await;
+        for value in numbered(0..30) {
+            producer.new_message().key("2").value(value).send().await.unwrap();
+        }
+        for consumer in [&on_topic, &on_partition] {
+            for value in numbered(0..30) {
+                let message = next(consumer).await;
+                assert_eq!((message.value().unwrap(), message.id().0.partition), (value, 2));
+                assert_eq!(message.topic(), partition_2);
+                consumer.acknowledge(message.id()).await.unwrap();
+            }
+        }
+        for subscription in ["subscriber-partitioned", "subscriber-single"] {
+            let acked = || server.world.borrow().backlog(PARTITIONED, 2, subscription) == 0;
+            wait_until("the acks reached the broker", acked).await;
+        }
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `PerMessageUnAcknowledgedRedeliveryTest.testSharedAckedPartitionedTopic`: on a partitioned topic too, each
+/// time the ack timeout passes, the messages not acknowledged come again, from every partition, and those acknowledged
+/// don't.
+#[test]
+fn on_a_partitioned_topic_the_ack_timeout_has_what_isnt_acknowledged_come_again() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = partitioned(&client, SubscriptionType::Shared).receiver_queue_size(50);
+        let consumer = consumer.ack_timeout(Duration::from_secs(1)).ack_timeout_tick_time(Duration::from_millis(100));
+        let consumer = consumer.subscribe().await.unwrap();
+        let producer = by_key(&client).await;
+        send_spread(&producer, 0..5).await;
+        assert_eq!(sorted(receive(&consumer, 5).await), numbered(0..5));
+        send_spread(&producer, 5..10).await;
+        let acknowledged = receive_messages(&consumer, 5).await;
+        assert_eq!(sorted(values(&acknowledged)), numbered(5..10));
+        for message in &acknowledged {
+            consumer.acknowledge(message.id()).await.unwrap();
+        }
+        // The first five time out, and come again.
+        assert_eq!(sorted(receive(&consumer, 5).await), numbered(0..5));
+        send_spread(&producer, 10..15).await;
+        assert_eq!(sorted(receive(&consumer, 5).await), numbered(10..15));
+        // Then the ten not acknowledged.
+        let again = receive_messages(&consumer, 10).await;
+        assert_eq!(sorted(values(&again)), sorted([numbered(0..5), numbered(10..15)].concat()));
+        for message in &again {
+            consumer.acknowledge(message.id()).await.unwrap();
+        }
+        assert!(consumer.receive_timeout(Duration::from_millis(1500)).await.unwrap().is_none());
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `SubscriptionSeekTest.testSeekTimeOnPartitionedTopic`: on a partitioned topic, a seek to a time moves the
+/// subscription on every partition: past every message, and back before them. A seek to a message moves its
+/// partition's alone.
+#[test]
+fn a_seek_on_a_partitioned_topic_moves_every_partition_or_one() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = partitioned(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
+        let ids = send_spread(&by_key(&client).await, 0..9).await;
+        assert_eq!(partitioned_backlog(&server, SUBSCRIPTION), 9);
+        // Past the millisecond of the last message: the broker keeps the messages published at the time sought.
+        consumer.seek_by_time(SystemTime::now() + Duration::from_millis(1)).await.unwrap();
+        assert_eq!(partitioned_backlog(&server, SUBSCRIPTION), 0);
+        consumer.seek_by_time(SystemTime::now() - Duration::from_secs(100)).await.unwrap();
+        assert_eq!(partitioned_backlog(&server, SUBSCRIPTION), 9);
+        assert_eq!(sorted(receive(&consumer, 9).await), numbered(0..9));
+        // msg-1, msg-4 and msg-7 are partition 1's.
+        consumer.seek(&ids[1]).await.unwrap();
+        assert_eq!(receive(&consumer, 2).await, ["msg-4", "msg-7"]);
+        assert!(consumer.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `MultiTopicsConsumerImpl.unsubscribeAsync`: an unsubscribe removes the subscription on every partition, and
+/// closes the consumer.
+#[test]
+fn an_unsubscribe_on_a_partitioned_topic_removes_the_subscription_everywhere() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = partitioned(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
+        let consumers =
+            || (0..3).map(|p| server.with(|w| w.consumer_count(PARTITIONED, p, SUBSCRIPTION))).sum::<usize>();
+        assert_eq!(consumers(), 3);
+        consumer.unsubscribe().await.unwrap();
+        assert_eq!(consumers(), 0);
+        assert_eq!(consumer.receive().await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+        client.close().await.unwrap();
+    });
+}
+
+impl Events {
+    /// The partitions where the consumer is active, as the last news of each said.
+    fn active_on(&self) -> BTreeSet<i32> {
+        let mut latest = HashMap::new();
+        for &(active, partition) in self.0.lock().unwrap().iter() {
+            latest.insert(partition, active);
+        }
+        latest.into_iter().filter(|&(_, active)| active).map(|(partition, _)| partition).collect()
+    }
+}
+
+/// Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithPartition`: on a partitioned topic, the broker makes
+/// one of a Failover subscription's consumers active on each partition, in turn by name, and each consumer hears it
+/// with the partition's index: it gets the messages of the partitions where it is active. Once it goes, the other is
+/// active everywhere, and gets them all.
+#[test]
+fn a_failover_subscriptions_consumers_are_each_active_on_partitions() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let failover = async |name: &str, events: &Events| {
+            let consumer = partitioned(&client, SubscriptionType::Failover).consumer_name(name).receiver_queue_size(1);
+            consumer.consumer_event_listener(events.clone()).subscribe().await.unwrap()
+        };
+        let (events1, events2) = (Events::default(), Events::default());
+        let c1 = failover("1", &events1).await;
+        let c2 = failover("2", &events2).await;
+        let split = || events1.active_on() == BTreeSet::from([0, 2]) && events2.active_on() == BTreeSet::from([1]);
+        wait_until("each consumer is active on its partitions", split).await;
+
+        let producer = by_key(&client).await;
+        send_spread(&producer, 0..30).await;
+        let received = receive_from(&[c1.clone(), c2.clone()], 30).await;
+        for (at, message) in &received {
+            let partition = message.id().0.partition;
+            assert_eq!(*at, if partition == 1 { 1 } else { 0 }, "{message:?}");
+            [&c1, &c2][*at].acknowledge(message.id()).await.unwrap();
+        }
+        wait_until("the acks reached the broker", || partitioned_backlog(&server, SUBSCRIPTION) == 0).await;
+
+        c1.close().await.unwrap();
+        let everywhere = || events2.active_on() == BTreeSet::from([0, 1, 2]);
+        wait_until("the second consumer is active everywhere", everywhere).await;
+        send_spread(&producer, 30..60).await;
+        assert_eq!(sorted(receive(&c2, 30).await), numbered(30..60));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `PartitionedProducerConsumerTest.testAutoUpdatePartitionsForProducerConsumer`: every update interval, the
+/// consumer looks the partition count up, and subscribes on the partitions added since: it gets their messages too. A
+/// failed lookup waits for the next one, and a consumer that doesn't follow the count doesn't subscribe there.
+#[test]
+fn the_consumer_follows_partitions_added_later() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let every = Duration::from_millis(20);
+        let follows = partitioned(&client, SubscriptionType::Shared).auto_update_partitions_interval(every);
+        let follows = follows.subscribe().await.unwrap();
+        let fixed = partitioned(&client, SubscriptionType::Shared).subscription_name("fixed");
+        let fixed =
+            fixed.auto_update_partitions(false).auto_update_partitions_interval(every).subscribe().await.unwrap();
+        server.world.borrow_mut().fail_partition_lookups.push_back(ServerError::AuthorizationError);
+        wait_until("a lookup fails", || server.world.borrow().fail_partition_lookups.is_empty()).await;
+        server.world.borrow_mut().update_partitions(PARTITIONED, 5);
+        let subscribed = || (3..5).all(|p| server.with(|w| w.consumer_count(PARTITIONED, p, SUBSCRIPTION)) == 1);
+        wait_until("the consumer subscribes on the new partitions", subscribed).await;
+        let producer = by_key(&client).await;
+        producer.new_message().key("4").value("new".to_string()).send().await.unwrap();
+        let message = next(&follows).await;
+        assert_eq!(
+            (message.value().unwrap(), message.topic()),
+            ("new".to_string(), &*format!("{PARTITIONED}-partition-4"))
+        );
+        assert_eq!(server.with(|w| w.consumer_count(PARTITIONED, 4, "fixed")), 0);
+        assert!(fixed.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        client.close().await.unwrap();
+    });
 }

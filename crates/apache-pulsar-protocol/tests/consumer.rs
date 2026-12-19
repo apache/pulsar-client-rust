@@ -267,6 +267,70 @@ fn subscribes_and_grants_permits_as_messages_are_taken() {
     assert!(t.actions().is_empty());
 }
 
+/// Java `ConsumerQueuePermitTest.testParentInitializesQueuePermitsOnce`, only on master: a consumer held back, as the
+/// classic consumer holds those of a partitioned topic's partitions, subscribes and asks for no message. Released, it
+/// grants the receiver queue, once however often it is released; then on each subscribe, as any consumer does.
+#[test]
+fn a_held_consumer_asks_for_messages_once_released() {
+    let mut t = Test::new(options());
+    t.consumer.hold();
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    assert_eq!(t.actions(), [Action::Subscribed(Ok(()))]);
+    t.consumer.release();
+    t.consumer.release();
+    assert_eq!(flows(&t.actions()), [4]);
+    t.reconnect();
+    t.consumer.release();
+    assert_eq!(flows(&t.actions()), [4]);
+
+    // Released before it subscribes: as it subscribes.
+    let mut t = Test::new(options());
+    t.consumer.hold();
+    t.consumer.release();
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    assert_eq!(flows(&t.actions()), [4]);
+}
+
+/// Java `ConsumerQueuePermitTest.testStaleInitializationDoesNotBypassParentOnSameConnection`, only on master: a held
+/// consumer that subscribes again before it is released still waits, then grants the receiver queue once. One whose
+/// new subscription waits for the answer to a seek grants it with the answer, not before.
+#[test]
+fn a_held_consumer_that_subscribes_again_still_waits() {
+    let mut t = Test::new(options());
+    t.consumer.hold();
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    t.reconnect();
+    assert!(flows(&t.actions()).is_empty());
+    t.consumer.release();
+    assert_eq!(flows(&t.actions()), [4]);
+
+    let mut t = Test::new(options());
+    t.consumer.hold();
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    t.consumer.seek(SeekTo::PublishTime(1), t.now).unwrap();
+    t.reconnect();
+    t.consumer.release();
+    assert!(flows(&t.actions()).is_empty());
+    t.consumer.on_sought(1, Ok(()));
+    assert_eq!(flows(&t.actions()), [4]);
+
+    // A seek sent as it subscribed, on the same subscription: released, it grants the receiver queue at once, as one
+    // not held does as it subscribes.
+    let mut t = Test::new(options());
+    t.consumer.hold();
+    t.consumer.seek(SeekTo::PublishTime(1), t.now).unwrap();
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    t.consumer.release();
+    assert_eq!(flows(&t.actions()), [4]);
+    t.consumer.on_sought(1, Ok(()));
+    assert!(t.actions().iter().all(|action| !matches!(action, Action::Send(command) if command.flow.is_set())));
+}
+
 /// The broker counts every message it delivers against the permits, those the consumer leaves out too. It delivers none
 /// of those it says are acknowledged already.
 #[test]

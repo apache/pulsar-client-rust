@@ -25,7 +25,8 @@
 //! updates and the passing of time. It hands the application its messages as receives ask for them, in the order they
 //! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
 //! its close. It tells the application how each seek and unsubscribe went, and passes the news of Failover's active
-//! consumer to its [`Listener`]. Everything is polled from one future.
+//! consumer to its [`Listener`]. It looks up the partition count that a classic consumer on a partitioned topic asks
+//! for. Everything is polled from one future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
@@ -145,6 +146,8 @@ pub(crate) struct Task<M: Machine> {
     close_replies: Vec<oneshot::Sender<Result<()>>>,
     closed: bool,
     timer: Option<(Instant, Sleep)>,
+    /// The partition count lookup under way.
+    lookup: Option<Pin<Box<dyn Future<Output = Option<u32>>>>>,
 }
 
 impl<M: Machine> Task<M> {
@@ -175,6 +178,7 @@ impl<M: Machine> Task<M> {
             close_replies: Vec::new(),
             closed: false,
             timer: None,
+            lookup: None,
         }
     }
 
@@ -210,6 +214,7 @@ impl<M: Machine> Task<M> {
             // After serving, which may start a fetch.
             progressed |= self.writers.poll(cx);
             progressed |= self.poll_timer(cx);
+            progressed |= self.poll_lookup(cx);
             // An action may start a future (a subscribe, a close) that must be polled before going to sleep.
             progressed |= self.drain_actions();
             if self.closed && !self.links.is_closing() {
@@ -361,6 +366,24 @@ impl<M: Machine> Task<M> {
         for waiter in due {
             self.answer(waiter);
         }
+        true
+    }
+
+    /// Looks up the partition count the consumer asks for, one lookup at a time, and passes it on.
+    fn poll_lookup(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.lookup.is_none()
+            && let Some(topic) = self.consumer.poll_partition_lookup()
+        {
+            let client = self.client.clone();
+            self.lookup = Some(Box::pin(async move {
+                let partitions = client.partitions(&topic).await;
+                partitions.inspect_err(|error| tracing::warn!(%topic, %error, "looking up the partitions failed")).ok()
+            }));
+        }
+        let Some(lookup) = &mut self.lookup else { return false };
+        let Poll::Ready(partitions) = lookup.as_mut().poll(cx) else { return false };
+        self.lookup = None;
+        self.consumer.on_partition_count(partitions, Instant::now());
         true
     }
 
