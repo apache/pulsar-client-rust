@@ -47,6 +47,8 @@ pub struct Env {
     broker: Container<GenericImage>,
     /// Set once the Java tool is in the broker container.
     java_tool: OnceLock<()>,
+    /// The broker's settings, once asked for.
+    config: OnceLock<BTreeMap<String, String>>,
 }
 
 impl Env {
@@ -75,7 +77,7 @@ impl Env {
                  removed with `docker rm -f {BROKER}`)"
             )
         });
-        let env = Env { broker, java_tool: OnceLock::new() };
+        let env = Env { broker, java_tool: OnceLock::new(), config: OnceLock::new() };
         // Standalone creates public/default once the broker is up. Brokers 4.0 and 5.0 log it differently, so the
         // admin API is asked.
         let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -95,9 +97,53 @@ impl Env {
         self.exec(&[&["bin/pulsar-admin"], args].concat())
     }
 
-    /// The stats of a topic that isn't partitioned: `pulsar-admin topics stats`.
+    /// The stats of a topic that isn't partitioned, as `pulsar-admin topics stats` prints them.
     pub fn stats(&self, topic: &str) -> serde_json::Value {
-        serde_json::from_str(&self.admin(&["topics", "stats", topic])).unwrap()
+        self.topic_admin(topic, "stats")
+    }
+
+    /// The internal stats of a topic that isn't partitioned, as `pulsar-admin topics stats-internal` prints them.
+    pub fn internal_stats(&self, topic: &str) -> serde_json::Value {
+        self.topic_admin(topic, "internalStats")
+    }
+
+    /// What the broker's admin API answers for `topic`, a full name, at `what`. The tests read stats often, while
+    /// others run, and `curl` answers in a few milliseconds where `pulsar-admin` starts a JVM.
+    fn topic_admin(&self, topic: &str, what: &str) -> serde_json::Value {
+        let url = format!("http://localhost:8080/admin/v2/{}/{what}", topic.replacen("://", "/", 1));
+        serde_json::from_str(&self.exec(&["curl", "-sSf", &url])).unwrap_or_else(|e| panic!("{url}: {e}"))
+    }
+
+    /// Compacts `topic`, and returns once the broker has: `pulsar-admin topics compact`, then `compaction-status`,
+    /// which waits while the compaction runs, and fails if it did.
+    pub fn compact(&self, topic: &str) {
+        self.admin(&["topics", "compact", topic]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = self.admin(&["topics", "compaction-status", "-w", topic]);
+            if status.contains("Compaction was a success") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{topic} wasn't compacted: {status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A setting of the broker as it runs, from `pulsar-admin brokers get-runtime-config`, which prints a line of
+    /// `name    value` for each.
+    pub fn config(&self, name: &str) -> &str {
+        let config = self.config.get_or_init(|| {
+            let printed = self.admin(&["brokers", "get-runtime-config"]);
+            let settings = printed.lines().filter_map(|line| line.split_once("    "));
+            settings.map(|(name, value)| (name.to_string(), value.to_string())).collect()
+        });
+        config.get(name).map(String::as_str).unwrap_or_else(|| panic!("the broker has no setting {name}"))
+    }
+
+    /// Whether the broker keeps the acks of the messages of a batch one by one, as 5.0 does by default and 4.0
+    /// doesn't: its `acknowledgmentAtBatchIndexLevelEnabled`.
+    pub fn acks_batch_indexes(&self) -> bool {
+        self.config("acknowledgmentAtBatchIndexLevelEnabled") == "true"
     }
 
     /// Reads `count` messages of `topic` from its start with a Java v4 consumer, and returns them in the order it read
@@ -109,20 +155,48 @@ impl Env {
     /// Starts a Java v4 consumer in the background, which reads `count` messages of `topic` as [`Env::consume`] does,
     /// and returns once it has subscribed.
     pub fn consume_later(&self, topic: &str, count: usize) -> Background {
-        self.java_tool.get_or_init(|| self.install_java_tool());
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let log = format!("/tmp/consumer-{}.log", NEXT.fetch_add(1, Ordering::Relaxed));
-        let command: Vec<String> =
-            JAVA.iter().chain(&["consume", topic, &count.to_string()]).map(|a| format!("'{a}'")).collect();
-        self.exec(&["bash", "-c", &format!("nohup {} > {log} 2>&1 &", command.join(" "))]);
-        let consumer = Background { log };
-        self.wait_for(&consumer, "subscribed");
-        consumer
+        self.java_later(vec!["consume", topic, &count.to_string()], None)
+    }
+
+    /// Starts a Java v4 consumer named `name` of `subscription` of `topic`, of the `kind` that Java's
+    /// `SubscriptionType` names, with `options` as `ClassicTool.java` describes them, and returns once it has
+    /// subscribed. It acknowledges each message it receives, until [`Env::stop`] stops it.
+    pub fn subscribe_later(
+        &self,
+        topic: &str,
+        subscription: &str,
+        kind: &str,
+        name: &str,
+        options: &[&str],
+    ) -> Background {
+        let stop = format!("/tmp/stop-{}", next_background());
+        let args = ["subscribe", topic, subscription, kind, name, &stop].into_iter().chain(options.iter().copied());
+        self.java_later(args.collect(), Some(stop.clone()))
+    }
+
+    /// What a Java consumer from [`Env::subscribe_later`] has received so far.
+    pub fn received(&self, consumer: &Background) -> Vec<Read> {
+        self.exec(&["cat", &consumer.log]).lines().filter_map(Read::parse).collect()
+    }
+
+    /// Stops a Java consumer from [`Env::subscribe_later`], which closes, and returns all it received.
+    pub fn stop(&self, consumer: Background) -> Vec<Read> {
+        self.exec(&["touch", consumer.stop.as_deref().expect("a consumer that stops")]);
+        self.read(consumer)
     }
 
     /// Waits for a consumer from [`Env::consume_later`] to read its messages, and returns them.
     pub fn read(&self, consumer: Background) -> Vec<Read> {
         self.wait_for(&consumer, "done").lines().filter_map(Read::parse).collect()
+    }
+
+    /// Publishes `count` messages to `topic` with a Java v4 producer with `options`, as `ClassicTool.java` describes
+    /// them: the `i`th is `java-<i>`, with the property `index=<i>` and the event time `1_700_000_000_000 + i`. Returns
+    /// their ids, in order.
+    pub fn produce(&self, topic: &str, count: usize, options: &[&str]) -> Vec<Produced> {
+        let count = count.to_string();
+        let args: Vec<&str> = ["produce", topic, &count].into_iter().chain(options.iter().copied()).collect();
+        self.java(&args).lines().filter_map(Produced::parse).collect()
     }
 
     /// Publishes a message for each of `keys` to `topic` with a Java v4 producer whose keys hash with `scheme`, as
@@ -143,6 +217,17 @@ impl Env {
             (unhex(bytes), text.to_string())
         });
         restored.collect()
+    }
+
+    /// Starts the Java tool with `args` in the background, and returns once it has subscribed.
+    fn java_later(&self, args: Vec<&str>, stop: Option<String>) -> Background {
+        self.java_tool.get_or_init(|| self.install_java_tool());
+        let log = format!("/tmp/consumer-{}.log", next_background());
+        let command: Vec<String> = JAVA.iter().chain(&args).map(|a| format!("'{a}'")).collect();
+        self.exec(&["bash", "-c", &format!("nohup {} > {log} 2>&1 &", command.join(" "))]);
+        let background = Background { log, stop };
+        self.wait_for(&background, "subscribed");
+        background
     }
 
     /// Runs the Java tool with `args`, and returns what it printed.
@@ -223,10 +308,18 @@ impl Env {
     }
 }
 
-/// A Java tool running in the background in the broker container: its output's file.
-#[must_use = "wait for it with `Env::read`"]
+/// A number of its own for each file of a Java tool running in the background.
+fn next_background() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A Java tool running in the background in the broker container: its output's file, and the file whose creation
+/// stops it, if it stops so.
+#[must_use = "wait for it with `Env::read`, or stop it with `Env::stop`"]
 pub struct Background {
     log: String,
+    stop: Option<String>,
 }
 
 /// A message a Java v4 consumer read.
@@ -269,6 +362,24 @@ impl Read {
             producer: text(producer),
             properties: properties.collect(),
         })
+    }
+}
+
+/// A message a Java v4 producer published: the id of its receipt.
+#[derive(Debug)]
+pub struct Produced {
+    /// The id's bytes.
+    pub id: Vec<u8>,
+    /// The id as Java prints it.
+    pub id_text: String,
+}
+
+impl Produced {
+    /// Parses `produced <id> <id-text>`.
+    fn parse(line: &str) -> Option<Produced> {
+        let fields: Vec<&str> = line.strip_prefix("produced ")?.split(' ').collect();
+        let [id, id_text] = fields[..] else { panic!("not a message produced: {line}") };
+        Some(Produced { id: unhex(id), id_text: id_text.to_string() })
     }
 }
 
