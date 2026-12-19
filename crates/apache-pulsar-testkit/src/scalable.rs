@@ -1451,10 +1451,12 @@ impl World {
     fn dispatch(&mut self, topic: &str, segment: u64) {
         let World { topics, conns, .. } = self;
         let seg = topics.get_mut(topic).unwrap().segments.get_mut(&segment).unwrap();
+        // The broker stamps each message with its partition's index, or -1.
+        let partition = subscriptions::partition_index(&seg.name).map_or(-1, |index| index as i32);
         for sub in seg.subscriptions.values_mut() {
             while let Some((at, entry)) = sub.next(&seg.entries) {
                 let stored = &seg.entries[entry as usize];
-                let message = sub.deliver(at, stored);
+                let message = sub.deliver(at, stored, partition);
                 let out = &mut conns.get_mut(&sub.consumers[at].conn).expect("a consumer's connection").out;
                 encode_payload_command(&message, &stored.metadata, &stored.payload, out).unwrap();
             }
@@ -1483,10 +1485,10 @@ impl Subscription {
         Some((at, entry))
     }
 
-    /// Gives an entry to the consumer at `at`, and returns the message that sends it. The entry stays pending on the
-    /// consumer until acked, and costs it the messages not acked in it: a consumer with any permit gets a whole
-    /// batch, as the broker's dispatcher gives each consumer it picks at least one entry.
-    fn deliver(&mut self, at: usize, stored: &Stored) -> BaseCommand {
+    /// Gives an entry of the partition `partition`, or -1, to the consumer at `at`, and returns the message that sends
+    /// it. The entry stays pending on the consumer until acked, and costs it the messages not acked in it: a consumer
+    /// with any permit gets a whole batch, as the broker's dispatcher gives each consumer it picks at least one entry.
+    fn deliver(&mut self, at: usize, stored: &Stored, partition: i32) -> BaseCommand {
         let entry = stored.entry_id;
         let in_order = self.in_order();
         let unacked = &self.unacked[&entry];
@@ -1499,7 +1501,13 @@ impl Subscription {
         let partial = unacked.len() < stored.metadata.num_messages_in_batch() as usize;
         let message = CommandMessage {
             consumer_id: consumer.id,
-            message_id: MessageIdData { ledgerId: stored.ledger_id, entryId: entry, ..Default::default() }.into(),
+            message_id: MessageIdData {
+                ledgerId: stored.ledger_id,
+                entryId: entry,
+                partition: Some(partition),
+                ..Default::default()
+            }
+            .into(),
             redelivery_count: self.redeliveries.get(&entry).copied(),
             ack_set: if partial { bitset(unacked) } else { Vec::new() },
             consumer_epoch: if in_order { consumer.epoch } else { None },

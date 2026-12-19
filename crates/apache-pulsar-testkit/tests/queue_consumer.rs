@@ -25,6 +25,7 @@
 use std::time::Duration;
 
 use apache_pulsar_protocol::consumer::ConsumerOptions;
+use apache_pulsar_protocol::consumer_machine::Machine;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
@@ -651,4 +652,13 @@ fn a_subscribe_lost_with_its_connection_is_sent_again() {
     h.advance(Duration::from_millis(105));
     assert_eq!(h.subscribed, Some(Ok(())));
     assert_eq!(h.subscribes[&0], 2);
+}
+
+/// A Queue consumer follows its layouts: it asks for no partition count, and a count changes nothing.
+#[test]
+fn a_queue_consumer_asks_for_no_partition_count() {
+    let mut h = QueueHarness::new(world(1), TOPIC, options());
+    assert_eq!(h.queue.poll_partition_lookup(), None);
+    h.queue.on_partition_count(Some(3), h.clock.now());
+    assert_eq!(h.queue.poll_action(), None);
 }
