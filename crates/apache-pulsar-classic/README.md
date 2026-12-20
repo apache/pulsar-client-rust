@@ -23,10 +23,10 @@ The Rust client of [Apache Pulsar](https://pulsar.apache.org) for regular topics
 which the other languages' clients follow. It runs on the [compio](https://github.com/compio-rs/compio) runtime, on the
 engine of [`apache-pulsar`](https://crates.io/crates/apache-pulsar), the client for scalable topics.
 
-**Work in progress.** So far it has the producer, on `persistent://` and `non-persistent://` topics, partitioned or
-not, tested against a simulated broker, and against brokers 4.0 and 5.0 beside Java's v4 client. Consumers and readers
-come next. The client comes in three APIs: thread-safe, whose futures run on any runtime; local, for
-applications that run compio themselves; and blocking.
+**Work in progress.** So far it has the producer and the consumer, on `persistent://` and `non-persistent://` topics,
+partitioned or not, tested against a simulated broker, and against brokers 4.0 and 5.0 beside Java's v4 client.
+Consumers of several topics, then readers, come next. The client comes in three APIs: thread-safe, whose futures run
+on any runtime; local, for applications that run compio themselves; and blocking.
 
 The [API documentation](https://docs.rs/apache-pulsar-classic) has the details, and the
 [release notes](https://github.com/apache/pulsar-client-rust/releases) say what each release covers.

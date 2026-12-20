@@ -585,14 +585,14 @@ runs a `ConsumerImpl` per partition. The engine's tests are in [p-classic] and [
   `PersistentFailoverE2ETest.testSimpleConsumerEventsWithPartition`:
   `a_failover_subscriptions_consumers_are_each_active_on_partitions`. `MultiTopicsConsumerImpl.unsubscribeAsync`:
   `an_unsubscribe_on_a_partitioned_topic_removes_the_subscription_everywhere`. Go `TestConsumerReceiveErrAfterClose`,
-  on a partitioned topic: `a_closed_consumer_on_a_partitioned_topic_fails_what_waits_and_what_follows`.
+  and Java `SimpleProducerConsumerTest.testFailReceiveAsyncOnConsumerClose`, on a partitioned topic:
+  `a_closed_consumer_on_a_partitioned_topic_fails_what_waits_and_what_follows`.
 - Real, all covered. Go `TestPartitionTopicsConsumerPubSub`, at the ids of a Java producer's receipts:
   `a_consumer_reads_every_partition`. Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithPartition`:
   `failover_makes_a_consumer_active_on_each_partition`.
   `PartitionedProducerConsumerTest.testAutoUpdatePartitionsForProducerConsumer`:
   `the_consumer_follows_partitions_added_later`. `SubscriptionSeekTest.testSeekTimeOnPartitionedTopic` and Go
-  `TestConsumerSeekByTimeOnPartitionedTopic`, with an unsubscribe:
-  `a_seek_by_time_and_an_unsubscribe_act_on_every_partition`.
+  `TestConsumerSeekByTimeOnPartitionedTopic`, with an unsubscribe: `seeks_and_an_unsubscribe_act_on_every_partition`.
 
 Where the classic consumer differs from Java:
 
@@ -606,19 +606,37 @@ Where the classic consumer differs from Java:
 
 ## 5b. Partitioned topics: the other checks against 4.0.14 and 5.0.1
 
-Not ported yet.
+Done. The checks are in `partitioned.rs` of [c-integration], but for the rows that run 4b's checks of `redelivery.rs`
+on a partitioned topic too.
 
-- Real. Java `PartitionedProducerConsumerTest`: `testRoundRobinProducer`, `testAsyncPartitionedProducerConsumer` and
-  its queue-size-one twin, `testFairDistributionForPartitionConsumers`.
-  `SimpleProducerConsumerTest.testPartitionedTopicWithOnePartition`, `testFailOverConsumerPriority`;
-  `TopicsConsumerImplTest.testConsumerDistributionInFailoverSubscriptionWhenUpdatePartitions`;
-  `SubscriptionSeekTest.testSeekOnPartitionedTopic` (to the latest);
-  `UnAcknowledgedMessagesTimeoutTest.testSharedSingleAckedPartitionedTopic`, `testFailoverSingleAckedPartitionedTopic`
-  (Shared too, whatever its name);
-  `ExposeMessageRedeliveryCountTest.testRedeliveryCountWithPartitionedTopic`;
-  `MessageRedeliveryTest.testMultiConsumerRedeliveryAddEpoch`; `NegativeAcksTest`'s partitioned variants and
-  `testFailoverConsumerBatchCumulateAck`; `KeySharedSubscriptionTest.testCustomStickyRange`. Go
-  `TestConsumerAddTopicPartitions`, `TestConsumerShared`, `TestPartitionTopic_ActiveConsumerChanged`.
+- Real, all covered.
+  - Java `PartitionedProducerConsumerTest.testRoundRobinProducer`, `testAsyncPartitionedProducerConsumer` and its
+    queue-size-one twin: `a_consumer_gets_each_message_a_round_robin_producer_spreads`.
+    `testFairDistributionForPartitionConsumers`, with all five of the second partition's messages, where Java wants
+    four: `receives_take_each_partitions_messages_in_turn`.
+  - Java `SimpleProducerConsumerTest.testPartitionedTopicWithOnePartition`:
+    `a_topic_of_one_partition_reads_alike_by_either_name`. `testFailOverConsumerPriority`, with the consumer active on
+    each partition: `failover_picks_among_the_consumers_of_the_highest_priority`.
+  - Java `TopicsConsumerImplTest.testConsumerDistributionInFailoverSubscriptionWhenUpdatePartitions`:
+    `failover_spreads_the_partitions_added_over_its_consumers`. Go `TestPartitionTopic_ActiveConsumerChanged`, with
+    the messages of each partition: `failover_moves_the_partitions_as_consumers_come_and_go`.
+  - Java `SubscriptionSeekTest.testSeekOnPartitionedTopic`, to the latest position and the earliest, in 5a's check:
+    `seeks_and_an_unsubscribe_act_on_every_partition`.
+  - Java `UnAcknowledgedMessagesTimeoutTest.testSharedSingleAckedPartitionedTopic` and
+    `testFailoverSingleAckedPartitionedTopic`, whose consumers are Shared too, without the redelivery backoff of their
+    other rows (question 1): `the_ack_timeout_brings_back_what_a_shared_consumer_left_on_every_partition`.
+  - Java `ExposeMessageRedeliveryCountTest.testRedeliveryCountWithPartitionedTopic`, in 4b's check:
+    `the_redelivery_count_grows_with_each_ack_timeout`. `MessageRedeliveryTest.testMultiConsumerRedeliveryAddEpoch`,
+    by what the epochs do, since the classic API doesn't show them:
+    `a_redelivery_brings_every_message_once_more_from_every_partition`.
+  - Java `NegativeAcksTest.testNegativeAcks`, its partitioned rows, in 4b's check:
+    `negatively_acknowledged_messages_come_again_once`. `testFailoverConsumerBatchCumulateAck`:
+    `a_cumulative_ack_within_a_batch_holds_through_a_redelivery`.
+  - Java `KeySharedSubscriptionTest.testCustomStickyRange`, with the keys each consumer gets:
+    `sticky_ranges_take_their_keys_on_every_partition`.
+  - Go `TestConsumerShared`, with a share for each consumer: `shared_consumers_share_the_messages_of_every_partition`.
+    `TestConsumerAddTopicPartitions`, with the partition each message comes from:
+    `a_consumer_reads_the_partitions_a_producer_routes_to_once_added`.
 - Step 4's, with the topic in the ids (question 3): a seek by a received id on a consumer of several topics; Java
   `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`.
 - Step 4's, with the reader's `getLastMessageId`: Go `TestConsumerGetLastMessageIDs`,

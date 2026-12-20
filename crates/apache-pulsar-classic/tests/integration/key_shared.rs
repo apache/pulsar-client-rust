@@ -44,7 +44,7 @@ pub(super) const TESTS: &[Test] = &[
 ];
 
 /// A key's hash as the broker's sticky-range selector takes it: in `0..=65535`, with 1 for 0.
-fn sticky_hash(key: &[u8]) -> u16 {
+pub(super) fn sticky_hash(key: &[u8]) -> u16 {
     let hash = ((murmur3_32(key) & 0x7fff_ffff) % 0x1_0000).max(1);
     u16::try_from(hash).unwrap()
 }
