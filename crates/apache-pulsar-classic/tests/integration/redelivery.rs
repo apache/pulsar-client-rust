@@ -50,16 +50,17 @@ fn delivered(env: &Env, topic: &str) -> Option<u64> {
     env.stats(topic)["subscriptions"][SUBSCRIPTION]["msgOutCounter"].as_u64()
 }
 
-/// Java `NegativeAcksTest.testNegativeAcks`, on a topic that isn't partitioned: the messages a consumer negatively
-/// acknowledges come again once, after the delay, on Shared and on Failover, in batches or not, with an ack timeout or
-/// without, which doesn't bring them again too. The broker counts the redelivery on Shared, where the consumer asks
-/// for each entry; on Failover it asks for everything.
+/// Java `NegativeAcksTest.testNegativeAcks`: the messages a consumer negatively acknowledges come again once, after the
+/// delay, on Shared and on Failover, in batches or not, with an ack timeout or without, which doesn't bring them again
+/// too, on a topic partitioned or not. The broker counts the redelivery on Shared, where the consumer asks for each
+/// entry; on Failover it asks for everything.
 fn negatively_acknowledged_messages_come_again_once(env: &Env) {
-    for kind in [Shared, Failover] {
+    for (partitions, kind) in [(0, Shared), (0, Failover), (2, Shared), (2, Failover)] {
         for batching in [false, true] {
             for ack_timeout in [None, Some(Duration::from_secs(1))] {
-                let what = format!("{kind:?}, batching: {batching}, ack timeout: {ack_timeout:?}");
-                let topic = topic(env, "nacks", 0);
+                let what =
+                    format!("{partitions} partitions, {kind:?}, batching: {batching}, ack timeout: {ack_timeout:?}");
+                let topic = topic(env, "nacks", partitions);
                 block_on(async {
                     let client = client().await;
                     let consumer = consumer(&client, &topic).subscription_type(kind);
@@ -93,8 +94,12 @@ fn negatively_acknowledged_messages_come_again_once(env: &Env) {
                     let counts: Vec<u32> = again.iter().map(Message::redelivery_count).collect();
                     assert!(counts.iter().all(|&counted| counted == count), "{what}: {counts:?}");
                     assert_quiet(&consumer, Duration::from_millis(100)).await;
-                    assert_eq!(delivered(env, &topic), Some(40), "{what}");
-                    wait_for_backlog(env, &topic, 0);
+                    let partitions = super::partitions(&topic, partitions);
+                    let total: Option<u64> = partitions.iter().map(|partition| delivered(env, partition)).sum();
+                    assert_eq!(total, Some(40), "{what}");
+                    for partition in &partitions {
+                        wait_for_backlog(env, partition, 0);
+                    }
                     client.close().await.unwrap();
                 });
             }
@@ -148,26 +153,32 @@ fn negatively_acknowledged_batches_come_again(env: &Env) {
     });
 }
 
-/// Java `ExposeMessageRedeliveryCountTest.testRedeliveryCount`: each time the ack timeout passes on a Shared
-/// subscription, the message comes again, its redelivery count one higher.
+/// Java `ExposeMessageRedeliveryCountTest.testRedeliveryCount` and `testRedeliveryCountWithPartitionedTopic`: each time
+/// the ack timeout passes on a Shared subscription, the message comes again, its redelivery count one higher, on a
+/// topic partitioned or not.
 fn the_redelivery_count_grows_with_each_ack_timeout(env: &Env) {
-    let topic = topic(env, "redelivery-count", 0);
-    block_on(async {
-        let client = client().await;
-        let consumer = consumer(&client, &topic).subscription_type(Shared).subscription_initial_position(Earliest);
-        let consumer = consumer.ack_timeout(Duration::from_secs(1)).ack_timeout_tick_time(Duration::from_secs(1));
-        let consumer = consumer.receiver_queue_size(100).subscribe().await.unwrap();
-        producer(&client, &topic).await.send("Hello Pulsar".to_string()).await.unwrap();
-        for count in 0..=3 {
-            let message = next(&consumer).await;
-            assert_eq!((message.value().unwrap().as_str(), message.redelivery_count()), ("Hello Pulsar", count));
-            if count == 3 {
-                consumer.acknowledge(message.id()).await.unwrap();
+    for partitions in [0, 3] {
+        let topic = topic(env, "redelivery-count", partitions);
+        block_on(async {
+            let client = client().await;
+            let consumer = consumer(&client, &topic).subscription_type(Shared).subscription_initial_position(Earliest);
+            let consumer = consumer.ack_timeout(Duration::from_secs(1)).ack_timeout_tick_time(Duration::from_secs(1));
+            let consumer = consumer.receiver_queue_size(100).subscribe().await.unwrap();
+            producer(&client, &topic).await.send("Hello Pulsar".to_string()).await.unwrap();
+            for count in 0..=3 {
+                let message = next(&consumer).await;
+                let read = (message.value().unwrap(), message.redelivery_count());
+                assert_eq!(read, ("Hello Pulsar".to_string(), count), "{partitions} partitions");
+                if count == 3 {
+                    consumer.acknowledge(message.id()).await.unwrap();
+                }
             }
-        }
-        wait_for_backlog(env, &topic, 0);
-        client.close().await.unwrap();
-    });
+            for partition in super::partitions(&topic, partitions) {
+                wait_for_backlog(env, &partition, 0);
+            }
+            client.close().await.unwrap();
+        });
+    }
 }
 
 /// Java `ExposeMessageRedeliveryCountTest.testRedeliveryCountWhenConsumerDisconnected`: the messages a Shared consumer
