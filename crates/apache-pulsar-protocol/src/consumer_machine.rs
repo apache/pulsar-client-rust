@@ -20,7 +20,7 @@
 //! consumers of its segments, each known by its `segment` and the generation of its subscription, the broker's
 //! answers to what it asks, and the passing of time. It hands the application the consumer's messages, does what the
 //! consumer asks ([`Action`]), and tells the application what the consumer has for it: how a seek or an unsubscribe
-//! went, and the news of Failover's active consumer.
+//! went, the last message ids it asked for, and the news of Failover's active consumer.
 //!
 //! [`QueueConsumer`]: crate::queue_consumer::QueueConsumer
 //! [`CheckpointConsumer`]: crate::checkpoint_consumer::CheckpointConsumer
@@ -28,7 +28,7 @@
 
 use std::time::Instant;
 
-use crate::consumer::{SeekError, UnsubscribeError};
+use crate::consumer::{LastMessageIdsError, SeekError, UnsubscribeError};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::message_id::EntryId;
@@ -61,6 +61,9 @@ pub enum Action {
     Sought(Result<(), SeekError>),
     /// How an unsubscribe went, for the application.
     Unsubscribed(Result<(), UnsubscribeError>),
+    /// The last message ids that the application asked for with the call numbered `call`, by partition, or why it gets
+    /// none.
+    LastMessageIds { call: u64, ids: Result<Vec<EntryId>, LastMessageIdsError> },
     /// The broker says whether the segment's consumer is the active one of its Failover subscription: news for the
     /// application, each time it comes, the same news again too.
     ActiveConsumerChange { segment: u64, active: bool },
@@ -71,8 +74,9 @@ pub enum Action {
 /// What a consumer asks the broker on a subscription: [`Action::Ask`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
-    /// The segment's last message id, with `CommandGetLastMessageId`.
-    LastMessageId,
+    /// The segment's last message id, with `CommandGetLastMessageId`. The answer carries `call`, for a consumer that
+    /// asks more than once at a time.
+    LastMessageId { call: u64 },
     /// To move the subscription: the `CommandSeek` to send.
     Seek(Box<BaseCommand>),
     /// To remove the subscription, with `CommandUnsubscribe`.
@@ -82,8 +86,8 @@ pub enum Ask {
 /// The broker's answer to an [`Ask`]: [`Machine::on_answer`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
-    /// The id, or `None` if the broker didn't give it.
-    LastMessageId(Option<EntryId>),
+    /// The id, or why the broker didn't give it.
+    LastMessageId { call: u64, id: Result<EntryId, RegisterError> },
     /// The broker moved the subscription, or why the seek failed.
     Sought(Result<(), RegisterError>),
     /// The broker removed the subscription, or why the unsubscribe failed.

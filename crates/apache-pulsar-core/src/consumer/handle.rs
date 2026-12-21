@@ -17,12 +17,13 @@
 
 //! A consumer's handle on its task, which the consumers of `apache-pulsar` wrap (docs/9-classic-api.md §7): it starts
 //! the task on its loop, and passes it the application's receives, what the application does on the consumer, its
-//! seeks and unsubscribes, and its close.
+//! seeks and unsubscribes, its calls for the last message ids, and its close.
 
 use std::time::Instant;
 
-use apache_pulsar_protocol::consumer::{SeekError, UnsubscribeError};
+use apache_pulsar_protocol::consumer::{LastMessageIdsError, SeekError, UnsubscribeError};
 use apache_pulsar_protocol::consumer_machine::Machine;
+use apache_pulsar_protocol::message_id::EntryId;
 use futures_channel::{mpsc, oneshot};
 
 use crate::consumer::task::{Controller, Delivery, Listener, Request, Task, Updates};
@@ -130,6 +131,21 @@ impl<M> Handle<M> {
         let request = Request::Unsubscribe { unsubscribe: Box::new(unsubscribe), reply };
         self.requests.unbounded_send(request).map_err(|_| UnsubscribeError::Closed)?;
         unsubscribed.await.unwrap_or(Err(UnsubscribeError::Closed))
+    }
+
+    /// The last message ids, by partition: `call` starts the call for them on the consumer, in its task, with the time,
+    /// and returns its number, or refuses it. Returns what the consumer tells of it ([`Action::LastMessageIds`]). Fails
+    /// with [`LastMessageIdsError::Closed`] once the consumer is closing or closed.
+    ///
+    /// [`Action::LastMessageIds`]: apache_pulsar_protocol::consumer_machine::Action::LastMessageIds
+    pub async fn last_message_ids(
+        &self,
+        call: impl FnOnce(&mut M, Instant) -> std::result::Result<u64, LastMessageIdsError> + Send + 'static,
+    ) -> std::result::Result<Vec<EntryId>, LastMessageIdsError> {
+        let (reply, ids) = oneshot::channel();
+        let request = Request::LastMessageIds { call: Box::new(call), reply };
+        self.requests.unbounded_send(request).map_err(|_| LastMessageIdsError::Closed)?;
+        ids.await.unwrap_or(Err(LastMessageIdsError::Closed))
     }
 
     /// Closes the consumer, and waits for its close. The receives waiting fail with [`ErrorKind::AlreadyClosed`].

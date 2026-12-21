@@ -35,8 +35,8 @@ use apache_pulsar_core::consumer::writers::Delivered;
 use apache_pulsar_core::error::{ErrorKind, Result};
 use apache_pulsar_core::links::consumer::Links;
 use apache_pulsar_core::local::LocalClient;
-use apache_pulsar_protocol::classic_consumer::ClassicConsumer;
-use apache_pulsar_protocol::consumer::{ConsumerOptions, SeekError, SeekTo, UnsubscribeError};
+use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning};
+use apache_pulsar_protocol::consumer::{ConsumerOptions, LastMessageIdsError, SeekError, SeekTo, UnsubscribeError};
 use apache_pulsar_protocol::consumer_machine::{Answer, Ask};
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
@@ -48,6 +48,8 @@ use apache_pulsar_testkit::server::WorldServer;
 use bytes::Bytes;
 
 const TOPIC: &str = "persistent://acme/sales/orders";
+/// A topic of two partitions.
+const PARTITIONED: &str = "persistent://acme/sales/partitioned";
 
 /// A world with [`TOPIC`], which isn't partitioned.
 fn world() -> World {
@@ -114,7 +116,7 @@ async fn receive(consumer: &Handle<ClassicConsumer>, count: usize) -> Vec<String
 
 /// Seeks `consumer` to `to`. The seek ends within 10 seconds.
 async fn seek(consumer: &Handle<ClassicConsumer>, to: SeekTo) -> std::result::Result<(), SeekError> {
-    let seek = consumer.seek(move |consumer, now| consumer.seek(to, now));
+    let seek = consumer.seek(move |consumer, now| consumer.seek(None, to, now));
     compio::time::timeout(Duration::from_secs(10), seek).await.expect("the seek timed out")
 }
 
@@ -199,7 +201,7 @@ fn closes_after_a_negative_ack_of_a_message_it_never_had() {
         let client = client(&server, Duration::from_secs(5));
         let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
         let never = EntryId { ledger_id: 0, entry_id: 0, partition: -1, batch_index: -1, batch_size: 0 };
-        consumer.apply(move |consumer, now| consumer.negative_acknowledge(&never, now).unwrap()).unwrap();
+        consumer.apply(move |consumer, now| consumer.negative_acknowledge(None, &never, now).unwrap()).unwrap();
         consumer.close().await.unwrap();
     });
 }
@@ -384,6 +386,39 @@ fn an_unsubscribe_removes_the_subscription_once_the_consumer_is_its_last_one() {
         assert_eq!(consumer.receive(1, None).await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
         let again = unsubscribe(&consumer).await;
         assert_eq!(again, Err(UnsubscribeError::Closed));
+    });
+}
+
+/// A call for the last message ids goes to the machine, and its answer back: here, the id of each partition, once the
+/// broker has given them. A call that the machine refuses fails at once, as one does once a partition is deleted, which
+/// closes the partition's consumer.
+#[test]
+fn a_call_for_the_last_message_ids_gets_the_machines_answer() {
+    run(async {
+        let mut world = World::default();
+        world.create_legacy_topic(PARTITIONED, 2);
+        let server = WorldServer::start(world).await;
+        let client = client(&server, Duration::from_secs(5));
+        let partitioning = Partitioning { partitions: 2, total_queue_size: 50_000, update_interval: None };
+        let consumer =
+            ClassicConsumer::partitioned(options(SubType::Exclusive), PARTITIONED.into(), partitioning, Instant::now());
+        let updates = Box::pin(futures_util::stream::pending());
+        let consumer = Handle::start(&client, consumer, updates, None, None, false).await.unwrap();
+        let last_ids =
+            || consumer.last_message_ids(|consumer: &mut ClassicConsumer, now| consumer.last_message_ids(now));
+        let ids = last_ids().await.unwrap();
+        let positions = ids.iter().map(|id| (id.ledger_id, id.entry_id, id.partition));
+        assert_eq!(positions.collect::<Vec<_>>(), [(-1, -1, 0), (-1, -1, 1)]);
+
+        server.with(|w| w.delete_segment(PARTITIONED, 1));
+        // Until the partition's consumer hears of it, the broker refuses the calls, as it no longer knows the consumer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while last_ids().await != Err(LastMessageIdsError::Closed) {
+            assert!(Instant::now() < deadline, "the partition's consumer didn't close");
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(last_ids().await, Err(LastMessageIdsError::Closed));
+        consumer.close().await.unwrap();
     });
 }
 

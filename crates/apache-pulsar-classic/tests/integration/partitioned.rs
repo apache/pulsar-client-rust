@@ -17,8 +17,8 @@
 //! A consumer of a partitioned topic against real brokers: Go's `TestPartitionTopicsConsumerPubSub`,
 //! `TestConsumerShared`, `TestConsumerAddTopicPartitions` and `TestPartitionTopic_ActiveConsumerChanged`, and Java's
 //! `PersistentFailoverE2ETest`, `PartitionedProducerConsumerTest`, `SimpleProducerConsumerTest`,
-//! `TopicsConsumerImplTest`, `SubscriptionSeekTest`, `UnAcknowledgedMessagesTimeoutTest`, `MessageRedeliveryTest`,
-//! `NegativeAcksTest` and `KeySharedSubscriptionTest` on partitioned topics.
+//! `TopicsConsumerImplTest`, `MultiTopicsConsumerTest`, `SubscriptionSeekTest`, `UnAcknowledgedMessagesTimeoutTest`,
+//! `MessageRedeliveryTest`, `NegativeAcksTest` and `KeySharedSubscriptionTest` on partitioned topics.
 
 use super::key_shared::sticky_hash;
 use super::*;
@@ -31,6 +31,8 @@ pub(super) const TESTS: &[Test] = &[
     ("failover_makes_a_consumer_active_on_each_partition", failover_makes_a_consumer_active_on_each_partition),
     ("the_consumer_follows_partitions_added_later", the_consumer_follows_partitions_added_later),
     ("seeks_and_an_unsubscribe_act_on_every_partition", seeks_and_an_unsubscribe_act_on_every_partition),
+    ("a_seek_moves_the_partition_that_its_id_names", a_seek_moves_the_partition_that_its_id_names),
+    ("a_consumer_seeks_to_a_message_of_each_partition", a_consumer_seeks_to_a_message_of_each_partition),
     (
         "a_consumer_gets_each_message_a_round_robin_producer_spreads",
         a_consumer_gets_each_message_a_round_robin_producer_spreads,
@@ -196,6 +198,68 @@ fn seeks_and_an_unsubscribe_act_on_every_partition(env: &Env) {
             let stats = env.stats(partition);
             assert!(stats["subscriptions"].get(SUBSCRIPTION).is_none(), "{stats}");
         }
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `MultiTopicsConsumerTest.testSeekCustomTopicMessageId`: on a partitioned topic, a seek moves the subscription
+/// on the partition that its id names, whether a consumer handed the id out or a producer did, once it is told the
+/// topic. Each partition sought to its sixth message delivers the four after it, in order, and nothing else. And
+/// `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`: an id that names no topic, or another one, is refused.
+fn a_seek_moves_the_partition_that_its_id_names(env: &Env) {
+    let topic = topic(env, "seek-named", 3);
+    block_on(async {
+        let client = client().await;
+        let consumer = consumer(&client, &topic).subscribe().await.unwrap();
+        // Round robin, a message at a time.
+        let sent = send_each(&producer(&client, &topic).await, &numbered(0..30)).await;
+        let received: BTreeSet<MessageId> =
+            receive_messages(&consumer, 30).await.iter().map(|message| message.id().clone()).collect();
+        assert_eq!(received, sent.iter().cloned().collect());
+        for from_producer in [true, false] {
+            for sixth in &sent[15..18] {
+                // The partitioned topic's name will do: the id carries the partition.
+                let named = sixth.with_topic(&topic).unwrap();
+                consumer.seek(if from_producer { &named } else { received.get(sixth).unwrap() }).await.unwrap();
+            }
+            let mut again: Vec<MessageId> =
+                receive_messages(&consumer, 12).await.iter().map(|message| message.id().clone()).collect();
+            again.sort_by_key(partition);
+            let mut expected = sent[18..].to_vec();
+            expected.sort_by_key(partition);
+            assert_eq!(again, expected, "from the producer: {from_producer}");
+            assert_quiet(&consumer, Duration::from_millis(500)).await;
+        }
+        for id in [&sent[15], &sent[15].with_topic(&format!("{topic}-other")).unwrap()] {
+            assert_eq!(consumer.seek(id).await.unwrap_err().kind(), ErrorKind::InvalidConfiguration, "{id:?}");
+        }
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `SubscriptionSeekTest.testSeekByFunction`, with a seek on each partition in place of a function: a consumer
+/// whose start is inclusive seeks to the middle message of one partition, the last of another and the first of a third,
+/// and receives them and what follows them there. The fourth partition stays where it is, with nothing to read.
+fn a_consumer_seeks_to_a_message_of_each_partition(env: &Env) {
+    let topic = topic(env, "seek-each", 4);
+    block_on(async {
+        let client = client().await;
+        let sent = send_each(&producer(&client, &topic).await, &numbered(0..40)).await;
+        let of = |index: i32| -> Vec<MessageId> {
+            let ids = sent.iter().filter(|id| partition(id) == index);
+            ids.map(|id| id.with_topic(&topic).unwrap()).collect()
+        };
+        let consumer = consumer(&client, &topic).start_message_id_inclusive().subscribe().await.unwrap();
+        // Java gets this one from the admin.
+        let last = consumer.last_message_ids().await.unwrap().swap_remove(1);
+        let (middle, first) = (of(0).swap_remove(5), of(2).swap_remove(0));
+        for id in [&middle, &last, &first] {
+            consumer.seek(id).await.unwrap();
+        }
+        let received: BTreeSet<MessageId> =
+            receive_messages(&consumer, 5 + 1 + 10).await.iter().map(|message| message.id().clone()).collect();
+        assert_eq!(received, of(0)[5..].iter().chain(&of(1)[9..]).chain(&of(2)).cloned().collect());
+        assert_quiet(&consumer, Duration::from_millis(500)).await;
         client.close().await.unwrap();
     });
 }

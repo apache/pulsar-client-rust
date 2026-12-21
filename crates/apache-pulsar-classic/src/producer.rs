@@ -513,7 +513,7 @@ impl<T: 'static, Api> Producer<T, Api> {
     async fn dispatch(&self, value: Option<T>, mut message: OutgoingMessage, flush: bool) -> Result<MessageId> {
         let value = value.ok_or_else(|| Error::new(ErrorKind::InvalidConfiguration, "a message needs a value"))?;
         message.payload = self.schema.encode(&value)?;
-        self.shared.handle.send(message, flush).await.map(MessageId)
+        self.shared.handle.send(message, flush).await.map(|id| MessageId(id, None))
     }
 }
 

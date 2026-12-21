@@ -933,8 +933,6 @@ impl World {
         }
     }
 
-    /// Answers `CommandGetLastMessageId` with the id of the segment's last message, as the broker does: the last
-    /// entry, with the index of its last message for a batch; `-1:-1` for an empty segment.
     /// Answers a `CommandGetSchema` on a segment as the broker does: with its topic's schema of the version asked,
     /// named after the topic; `TopicNotFound` for a version the topic doesn't have.
     fn get_schema(&mut self, conn: ConnId, command: &BaseCommand) {
@@ -965,6 +963,9 @@ impl World {
         self.push(conn, response);
     }
 
+    /// Answers `CommandGetLastMessageId` with the id of the segment's last message, as the broker does: the last
+    /// entry, with the index of its last message for a batch; `-1:-1` for an empty segment. On a partition, the id
+    /// carries its index.
     fn last_message_id(&mut self, conn: ConnId, command: &BaseCommand) {
         let get = &command.getLastMessageId;
         let place = self.conns.get(&conn).and_then(|c| c.consumers.get(&get.consumer_id)).cloned();
@@ -977,16 +978,17 @@ impl World {
             return self.push(conn, error);
         }
         let (topic, segment, _) = place.expect("a consumer, for a request not refused");
-        let last = match self.topic(&topic).segments[&segment].entries.last() {
-            Some(stored) => MessageIdData {
-                ledgerId: stored.ledger_id,
-                entryId: stored.entry_id,
-                batch_index: Some(stored.metadata.num_messages_in_batch.map_or(-1, |count| count - 1)),
-                ..Default::default()
-            },
-            None => {
-                MessageIdData { ledgerId: u64::MAX, entryId: u64::MAX, batch_index: Some(-1), ..Default::default() }
-            }
+        let segment = &self.topic(&topic).segments[&segment];
+        let (ledger, entry, batch_index) = segment.entries.last().map_or((u64::MAX, u64::MAX, -1), |stored| {
+            let batch_index = stored.metadata.num_messages_in_batch.map_or(-1, |count| count - 1);
+            (stored.ledger_id, stored.entry_id, batch_index)
+        });
+        let last = MessageIdData {
+            ledgerId: ledger,
+            entryId: entry,
+            partition: Some(subscriptions::partition_index(&segment.name).map_or(-1, |index| index as i32)),
+            batch_index: Some(batch_index),
+            ..Default::default()
         };
         let response = CommandGetLastMessageIdResponse {
             last_message_id: last.into(),

@@ -256,6 +256,11 @@ impl<T: 'static> Consumer<T> {
         block_on(self.inner.seek_by_time(time))
     }
 
+    /// Blocks until the broker gave them all. See [`crate::Consumer::last_message_ids`].
+    pub fn last_message_ids(&self) -> Result<Vec<MessageId>> {
+        block_on(self.inner.last_message_ids())
+    }
+
     /// Blocks until the subscription is removed. See [`crate::Consumer::unsubscribe`].
     pub fn unsubscribe(&self) -> Result<()> {
         block_on(self.inner.unsubscribe())

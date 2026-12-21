@@ -24,20 +24,20 @@
 //! It feeds back the outcome, the commands the brokers push for each segment's consumer, the broker's answers, the
 //! updates and the passing of time. It hands the application its messages as receives ask for them, in the order they
 //! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
-//! its close. It tells the application how each seek and unsubscribe went, and passes the news of Failover's active
-//! consumer to its [`Listener`]. It looks up the partition count that a classic consumer on a partitioned topic asks
-//! for. Everything is polled from one future.
+//! its close. It tells the application how each seek and unsubscribe went, and the last message ids it asked for, and
+//! passes the news of Failover's active consumer to its [`Listener`]. It looks up the partition count that a classic
+//! consumer on a partitioned topic asks for. Everything is polled from one future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use apache_pulsar_protocol::consumer::{SeekError, UnsubscribeError};
+use apache_pulsar_protocol::consumer::{LastMessageIdsError, SeekError, UnsubscribeError};
 use apache_pulsar_protocol::consumer_machine::{Action, Machine};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::frame::Frame;
@@ -70,6 +70,9 @@ pub(crate) enum Request<M> {
         unsubscribe: Start<M, UnsubscribeError>,
         reply: oneshot::Sender<std::result::Result<(), UnsubscribeError>>,
     },
+    /// A call for the last message ids to start on the consumer, which numbers it: answered once
+    /// [`Action::LastMessageIds`] comes with that number, or at once if refused.
+    LastMessageIds { call: Start<M, LastMessageIdsError, u64>, reply: oneshot::Sender<LastMessageIds> },
     /// `None` when the last handle dropped, or the client is closing: close in the background.
     Close { reply: Option<oneshot::Sender<Result<()>>> },
 }
@@ -78,7 +81,10 @@ pub(crate) enum Request<M> {
 pub(crate) type Work<M> = Box<dyn FnOnce(&mut M, Instant) + Send>;
 
 /// What starts an operation on the consumer `M` whose end comes later, as an action, or refuses it.
-pub(crate) type Start<M, E> = Box<dyn FnOnce(&mut M, Instant) -> std::result::Result<(), E> + Send>;
+pub(crate) type Start<M, E, T = ()> = Box<dyn FnOnce(&mut M, Instant) -> std::result::Result<T, E> + Send>;
+
+/// The last message ids, by partition, or why there are none.
+pub(crate) type LastMessageIds = std::result::Result<Vec<EntryId>, LastMessageIdsError>;
 
 /// What hears the news of Failover's active consumer, for a consumer that passes it on
 /// ([`Action::ActiveConsumerChange`]): the segment, and whether its consumer is the active one.
@@ -141,6 +147,8 @@ pub(crate) struct Task<M: Machine> {
     /// The seeks and unsubscribes under way, in the order they started.
     seeking: VecDeque<oneshot::Sender<std::result::Result<(), SeekError>>>,
     unsubscribing: VecDeque<oneshot::Sender<std::result::Result<(), UnsubscribeError>>>,
+    /// The calls for the last message ids under way, by the number the consumer gave each.
+    last_ids: HashMap<u64, oneshot::Sender<LastMessageIds>>,
     /// How many seeks moved the subscription.
     seeks: u64,
     close_replies: Vec<oneshot::Sender<Result<()>>>,
@@ -174,6 +182,7 @@ impl<M: Machine> Task<M> {
             subscribed: Some(subscribed),
             seeking: VecDeque::new(),
             unsubscribing: VecDeque::new(),
+            last_ids: HashMap::new(),
             seeks: 0,
             close_replies: Vec::new(),
             closed: false,
@@ -247,6 +256,12 @@ impl<M: Machine> Task<M> {
                 },
                 Request::Unsubscribe { unsubscribe, reply } => match unsubscribe(&mut self.consumer, Instant::now()) {
                     Ok(()) => self.unsubscribing.push_back(reply),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                },
+                Request::LastMessageIds { call, reply } => match call(&mut self.consumer, Instant::now()) {
+                    Ok(call) => drop(self.last_ids.insert(call, reply)),
                     Err(error) => {
                         let _ = reply.send(Err(error));
                     }
@@ -481,6 +496,7 @@ impl<M: Machine> Task<M> {
                 Action::Subscribed(result) => self.subscribed(result),
                 Action::Sought(result) => self.sought(result),
                 Action::Unsubscribed(result) => self.unsubscribed(result),
+                Action::LastMessageIds { call, ids } => self.last_message_ids(call, ids),
                 Action::ActiveConsumerChange { segment, active } => self.active_consumer_changed(segment, active),
                 Action::Closed => {
                     self.closed = true;
@@ -533,6 +549,12 @@ impl<M: Machine> Task<M> {
     fn unsubscribed(&mut self, result: std::result::Result<(), UnsubscribeError>) {
         let reply = self.unsubscribing.pop_front().expect("an unsubscribe waits for its answer");
         let _ = reply.send(result);
+    }
+
+    /// Gives the last message ids to whoever called for them.
+    fn last_message_ids(&mut self, call: u64, ids: LastMessageIds) {
+        let reply = self.last_ids.remove(&call).expect("a call for the last message ids waits for them");
+        let _ = reply.send(ids);
     }
 
     /// Passes the news of Failover's active consumer to the listener, if there is one.
