@@ -86,7 +86,7 @@ impl futures_util::Stream for LayoutWatch {
 impl LayoutWatch {
     /// The layout now: the last one applied.
     pub(crate) fn current(&self) -> Rc<Layout> {
-        self.shared.state.borrow().layout.clone().expect("a watch is handed out once it has a layout")
+        self.shared.layout()
     }
 }
 
@@ -142,41 +142,59 @@ impl Watches {
         let shared = match existing {
             Some(shared) => shared,
             None => {
-                let shared = Rc::new(Shared {
-                    topic: topic.to_string(),
-                    state: RefCell::new(State::default()),
-                    task: Cell::new(None),
-                });
-                let task = compio::runtime::spawn(run(Rc::downgrade(&shared), client.clone(), topic.to_string()));
-                shared.task.set(Some(task));
+                let shared = Shared::start(client, topic);
                 self.by_topic.borrow_mut().insert(topic.to_string(), Rc::downgrade(&shared));
                 shared
             }
         };
-        // Wait for the first layout, unless there is one already.
-        let waiting = {
-            let mut state = shared.state.borrow_mut();
-            match state.layout {
-                Some(_) => None,
-                None => {
-                    let (ready, first) = oneshot::channel();
-                    state.waiters.push(ready);
-                    Some(first)
-                }
-            }
-        };
-        if let Some(first) = waiting {
-            // The answer comes: the waiters are the watch's, and this opener holds it.
-            if let Err(error) = first.await.expect("a watch answers its openers") {
-                // A failed watch is not reused: the next opener starts a new one.
-                let failed = Rc::downgrade(&shared);
-                self.by_topic.borrow_mut().retain(|_, watch| !watch.ptr_eq(&failed));
-                return Err(error);
-            }
+        if let Err(error) = shared.ready().await {
+            // A failed watch is not reused: the next opener starts a new one.
+            let failed = Rc::downgrade(&shared);
+            self.by_topic.borrow_mut().retain(|_, watch| !watch.ptr_eq(&failed));
+            return Err(error);
         }
         let (subscriber, updates) = mpsc::unbounded();
         shared.state.borrow_mut().subscribers.push(subscriber);
         Ok(LayoutWatch { shared, updates })
+    }
+}
+
+/// The layout of `topic` as the broker gives it now, over a session of its own, closed once it answers. The loop's
+/// watch may hold an older one: a controller that moves changes the layout's controller URL, but not its epoch, so the
+/// watch neither hears of it nor would apply it.
+pub(crate) async fn latest(client: &local::PulsarClient, topic: &str) -> Result<Rc<Layout>> {
+    let watch = Shared::start(client, topic);
+    watch.ready().await?;
+    Ok(watch.layout())
+}
+
+impl Shared {
+    /// Starts a watch on `topic`: its task runs until the watch drops.
+    fn start(client: &local::PulsarClient, topic: &str) -> Rc<Self> {
+        let shared = Rc::new(Shared { topic: topic.to_string(), state: RefCell::default(), task: Cell::new(None) });
+        let task = compio::runtime::spawn(run(Rc::downgrade(&shared), client.clone(), topic.to_string()));
+        shared.task.set(Some(task));
+        shared
+    }
+
+    /// Waits for the first layout, unless there is one already.
+    async fn ready(&self) -> Result<()> {
+        let first = {
+            let mut state = self.state.borrow_mut();
+            if state.layout.is_some() {
+                return Ok(());
+            }
+            let (ready, first) = oneshot::channel();
+            state.waiters.push(ready);
+            first
+        };
+        // The answer comes: the waiters are the watch's, and whoever waits holds it.
+        first.await.expect("a watch answers its openers")
+    }
+
+    /// The last layout applied, once [`Shared::ready`].
+    fn layout(&self) -> Rc<Layout> {
+        self.state.borrow().layout.clone().expect("a watch is handed out once it has a layout")
     }
 }
 
