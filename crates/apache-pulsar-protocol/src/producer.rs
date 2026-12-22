@@ -216,6 +216,9 @@ pub struct Producer {
     sends: BTreeMap<SendId, Pending>,
     /// The last send that timed out: so did every older one still outstanding then.
     expired: Option<SendId>,
+    /// When sends next time out, at the earliest: a millisecond after the last ones did. Each time looks through all
+    /// that still waits, so many sends timing out one after another would otherwise hold the event loop.
+    next_expiry: Option<Instant>,
     /// New sends held while segments retire, in call order.
     held: VecDeque<Queued>,
     /// The retiring segments since the hold started, with the layout each was active in.
@@ -242,6 +245,7 @@ impl Producer {
             segments: BTreeMap::new(),
             sends: BTreeMap::new(),
             expired: None,
+            next_expiry: None,
             held: VecDeque::new(),
             hold_scopes: Vec::new(),
             holding: false,
@@ -470,7 +474,11 @@ impl Machine for Producer {
 
     /// When [`Producer::handle_timeout`] must be called next.
     fn poll_timeout(&self) -> Option<Instant> {
-        let oldest = self.sends.first_key_value().and_then(|(_, pending)| pending.deadline);
+        let oldest = self
+            .sends
+            .first_key_value()
+            .and_then(|(_, pending)| pending.deadline)
+            .map(|at| self.next_expiry.map_or(at, |next| at.max(next)));
         self.segments
             .values()
             .flat_map(|s| [s.producer.poll_timeout(), s.retirement_check.map(|(_, at)| at)])
@@ -792,6 +800,9 @@ impl Producer {
     /// Fails the sends past their timeout, wherever they wait, and lets go of their messages. One that shares an
     /// entry with newer ones stays in it until they are done: an entry is stored whole.
     fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_some_and(|next| now < next) {
+            return;
+        }
         let mut last = None;
         let mut segments = BTreeSet::new();
         while let Some((&send, pending)) = self.sends.first_key_value()
@@ -815,6 +826,7 @@ impl Producer {
         }
         let Some(last) = last else { return };
         self.expired = Some(last);
+        self.next_expiry = Some(now + Duration::from_millis(1));
         // Held in call order.
         while self.held.pop_front_if(|queued| queued.send <= last).is_some() {}
         for id in segments {

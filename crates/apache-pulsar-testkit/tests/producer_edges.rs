@@ -486,6 +486,33 @@ fn messages_waiting_for_a_registration_time_out() {
     assert!(matches!(&Test::done(&t.actions())[..], [(send, Ok(_))] if *send == stored));
 }
 
+/// Sends whose deadlines come one right after another time out together, once per millisecond at most: handling each
+/// alone would hold the event loop. None times out before its deadline, or more than a millisecond after it.
+#[test]
+fn sends_close_together_time_out_together() {
+    const GAP: Duration = Duration::from_micros(10);
+    let mut t = Test::timed(ProducerAccessMode::Shared, one_segment());
+    let mut deadlines = Vec::new();
+    for _ in 0..1000 {
+        deadlines.push((t.send(keyless()), t.now + TIMEOUT));
+        t.now += GAP;
+    }
+    t.actions();
+    let (mut done, mut times) = (Vec::new(), 0);
+    while let Some(at) = t.producer.poll_timeout() {
+        assert!(at > t.now, "the event loop never gets to anything else");
+        t.now = at;
+        t.producer.handle_timeout(at);
+        done.extend(Test::done(&t.actions()).into_iter().map(|(send, result)| (send, result, at)));
+        times += 1;
+    }
+    assert_eq!((done.len(), times), (1000, 11));
+    for ((send, deadline), (timed_out, result, at)) in deadlines.into_iter().zip(done) {
+        assert_eq!((timed_out, result), (send, Err(SendError::Timeout)));
+        assert!(deadline <= at && at <= deadline + Duration::from_millis(1));
+    }
+}
+
 /// Java: `aShortDeadlineWinsBeforeTheRetryBudgetIsExhausted`. The messages waiting for the layout that replaces a gone
 /// segment, parked or held, time out before its checks run out; a later message gets ten checks of its own.
 #[test]

@@ -83,8 +83,10 @@ confirmed, over its segments' producers ([spec gap 14](../DESIGN.md#spec-gaps-to
 - The **send timeout** fails each message whose deadline passes, without invalidating the producer
   (*client-api* §2). A message's clock starts at its send, once it has room under the memory limit, and runs
   wherever it waits: for a registration, for a layout, or for its receipt. Another segment doesn't start it again,
-  as in Java ([spec gap 15](../DESIGN.md#spec-gaps-to-raise-upstream)). The classic producer's starts once its
-  partition's producer has first registered, as Java v4's does.
+  as in Java ([spec gap 15](../DESIGN.md#spec-gaps-to-raise-upstream)). Timeouts are handled at most once per
+  millisecond, for every message due by then, so that a mass timeout doesn't hold the event loop: a message can
+  time out up to a millisecond late. The classic producer's clock starts once its partition's producer has first
+  registered, as Java v4's does.
 - A message larger than the broker's `max_message_size` fails alone.
 - **Batch format, always.** Every entry is a batch: `num_messages_in_batch` in the metadata, and a
   `SingleMessageMetadata` before each message. There is one encoding path, whatever the batch size; Java sends a
