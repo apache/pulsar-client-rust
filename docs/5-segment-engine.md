@@ -81,8 +81,10 @@ confirmed, over its segments' producers ([spec gap 14](../DESIGN.md#spec-gaps-to
   receipt at -1:-1, for a duplicate the broker discarded, completes its message with that position, as in Java
   ([spec gap 17](../DESIGN.md#spec-gaps-to-raise-upstream)).
 - The **send timeout** fails each message whose deadline passes, without invalidating the producer
-  (*client-api* §2). A message's clock starts once its segment's producer is registered, and starts again on
-  another segment, as in Java ([spec gap 15](../DESIGN.md#spec-gaps-to-raise-upstream)).
+  (*client-api* §2). A message's clock starts at its send, once it has room under the memory limit, and runs
+  wherever it waits: for a registration, for a layout, or for its receipt. Another segment doesn't start it again,
+  as in Java ([spec gap 15](../DESIGN.md#spec-gaps-to-raise-upstream)). The classic producer's starts once its
+  partition's producer has first registered, as Java v4's does.
 - A message larger than the broker's `max_message_size` fails alone.
 - **Batch format, always.** Every entry is a batch: `num_messages_in_batch` in the metadata, and a
   `SingleMessageMetadata` before each message. There is one encoding path, whatever the batch size; Java sends a
@@ -108,8 +110,10 @@ confirmed, over its segments' producers ([spec gap 14](../DESIGN.md#spec-gaps-to
 - **The defaults** are Java V5's `BatchingPolicy`: on, a 1 ms delay, 1000 messages, 128 KiB. Without batching, each
   message is an entry of its own. A flush closes the open batches, and covers the messages still waiting for a
   registration or a layout too; the blocking API's send flushes, as Java's blocking send does.
-- **An entry is stored whole or not at all.** Its messages time out together, at its first message's deadline, and
-  a close fails what the open batches hold, never written, as Java fails its batch container.
+- **An entry is stored whole or not at all.** Its messages still time out one by one, each at its own deadline. The
+  entry stays until all of them have, so a message that timed out may still be stored with the others. The classic
+  producer's messages time out together, at the entry's first deadline, as Java v4's do. A close fails what the open
+  batches hold, never written, as Java fails its batch container.
 - End-to-end encryption publishes one message per entry, as in Java.
 - **Compression** applies to each entry's payload, a whole batch, whatever its size: Java leaves payloads of 4 KiB
   or less as they are, a v4 setting V5 doesn't expose. The classic producer leaves them as Java v4 does

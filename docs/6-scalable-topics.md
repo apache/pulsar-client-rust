@@ -103,7 +103,7 @@ goes away **retires**.
   in call order, merging the parents of a merge, then the held ones. Each successor so gets a key's older
   messages before its newer ones.
 
-A message is parked at most ten times; past that its send fails with the last error, as in Java
+A message is tried at most ten times; past that its send fails with the last error, as in Java
 (*client-behavior* §4). A segment that is gone while the layout still has it gets ten checks, `min(100 ms × n,
 500 ms)` apart (4 s in all), before its parked messages fail. Ported scenarios from
 `ScalableTopicProducerOrderingTest`, `V5ProducerSegmentGoneTest` and `V5ProducerLayoutChangeOrderingTest` check it,

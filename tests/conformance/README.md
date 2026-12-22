@@ -204,7 +204,7 @@ an all-legacy layout by v4's mod N.**
 **C4. Transparent segment-gone retry when producing.**
 - Simulated cluster: [`producer.rs`][tk-producer] `a_send_refused_by_a_terminated_topic_waits_for_the_layout`,
   `a_gone_segment_gets_no_new_producer_and_its_sends_fail_in_the_end`; [`producer_edges.rs`][tk-producer-edges]
-  `a_message_is_parked_at_most_ten_times`, `a_gone_segment_retires_again_for_new_messages`,
+  `a_message_is_tried_at_most_ten_times`, `a_gone_segment_retires_again_for_new_messages`,
   `a_closing_segment_that_turns_out_terminated`, `a_dropped_segment_that_disconnects_parks_its_messages`.
 - Broker: `conformance::split_during_produce`, `conformance::split_and_merge_under_load` (sends in flight as segments
   seal; none fails).
