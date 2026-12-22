@@ -164,10 +164,11 @@ let position: Checkpoint = reader.checkpoint().await?;
   ([J12](../DESIGN.md#java-client-and-broker-fixes-to-propose-upstream)). Receives are answered in the order they
   are first polled, and one dropped before it completes loses no message: the next receive gets it. Each consumer
   also offers a `futures::Stream` view, which ends when the consumer closes.
-- **Acknowledge:** the future completes when the ack has been accepted by the consumer's ack tracker, not when
-  the broker confirms it. Grouped acks go out on the ack group timer ([5](5-segment-engine.md) §3). A
-  failure can only be local: the consumer is closed. A Queue consumer ignores the id of a segment it no longer
-  has, drained or gone from the layout, as Java does: it can't tell it from an id of another consumer.
+- **Acknowledge:** the ack is handed to the consumer's task, and the future completes at once: it waits neither for
+  the task nor for the broker to confirm it. Grouped acks go out on the ack group timer
+  ([5](5-segment-engine.md) §3). A failure can only be local: the consumer is closed. An ack made while the consumer
+  is closing is dropped, and the broker delivers the message again. A Queue consumer ignores the id of a segment it
+  no longer has, drained or gone from the layout, as Java does: it can't tell it from an id of another consumer.
 - **Stream consumer:** `acknowledge_cumulative` covers, through the message's position vector, everything the
   consumer gave before it on every segment it still holds ([6](6-scalable-topics.md) §5.2). Its builder takes what
   *client-api* §4.1 lists, but `read_compacted`, `replicate_subscription_state` and encryption, which come later.

@@ -177,7 +177,9 @@ What it shows:
 - **Large messages are bound by the broker:** at 10 KiB both clients store about 1 GB/s.
 - **At a fixed rate, the latencies match**, this client's a little lower.
 - **The thread-safe consumer's receives and acks each cross to its loop's thread**, so a loop receiving and
-  acknowledging one message at a time gets 18k msg/s there, against 330k on the local client.
+  acknowledging one message at a time gets 18k msg/s there, against 330k on the local client. Acks have
+  since stopped waiting for the loop: on another machine, that took the thread-safe client from 5.2k to 10.1k msg/s,
+  and the local one from 248k to 340k.
 - **The LZ4 and ZSTD runs send near-empty entries:** every message has the same payload, as `pulsar-perf`'s, so a batch
   compresses to almost nothing. The micro-benchmarks measure the codecs.
 - **Latencies at the highest rate aren't compared:** they are mostly each message's wait for room in the 64 MiB window,
