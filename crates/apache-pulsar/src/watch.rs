@@ -190,7 +190,8 @@ pub(crate) async fn latest(client: &local::PulsarClient, topic: &str, address: &
     let frame = match compio::time::timeout(client.operation_timeout(), pushes.next()).await {
         Ok(Some(Push::Command(frame))) => frame,
         Ok(Some(Push::Closed(error))) => return Err(error),
-        _ => return Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout"))),
+        Ok(None) => return Err(Error::new(ErrorKind::NotConnected, "the connection closed")),
+        Err(_) => return Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout"))),
     };
     read(topic, topic, &frame)?.ok_or_else(|| malformed("no layout in it"))
 }
