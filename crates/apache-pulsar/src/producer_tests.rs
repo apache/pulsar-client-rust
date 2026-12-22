@@ -744,7 +744,7 @@ fn flush_fails_when_a_send_it_waits_for_fails() {
         let producer = client
             .new_producer(Schema::string())
             .topic(TOPIC)
-            .send_timeout(Duration::from_millis(300))
+            .send_timeout(Duration::from_secs(1))
             .create()
             .await
             .unwrap();
@@ -831,6 +831,37 @@ fn sends_wait_for_room_at_the_memory_limit() {
         assert!(results.iter().all(Result::is_ok));
         assert_eq!(server.world.borrow().messages(TOPIC).len(), 200);
         wait_until("the memory is released", || client.memory().used() == 0).await;
+        client.close().await.unwrap();
+    });
+}
+
+/// Java: `timeBlockedOnTheMemoryLimitDoesNotCountAgainstTheSendTimeout`. The send timeout starts once the message has
+/// room under the memory limit: a send that waits longer than that for room still goes through.
+#[test]
+fn waiting_for_room_does_not_count_against_the_send_timeout() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local::PulsarClient::builder().service_url(server.url()).memory_limit(1024).build().await.unwrap();
+        let timeout = Duration::from_secs(1);
+        let filling =
+            client.new_producer(Schema::bytes()).topic(TOPIC).send_timeout(Duration::ZERO).create().await.unwrap();
+        let timed = client.new_producer(Schema::bytes()).topic(TOPIC).send_timeout(timeout).create().await.unwrap();
+        timed.send(vec![0; 10]).await.unwrap();
+        server.with(|w| w.hold_receipts = true);
+        // One message takes the limit.
+        let filler = filling.send(vec![0; 10]);
+        futures_util::pin_mut!(filler);
+        assert!(filler.as_mut().now_or_never().is_none(), "the receipts are held");
+        let waiting = timed.send(vec![0; 10]);
+        futures_util::pin_mut!(waiting);
+        let waited = compio::time::timeout(timeout + Duration::from_millis(200), waiting.as_mut()).await;
+        assert!(waited.is_err(), "still waiting for room");
+        server.with(|w| {
+            w.hold_receipts = false;
+            w.release_receipts();
+        });
+        filler.await.unwrap();
+        waiting.await.unwrap();
         client.close().await.unwrap();
     });
 }
