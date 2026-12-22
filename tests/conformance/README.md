@@ -315,7 +315,8 @@ inside.**
   `local_producer_sends_flushes_and_closes` (closed twice), `thread_safe_producers_spread_over_the_loops`;
   [`consumer_tests.rs`][d-consumer] `a_lost_connection_brings_back_what_was_not_acknowledged`,
   `a_consumer_the_broker_closes_subscribes_again`, `closing_the_client_closes_its_consumers_and_fails_their_receives`;
-  [`stream_tests.rs`][d-stream] `a_lost_connection_registers_again`; [`checkpoint_tests.rs`][d-checkpoint]
+  [`stream_tests.rs`][d-stream] `a_lost_connection_registers_again`,
+  `follows_the_controller_while_a_producer_holds_the_layout_watch`; [`checkpoint_tests.rs`][d-checkpoint]
   `a_lost_connection_resumes_after_what_was_received`, `resumes_from_a_checkpoint` (closed twice).
 - Broker: `conformance::failover_by_unload`, `conformance::failover_by_broker_restart`.
 

@@ -891,12 +891,11 @@ consumer must register with the broker that takes the controller lock over. The 
 three simulated brokers a Stream consumer follows the controller, and so does a member of a Checkpoint consumer group.
 
 - Driver: [`stream_tests.rs`][d-stream] `follows_the_controller_while_a_producer_holds_the_layout_watch`
-  (`testStreamConsumerFollowsControllerLeaderShutdown`, without its split),
-  `a_new_consumer_finds_the_controller_that_moved_while_a_producer_held_the_layout_watch`;
+  (`testStreamConsumerFollowsControllerLeaderShutdown`; `follows_a_split_once_the_parent_is_drained` covers its split);
   [`checkpoint_tests.rs`][d-checkpoint] `a_member_follows_the_controller_while_a_producer_holds_the_layout_watch`.
 - Need several brokers: `testStreamConsumerSubscribesAfterControllerFailover`: the client's side is tested on three
-  simulated brokers, a registration looking up the controller the current layout names once the first one is gone
-  ([`stream_tests.rs`][d-stream] `follows_the_controller_the_layout_names_across_brokers`).
+  simulated brokers, a first registration once the controller moved ([`stream_tests.rs`][d-stream]
+  `a_new_consumer_finds_the_controller_that_moved_while_a_producer_held_the_layout_watch`).
 
 ### `V5MultiBrokerNamespaceDeleteTest`
 
