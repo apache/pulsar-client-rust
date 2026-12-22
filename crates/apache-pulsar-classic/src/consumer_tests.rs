@@ -337,6 +337,8 @@ fn a_message_carries_what_its_producer_set() {
         assert!(before <= message.publish_time() && message.publish_time() <= SystemTime::now());
         assert_eq!((message.sequence_id(), message.producer_name()), (0, "test-producer-name"));
         assert_eq!((message.topic(), message.redelivery_count(), message.replicated_from()), (TOPIC, 0, None));
+        // Its id names its topic, and the one the producer returned doesn't.
+        assert_eq!((message.id().topic(), lone.topic()), (Some(TOPIC), None));
         assert!(format!("{message:?}").contains("pulsar"));
         assert_eq!(message.clone().id(), &lone);
         for (i, id) in batch.iter().enumerate() {
@@ -451,11 +453,16 @@ fn a_closed_consumer_fails_what_waits_and_what_follows_on(topic: &str, partition
         let a = next(&consumer).await;
         let mut waiting = Box::pin(consumer.receive());
         assert!(waiting.as_mut().now_or_never().is_none());
+        server.with(|w| w.hold_last_message_ids = true);
+        let mut asking = Box::pin(consumer.last_message_ids());
+        assert!(asking.as_mut().now_or_never().is_none());
         consumer.clone().close().await.unwrap();
-        let ended = compio::time::timeout(Duration::from_secs(10), waiting).await;
-        assert_eq!(ended.expect("the receive ends within 10 seconds").unwrap_err().kind(), ErrorKind::AlreadyClosed);
-
         let closed = ErrorKind::AlreadyClosed;
+        let ended = compio::time::timeout(Duration::from_secs(10), waiting).await;
+        assert_eq!(ended.expect("the receive ends within 10 seconds").unwrap_err().kind(), closed);
+        let ended = compio::time::timeout(Duration::from_secs(10), asking).await;
+        assert_eq!(ended.expect("the call ends within 10 seconds").unwrap_err().kind(), closed);
+
         assert_eq!(consumer.receive().await.unwrap_err().kind(), closed);
         assert_eq!(consumer.receive_timeout(Duration::from_secs(1)).await.unwrap_err().kind(), closed);
         assert_eq!(consumer.acknowledge(a.id()).await.unwrap_err().kind(), closed);
@@ -464,6 +471,7 @@ fn a_closed_consumer_fails_what_waits_and_what_follows_on(topic: &str, partition
         assert_eq!(consumer.negative_acknowledge(a.id()).unwrap_err().kind(), closed);
         assert_eq!(consumer.redeliver_unacknowledged_messages().unwrap_err().kind(), closed);
         assert_eq!(consumer.seek(a.id()).await.unwrap_err().kind(), closed);
+        assert_eq!(consumer.last_message_ids().await.unwrap_err().kind(), closed);
         assert_eq!(consumer.unsubscribe().await.unwrap_err().kind(), closed);
         consumer.close().await.unwrap();
         assert_eq!(server.received(Type::CLOSE_CONSUMER), partitions);
@@ -851,7 +859,8 @@ fn redeliver_unacknowledged_messages_has_them_come_again() {
 /// Java `SubscriptionSeekTest.testSeekIsByReceive`: after a seek to a message, the next message received is the one
 /// after it. Go `TestConsumerSeekByTime`: a seek by time moves the subscription back, past the messages acknowledged,
 /// and drops what the consumer had queued. The earliest id moves the subscription to the first message, and the latest
-/// past the last. A seek to a message's publish time starts at that message.
+/// past the last. A seek to a message's publish time starts at that message. The id may name the topic or not, but not
+/// another topic.
 #[test]
 fn a_seek_moves_the_subscription() {
     run(async {
@@ -862,6 +871,8 @@ fn a_seek_moves_the_subscription() {
         let ids = send_each(&producer, &numbered(0..30)).await;
         consumer.seek(&ids[5]).await.unwrap();
         assert_eq!(next(&consumer).await.id(), &ids[6]);
+        let elsewhere = consumer.seek(&ids[5].with_topic(PARTITIONED).unwrap()).await.unwrap_err();
+        assert_eq!(elsewhere.kind(), ErrorKind::InvalidConfiguration);
         for value in numbered(7..25) {
             let message = next(&consumer).await;
             assert_eq!(message.value().unwrap(), value);
@@ -880,6 +891,85 @@ fn a_seek_moves_the_subscription() {
         // The message before it came 100 ms earlier at least.
         consumer.seek_by_time(after.publish_time()).await.unwrap();
         assert_eq!(receive(&consumer, 1).await, ["after"]);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `SubscriptionSeekTest.testSeekForBatch` and `testSeekForBatchMessageAndSpecifiedBatchIndex`: a consumer whose
+/// start is inclusive receives the message it seeks to, wherever it is in its batch of 3 at most. The earliest position
+/// gives the first message, and the latest one none, not even the last.
+#[test]
+fn an_inclusive_consumer_receives_the_message_it_seeks_to() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        let mut ids = Vec::new();
+        for batch in numbered(0..10).chunks(3) {
+            ids.extend(send_batch(&producer, batch).await);
+        }
+        let consumer = builder(&client, SubscriptionType::Exclusive).start_message_id_inclusive();
+        let consumer = consumer.subscribe().await.unwrap();
+        consumer.seek(&MessageId::earliest()).await.unwrap();
+        assert_eq!(next(&consumer).await.id(), &ids[0]);
+        consumer.seek(&MessageId::latest()).await.unwrap();
+        assert!(consumer.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        for (id, value) in ids.iter().zip(numbered(0..10)) {
+            consumer.seek(id).await.unwrap();
+            let message = next(&consumer).await;
+            assert_eq!((message.id(), message.value().unwrap()), (id, value));
+        }
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos`: after a seek to a message, an inclusive
+/// consumer receives it first, and another the one after it; then both the rest, in order, and nothing more. With 10 or
+/// 100 messages, in batches or not. Java seeks to a message picked at random: here, to the first, to one in the middle,
+/// and to the last.
+#[test]
+fn a_seek_resumes_at_the_message_or_after_it() {
+    for (batching, count) in [(true, 10), (true, 100), (false, 10), (false, 100)] {
+        run(async {
+            let server = WorldServer::start(world()).await;
+            let client = local_client(&server).await;
+            let producer = client.new_producer(Schema::string()).topic(TOPIC).enable_batching(batching);
+            let producer = producer.create().await.unwrap();
+            let mut ids = Vec::new();
+            for batch in numbered(0..count).chunks(if batching { 7 } else { 1 }) {
+                ids.extend(send_batch(&producer, batch).await);
+            }
+            let exclusive = builder(&client, SubscriptionType::Exclusive);
+            let inclusive = builder(&client, SubscriptionType::Exclusive).subscription_name("inclusive");
+            for (consumer, after) in [(exclusive, 1), (inclusive.start_message_id_inclusive(), 0)] {
+                let consumer = consumer.subscribe().await.unwrap();
+                for at in [0, count / 2, count - 1] {
+                    consumer.seek(&ids[at]).await.unwrap();
+                    let expected = numbered(at + after..count);
+                    assert_eq!(receive(&consumer, expected.len()).await, expected);
+                    assert!(consumer.receive_timeout(Duration::from_millis(20)).await.unwrap().is_none());
+                }
+            }
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Go `TestConsumerSeek`: an inclusive consumer that seeks back to a message it acknowledged receives it next, ahead of
+/// those it had queued.
+#[test]
+fn a_seek_back_to_an_acknowledged_message_receives_it_again() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = builder(&client, SubscriptionType::Exclusive).receiver_queue_size(10);
+        let consumer = consumer.start_message_id_inclusive().subscribe().await.unwrap();
+        let ids = send_each(&producer(&client).await, &numbered(0..60)).await;
+        for message in receive_messages(&consumer, 40).await {
+            consumer.acknowledge(message.id()).await.unwrap();
+        }
+        consumer.seek(&ids[25]).await.unwrap();
+        assert_eq!(receive(&consumer, 1).await, ["msg-25"]);
         client.close().await.unwrap();
     });
 }
@@ -926,6 +1016,112 @@ fn a_seek_fails_as_javas_does() {
         });
         wait_until("the consumer subscribes again", || server.received(Type::SUBSCRIBE) == 3).await;
         assert_eq!(consumer.seek_by_time(UNIX_EPOCH).await.unwrap_err().kind(), ErrorKind::Timeout);
+        client.close().await.unwrap();
+    });
+}
+
+/// The last message id of [`TOPIC`], which it names.
+async fn last_id(consumer: &local::Consumer<String>) -> MessageId {
+    let ids = consumer.last_message_ids().await.unwrap();
+    assert_eq!(ids.iter().map(MessageId::topic).collect::<Vec<_>>(), [Some(TOPIC)]);
+    ids[0].clone()
+}
+
+/// Go `TestConsumerGetLastMessageIDs`, and what Java `TopicReaderTest.testHasMessageAvailable` checks of a last message
+/// id: it is the id of the last message, sent alone by a producer that batches, in a batch, or by one that doesn't
+/// batch, and it names the topic. While there is no message, it is the earliest position. It is the id of a message
+/// alone in its batch too, as Go's producer writes one, whose index Java leaves out of the last message id.
+#[test]
+fn the_last_message_id_is_the_last_messages() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = builder(&client, SubscriptionType::Shared).subscribe().await.unwrap();
+        assert_eq!(last_id(&consumer).await, MessageId::earliest());
+        let batching = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        let alone = batching.send("msg".into()).await.unwrap();
+        assert_eq!(last_id(&consumer).await, alone);
+        let batch = send_batch(&batching, &numbered(0..10)).await;
+        assert_eq!((last_id(&consumer).await, batch[9].0.batch_index), (batch[9].clone(), 9));
+        let unbatched = send_each(&producer(&client).await, &numbered(10..20)).await;
+        assert_eq!(last_id(&consumer).await, unbatched[9]);
+        let batch_of_one = MessageMetadata { num_messages_in_batch: Some(1), ..Default::default() };
+        // The length of the message's metadata, which has its size, 1, alone; then the message.
+        server.with(|w| w.publish_raw(TOPIC, 0, batch_of_one, b"\0\0\0\x02\x18\x01x"[..].into()));
+        let received = receive_messages(&consumer, 22).await;
+        assert_eq!((received[20].id(), received[21].value().unwrap().as_str()), (&unbatched[9], "x"));
+        assert_eq!(&last_id(&consumer).await, received[21].id());
+        client.close().await.unwrap();
+    });
+}
+
+/// A call for the last message ids waits for the consumer to subscribe again, as Java's waits for its connection, and
+/// fails as Java's does: when the connection goes before the broker answers; when the broker refuses it; and when the
+/// consumer doesn't subscribe again within the operation timeout.
+#[test]
+fn the_last_message_ids_fail_as_javas_do() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local::PulsarClient::builder()
+            .service_url(server.url())
+            .operation_timeout(Duration::from_secs(1))
+            .build()
+            .await
+            .unwrap();
+        let consumer = builder(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
+        server.with(|w| w.hold_last_message_ids = true);
+        let mut asking = Box::pin(consumer.last_message_ids());
+        assert!(asking.as_mut().now_or_never().is_none());
+        wait_until("the broker is asked", || server.received(Type::GET_LAST_MESSAGE_ID) == 1).await;
+        server.with(|w| {
+            for conn in w.open_connections() {
+                w.kill(conn);
+            }
+            w.hold_last_message_ids = false;
+            w.release_last_message_ids();
+        });
+        assert_eq!(asking.await.unwrap_err().kind(), ErrorKind::NotConnected);
+        assert_eq!(server.received(Type::SUBSCRIBE), 1);
+        assert_eq!(last_id(&consumer).await, MessageId::earliest());
+        assert_eq!(server.received(Type::SUBSCRIBE), 2);
+
+        server.with(|w| w.fail_last_message_ids.push_back(ServerError::MetadataError));
+        assert_eq!(consumer.last_message_ids().await.unwrap_err().kind(), ErrorKind::Other);
+
+        server.with(|w| {
+            w.hold_subscribes = true;
+            w.unload(TOPIC, 0);
+        });
+        wait_until("the consumer subscribes again", || server.received(Type::SUBSCRIBE) == 3).await;
+        assert_eq!(consumer.last_message_ids().await.unwrap_err().kind(), ErrorKind::Timeout);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ClientCnxTest.testRemoveAndHandlePendingRequestInCnx`: the calls for the last message ids made while the
+/// connection goes again and again all complete, with an id or an error.
+#[test]
+fn every_call_for_the_last_message_ids_completes_as_connections_go() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = builder(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
+        let mut calls = Vec::new();
+        for round in 1..=10 {
+            wait_until("the consumer is subscribed", || server.received(Type::SUBSCRIBE) == round).await;
+            // Some calls are answered before the connection goes, some go with it, and some wait for the next one.
+            for call in 0..20 {
+                if call == 10 {
+                    server.with(|w| w.open_connections().into_iter().for_each(|conn| w.kill(conn)));
+                }
+                let consumer = consumer.clone();
+                calls.push(compio::runtime::spawn(async move { consumer.last_message_ids().await }));
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let all = compio::time::timeout(Duration::from_secs(10), futures_util::future::join_all(calls)).await;
+        let all = all.expect("every call completes within 10 seconds");
+        assert!(all.into_iter().any(|call| call.expect("no call panics").is_ok()));
         client.close().await.unwrap();
     });
 }
@@ -1194,6 +1390,7 @@ fn the_blocking_api_consumes() {
         consumer.redeliver_unacknowledged_messages().unwrap();
         assert!(consumer.receive_timeout(Duration::from_millis(100)).unwrap().is_none());
 
+        assert_eq!(consumer.last_message_ids().unwrap(), ids[3..]);
         consumer.seek(&ids[1]).unwrap();
         assert_eq!(value(), "msg-2");
         consumer.seek_by_time(UNIX_EPOCH).unwrap();
@@ -1249,8 +1446,9 @@ fn partitioned_backlog(server: &WorldServer, subscription: &str) -> usize {
 }
 
 /// Go `TestPartitionTopicsConsumerPubSub`: a consumer on a partitioned topic subscribes on each partition, and gets the
-/// messages of all of them, each with its partition's index in its id, and its partition as its topic. They are
-/// acknowledged on their partition. An id of none of the partitions is refused.
+/// messages of all of them, each with its partition's index in its id, and its partition as its topic, which the id
+/// names too. They are acknowledged on their partition. Java `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`: a
+/// seek to an id that names no topic, as a producer's, fails, and so does one to an id of another topic. So do acks.
 #[test]
 fn a_consumer_on_a_partitioned_topic_gets_every_partitions_messages() {
     run(async {
@@ -1264,23 +1462,55 @@ fn a_consumer_on_a_partitioned_topic_gets_every_partitions_messages() {
         for message in &messages {
             let partition = message.id().0.partition;
             assert_eq!(message.topic(), format!("{PARTITIONED}-partition-{partition}"));
+            assert_eq!(message.id().topic(), Some(message.topic()));
             consumer.acknowledge(message.id()).await.unwrap();
         }
         let received: BTreeSet<&MessageId> = messages.iter().map(Message::id).collect();
         assert_eq!(received, ids.iter().collect());
         wait_until("the acks reached the broker", || partitioned_backlog(&server, SUBSCRIPTION) == 0).await;
 
-        let elsewhere = producer(&client).await.send("x".into()).await.unwrap();
-        for stray in [&elsewhere, &MessageId::earliest()] {
-            let error = consumer.acknowledge(stray).await.unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
-            assert!(error.to_string().contains("none of the consumer's partitions"), "{error}");
-            let list = consumer.acknowledge_list(&[ids[0].clone(), stray.clone()]).await.unwrap_err();
-            assert_eq!(list.kind(), ErrorKind::InvalidConfiguration);
+        let elsewhere = ids[0].with_topic(TOPIC).unwrap();
+        for (stray, why) in [(&ids[0], "names no topic"), (&elsewhere, "orders-partition-0")] {
+            let acknowledge = consumer.acknowledge(stray).await.unwrap_err();
+            let list = consumer.acknowledge_list(&[messages[0].id().clone(), stray.clone()]).await.unwrap_err();
+            let seek = consumer.seek(stray).await.unwrap_err();
+            for error in [acknowledge, list, seek] {
+                assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
+                assert!(error.to_string().contains(why), "{error}");
+            }
         }
-        assert_eq!(consumer.seek(&elsewhere).await.unwrap_err().kind(), ErrorKind::InvalidConfiguration);
+        // A negative ack that names no topic is refused too, and one of another topic ignored.
+        let unnamed = consumer.negative_acknowledge(&ids[0]).unwrap_err();
+        assert_eq!(unnamed.kind(), ErrorKind::InvalidConfiguration);
         consumer.negative_acknowledge(&elsewhere).unwrap();
         client.close().await.unwrap();
+    });
+}
+
+/// Java's `maxTotalReceiverQueueSizeAcrossPartitions`: each partition takes the receiver queue, 1000 messages by
+/// default, or its share of the total if less, though at least one.
+#[test]
+fn the_partitions_share_the_total_receiver_queue() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = || partitioned(&client, SubscriptionType::Shared);
+        for (at, (consumer, permits)) in [
+            (consumer(), 1000),
+            (consumer().receiver_queue_size(10), 10),
+            (consumer().max_total_receiver_queue_size_across_partitions(31), 10),
+            (consumer().max_total_receiver_queue_size_across_partitions(0), 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _consumer = consumer.subscribe().await.unwrap();
+            let flows = 3 * at..3 * (at + 1);
+            wait_until("every partition asks for messages", || server.received(Type::FLOW) == flows.end).await;
+            let world = server.world.borrow();
+            let asked: Vec<u32> = world.received(Type::FLOW)[flows].iter().map(|c| c.flow.messagePermits).collect();
+            assert_eq!(asked, [permits; 3]);
+        }
     });
 }
 
@@ -1355,15 +1585,15 @@ fn on_a_partitioned_topic_the_ack_timeout_has_what_isnt_acknowledged_come_again(
 }
 
 /// Java `SubscriptionSeekTest.testSeekTimeOnPartitionedTopic`: on a partitioned topic, a seek to a time moves the
-/// subscription on every partition: past every message, and back before them. A seek to a message moves its
-/// partition's alone.
+/// subscription on every partition: past every message, and back before them. A seek to the earliest or the latest
+/// position that names a partition moves it there alone.
 #[test]
 fn a_seek_on_a_partitioned_topic_moves_every_partition_or_one() {
     run(async {
         let server = WorldServer::start(world()).await;
         let client = local_client(&server).await;
         let consumer = partitioned(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
-        let ids = send_spread(&by_key(&client).await, 0..9).await;
+        send_spread(&by_key(&client).await, 0..9).await;
         assert_eq!(partitioned_backlog(&server, SUBSCRIPTION), 9);
         // Past the millisecond of the last message: the broker keeps the messages published at the time sought.
         consumer.seek_by_time(SystemTime::now() + Duration::from_millis(1)).await.unwrap();
@@ -1372,11 +1602,106 @@ fn a_seek_on_a_partitioned_topic_moves_every_partition_or_one() {
         assert_eq!(partitioned_backlog(&server, SUBSCRIPTION), 9);
         assert_eq!(sorted(receive(&consumer, 9).await), numbered(0..9));
         // msg-1, msg-4 and msg-7 are partition 1's.
-        consumer.seek(&ids[1]).await.unwrap();
-        assert_eq!(receive(&consumer, 2).await, ["msg-4", "msg-7"]);
+        let partition_1 = |id: MessageId| id.with_topic(&format!("{PARTITIONED}-partition-1")).unwrap();
+        consumer.seek(&partition_1(MessageId::latest())).await.unwrap();
+        assert_eq!(partitioned_backlog(&server, SUBSCRIPTION), 6);
+        consumer.seek(&partition_1(MessageId::earliest())).await.unwrap();
+        assert_eq!(receive(&consumer, 3).await, ["msg-1", "msg-4", "msg-7"]);
         assert!(consumer.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
         client.close().await.unwrap();
     });
+}
+
+/// Java `SubscriptionSeekTest.testSeekByFunction`, with a seek on each partition in place of a function: an inclusive
+/// consumer seeks to the middle message of one partition, the last of another and the first of a third, and receives
+/// them and what follows them there. The fourth partition stays where it is, with nothing to read.
+#[test]
+fn an_inclusive_consumer_seeks_to_a_message_of_each_partition() {
+    const FOUR: &str = "persistent://acme/sales/four";
+    run(async {
+        let mut world = world();
+        world.create_legacy_topic(FOUR, 4);
+        let server = WorldServer::start(world).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(FOUR).enable_batching(false).message_router(ByKey);
+        let producer = producer.create().await.unwrap();
+        let mut ids: [Vec<MessageId>; 4] = Default::default();
+        for i in 0..160 {
+            let message = producer.new_message().key((i % 4).to_string()).value(format!("msg-{i}"));
+            ids[i % 4].push(message.send().await.unwrap());
+        }
+        let consumer = builder(&client, SubscriptionType::Exclusive).topic(FOUR).start_message_id_inclusive();
+        let consumer = consumer.subscribe().await.unwrap();
+        for id in [&ids[0][20], &ids[1][39], &ids[2][0]] {
+            consumer.seek(&id.with_topic(FOUR).unwrap()).await.unwrap();
+        }
+        let messages = receive_messages(&consumer, 20 + 1 + 40).await;
+        let received: BTreeSet<&MessageId> = messages.iter().map(Message::id).collect();
+        assert_eq!(received, ids[0][20..].iter().chain(&ids[1][39..]).chain(&ids[2]).collect());
+        assert!(consumer.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        client.close().await.unwrap();
+    });
+}
+
+/// Go `TestPartitionConsumerGetLastMessageIDs`: on a partitioned topic, each partition has its last message id, in
+/// their order, which names it. That of a partition without messages is the position before its first one: a seek there
+/// moves that partition alone.
+#[test]
+fn each_partition_has_its_last_message_id() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = partitioned(&client, SubscriptionType::Shared).subscribe().await.unwrap();
+        let empty = consumer.last_message_ids().await.unwrap();
+        let positions = empty.iter().map(|id| (id.0.ledger_id, id.0.entry_id, id.0.partition));
+        assert_eq!(positions.collect::<Vec<_>>(), [(-1, -1, 0), (-1, -1, 1), (-1, -1, 2)]);
+
+        let ids = send_spread(&by_key(&client).await, 0..30).await;
+        let last = consumer.last_message_ids().await.unwrap();
+        assert_eq!(last, ids[27..]);
+        assert!(last.iter().all(|id| id.0.entry_id == 9));
+        let partitions: Vec<String> = (0..3).map(|index| format!("{PARTITIONED}-partition-{index}")).collect();
+        assert_eq!(last.iter().map(|id| id.topic().unwrap()).collect::<Vec<_>>(), partitions);
+
+        receive_messages(&consumer, 30).await;
+        consumer.seek(&empty[1]).await.unwrap();
+        let again = receive_messages(&consumer, 10).await;
+        assert!(again.iter().all(|message| message.topic() == partitions[1]));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `MultiTopicsConsumerTest.testSeekCustomTopicMessageId`: on a partitioned topic, a seek moves the subscription
+/// on the partition that its id names, whether a consumer handed the id out or a producer did, once it is told the
+/// topic. Each partition sought to its sixth message delivers the four after it, in order, and nothing else. Master's
+/// `TopicsConsumerImplTest.testSeekDropsMessagesHandedOverAfterTheSeekCompleted` seeks by a producer's id so.
+#[test]
+fn a_seek_moves_the_partition_that_its_id_names() {
+    for from_producer in [true, false] {
+        run(async {
+            let server = WorldServer::start(world()).await;
+            let client = local_client(&server).await;
+            let consumer = partitioned(&client, SubscriptionType::Exclusive).subscribe().await.unwrap();
+            let sent = send_spread(&by_key(&client).await, 0..30).await;
+            let received: BTreeSet<MessageId> =
+                receive_messages(&consumer, 30).await.iter().map(|message| message.id().clone()).collect();
+            let topics: BTreeSet<&str> = received.iter().filter_map(MessageId::topic).collect();
+            let partitions: Vec<String> = (0..3).map(|i| format!("{PARTITIONED}-partition-{i}")).collect();
+            assert_eq!(topics, partitions.iter().map(String::as_str).collect());
+            for (partition, sixth) in partitions.iter().zip(&sent[15..]) {
+                let named = sixth.with_topic(partition).unwrap();
+                consumer.seek(if from_producer { &named } else { received.get(sixth).unwrap() }).await.unwrap();
+            }
+            let again = receive_messages(&consumer, 12).await;
+            for (at, partition) in partitions.iter().enumerate() {
+                let ids: Vec<&MessageId> =
+                    again.iter().filter(|message| message.topic() == partition).map(Message::id).collect();
+                assert_eq!(ids, sent.iter().skip(at).step_by(3).skip(6).collect::<Vec<_>>(), "{partition}");
+            }
+            assert!(consumer.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+            client.close().await.unwrap();
+        });
+    }
 }
 
 /// Java `MultiTopicsConsumerImpl.unsubscribeAsync`: an unsubscribe removes the subscription on every partition, and

@@ -21,8 +21,9 @@ under the License.
 
 The classic crate's tests port the scenarios of the Java v4 client's tests, as [`PORTING.md`](PORTING.md) ports the V5
 client's ([9](../docs/9-classic-api.md) §9), and the Go client's where Go has the cleaner test of the same behaviour.
-This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in nine parts, each porting its own rows;
-the rest of Java's v4 tests are mapped with step 5.
+This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in nine parts, each porting its own rows.
+Step 4, for several topics and the reader, ports its own in seven parts, which this file maps as each is built. The
+rest of Java's v4 tests are mapped with step 5.
 
 The Java tests are those of [apache/pulsar](https://github.com/apache/pulsar) at `v4.0.14` and `v5.0.1`, the Go tests
 those of [apache/pulsar-client-go](https://github.com/apache/pulsar-client-go) at `27e4313`, after v0.20.0. Ports keep
@@ -218,8 +219,8 @@ simulated cluster are in [`seek.rs`][tk-seek].
       `testShouldCloseAllConsumersForMultipleConsumerDispatcherWhenSeek` and
       `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`
       (`a_seek_closes_the_consumers_the_broker_delivers_to`).
-    - Partly covered: `testSeekForBatch` (`a_seek_to_a_message_of_a_batch_receives_the_next_one`). Java's consumer
-      starts at the message itself, with `startMessageIdInclusive`, which comes with the reader, in step 4.
+    - Covered since step 4's part 1, which brought Java's `startMessageIdInclusive`: `testSeekForBatch`
+      (`a_seek_to_a_message_of_a_batch_receives_the_next_one_or_it`).
     - Out of scope, with chunks: `testSeekBoundaryDropDoesNotLeakPermitForChunkedMessage`.
 - Unsubscribe.
   - Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe` (covered), which part 4b runs against real brokers
@@ -355,11 +356,11 @@ broker over loopback, and have the tests named below without a file. Its checks 
     the builder's settings reach the broker. `the_builders_settings_reach_the_broker`.
   - The rest of `ConsumerBuilderImplTest`. Java-only: its null checks; `testLoadConf`, a map of settings; a negative
     delay, which a `Duration` can't be; the properties given as a map, which Java refuses empty; and the mocks of
-    `testConsumerBuilderImpl` and `testConsumerBuilderImplWhenNumericPropertiesAreValid`. Step 4's: the lists of
-    topics, the pattern's period, `testTopicConsumerBuilder`. Part 5's: the total receiver queue across partitions.
-    Out of scope: the crypto, dead-letter, batch-receive and redelivery-backoff settings. Not built (question 2):
-    `testStartPaused`, and `testConsumerMode`'s non-durable subscription. Not ported: `testReplicateSubscriptionState`,
-    a setting step 3 doesn't name.
+    `testConsumerBuilderImpl` and `testConsumerBuilderImplWhenNumericPropertiesAreValid`; and a negative total
+    receiver queue across partitions, which a `u32` can't be. Step 4's: the lists of topics, the pattern's period,
+    `testTopicConsumerBuilder`. Out of scope: the crypto, dead-letter, batch-receive and redelivery-backoff settings.
+    Not built (question 2): `testStartPaused`, and `testConsumerMode`'s non-durable subscription. Not ported:
+    `testReplicateSubscriptionState`, a setting step 3 doesn't name.
 - Receives.
   - Go `TestProducerConsumer`, `TestBatchMessageReceive`, `TestConsumerEventTime`, `TestProducerName` and
     `TestConsumerWithoutEventTime` (covered): a message carries what its producer set.
@@ -419,7 +420,7 @@ broker over loopback, and have the tests named below without a file. Its checks 
   - Go `TestConsumerUnSubscribe` (covered), and Java `ConsumerUnsubscribeTest.testConsumerUnsubscribeReference`
     (partly covered: Java counts the consumers its client holds, and here the broker has none left):
     `an_unsubscribe_removes_the_subscription_and_closes_the_consumer`.
-  - Step 4's: Go `TestConsumerSeek`, from an inclusive start, which comes with the reader.
+  - Go `TestConsumerSeek`, from an inclusive start: in step 4's part 1.
 - Subscription types, against the simulated broker.
   - Java `PersistentFailoverE2ETest.testSimpleConsumerEventsWithoutPartition` (covered): each consumer's listener
     hears whether it is the active one, on partition -1. `a_failover_subscriptions_consumers_hear_which_is_active`.
@@ -522,13 +523,13 @@ the ack checks expect of each what it does, and the one only a broker that keeps
     `the_ack_timeout_brings_back_no_message_the_backlog_dropped`.
   - Not ported: Java `SimpleProducerConsumerTest.testBackoffAndReconnect`, which restarts the broker that every check
     shares. Unloading the topic covers the consumer's subscribing again.
-- Seek, in `seek.rs`, all covered. Java `SubscriptionSeekTest.testSeekForBatch`, after the message, as the classic
-  consumer starts without `startMessageIdInclusive`: `a_seek_into_a_batch_resumes_after_the_message`.
+- Seek, in `seek.rs`, all covered. Java `SubscriptionSeekTest.testSeekForBatch`, after the message, and since step
+  4's part 1 at it, with `startMessageIdInclusive`: `a_seek_into_a_batch_resumes_at_the_message_or_after_it`.
   `testShouldCloseAllConsumersForMultipleConsumerDispatcherWhenSeek`, on Shared and `Key_Shared`:
   `a_seek_reconnects_every_consumer_of_a_shared_subscription`.
   `testOnlyCloseActiveConsumerForSingleActiveConsumerDispatcherWhenSeek`, from either consumer:
   `a_seek_on_failover_reconnects_only_the_active_consumer`. `testSeekBoundaryDropDoesNotLeakPermit`, and within a
-  batch: `a_seek_leaves_room_for_the_message_after`. Step 4's, with the reader's inclusive start:
+  batch: `a_seek_leaves_room_for_the_message_after`. Step 4's part 1 has the others of the inclusive start:
   `testSeekForBatchMessageAndSpecifiedBatchIndex`, `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos`.
 - Unsubscribe. Java `BrokerClientIntegrationTest.testSharedConsumerUnsubscribe` (covered), without the forced
   unsubscribe: `only_the_last_shared_consumer_may_unsubscribe`.
@@ -554,8 +555,8 @@ runs a `ConsumerImpl` per partition. The engine's tests are in [p-classic] and [
     `subscribes_on_every_partition_and_asks_for_messages_once_all_did`. Master's
     `testStaleInitializationDoesNotBypassParentOnSameConnection`: `a_held_consumer_that_subscribes_again_still_waits`,
     `a_partition_that_subscribes_again_still_waits_for_the_others`.
-  - Java `UnAckedTopicMessageRedeliveryTrackerTest.testRemoveTopicMessagesDoesNotMatchPrefixTopic`, only on master,
-    where `-partition-1` isn't `-partition-10`: `acks_go_to_the_partition_their_id_names`,
+  - Java `UnAckedTopicMessageRedeliveryTrackerTest.testRemoveTopicMessagesDoesNotMatchPrefixTopic`, where
+    `-partition-1` isn't `-partition-10`: `acks_go_to_the_partition_their_id_names`,
     `a_seek_of_a_partition_leaves_the_ack_timeouts_of_the_others`.
   - Master's `MultiTopicsConsumerImplTest`, its partition rows. `testSelectiveSeekRefillsOnlySoughtPartition`, and
     `testSelectiveSeekGivesBackPermitsOfDroppedMessageOnce` without its listener:
@@ -637,10 +638,80 @@ on a partitioned topic too.
   - Go `TestConsumerShared`, with a share for each consumer: `shared_consumers_share_the_messages_of_every_partition`.
     `TestConsumerAddTopicPartitions`, with the partition each message comes from:
     `a_consumer_reads_the_partitions_a_producer_routes_to_once_added`.
-- Step 4's, with the topic in the ids (question 3): a seek by a received id on a consumer of several topics; Java
-  `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`.
-- Step 4's, with the reader's `getLastMessageId`: Go `TestConsumerGetLastMessageIDs`,
+- Step 4's: a seek by a received id on a consumer of several topics. Its part 1 has Java
+  `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`, and Go `TestConsumerGetLastMessageIDs` and
   `TestPartitionConsumerGetLastMessageIDs`.
+
+## Step 4, part 1: what a consumer of one topic still lacked
+
+Done. The ids a consumer hands out name the topic of their message, and acks, negative acks and seeks to a message go
+to the partition that the id names (question 3). A consumer can start inclusive and give the last message ids
+(question 2), and the total receiver queue of its partitions can be set (question 5). The engine's tests are in
+[p-classic], [p-consumer] and [`seek.rs`][tk-seek], core's in [core-consumer], the API's in [c-consumer] and
+[`message_id.rs`][c-message-id], and the checks against 4.0.14 and 5.0.1 in `seek.rs`, `partitioned.rs`,
+`last_message_ids.rs` and `compaction.rs` of [c-integration].
+
+- The topic in the ids, all covered.
+  - Java `TopicMessageIdImplTest.hashCodeTest` and `equalsTest`, and `MessageIdCompareToTest`'s
+    `testMessageIdImplCompareToTopicMessageId` and `testBatchMessageIdImplCompareToTopicMessageId`: the topic takes no
+    part in an id's equality, hash or order. `ids_are_equal_whatever_topic_they_name`,
+    `ids_order_whatever_topic_they_name`.
+  - Java `MultiTopicsConsumerTest.testSeekCustomTopicMessageId`: a seek moves the partition that its id names, whether
+    a consumer or a producer gave the id. API and real: `a_seek_moves_the_partition_that_its_id_names`.
+  - Java `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`: an id that names no topic, or another one, is
+    refused. Real: `a_seek_moves_the_partition_that_its_id_names`. API:
+    `a_consumer_on_a_partitioned_topic_gets_every_partitions_messages`. Engine, for acks too:
+    `acks_go_to_the_partition_their_id_names`, `an_id_of_another_topic_is_refused`.
+  - Master's `TopicsConsumerImplTest.testSeekDropsMessagesHandedOverAfterTheSeekCompleted`: a seek by an id made of a
+    producer's and a topic drops what came before it. The id: API `a_seek_moves_the_partition_that_its_id_names`. The
+    drop: core's `a_seek_drops_what_a_waiting_receive_holds`, `a_seek_drops_what_a_dropped_receive_gave_back` and
+    `a_seek_drops_what_a_receive_answered_before_it_gives_back`.
+- The inclusive start.
+  - Java `SubscriptionSeekTest.testSeekForBatch` and `testSeekForBatchMessageAndSpecifiedBatchIndex` (covered): a
+    seek to a message of a batch delivers that message first. Engine: `the_message_a_seek_goes_after_is_left_out`,
+    `a_seek_to_a_message_of_a_batch_receives_the_next_one_or_it`. API:
+    `an_inclusive_consumer_receives_the_message_it_seeks_to`. Real, inclusive or not:
+    `a_seek_into_a_batch_resumes_at_the_message_or_after_it`.
+  - Java `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos` (covered), from the first message, one
+    in the middle and the last, for Java's one picked at random: API `a_seek_resumes_at_the_message_or_after_it`, real
+    `a_seek_gives_the_rest_of_the_topic`.
+  - Go `TestConsumerSeek` (covered): API and real `a_seek_back_to_an_acknowledged_message_receives_it_again`.
+  - Java `SubscriptionSeekTest.testSeekByFunction` (partly covered: a seek per partition in place of a function): API
+    `an_inclusive_consumer_seeks_to_a_message_of_each_partition`, real
+    `a_consumer_seeks_to_a_message_of_each_partition`.
+- The last message ids.
+  - Go `TestConsumerGetLastMessageIDs`, and what Java `TopicReaderTest.testHasMessageAvailable()`, the one without
+    rows, checks of a last message id (covered): API and real `the_last_message_id_is_the_last_messages`.
+  - Go `TestPartitionConsumerGetLastMessageIDs` (covered): engine `the_last_message_ids_come_from_every_partition`,
+    API and real `each_partition_has_its_last_message_id`.
+  - Java `GetLastMessageIdCompactedTest` (covered): `testGetLastMessageIdWhenLedgerEmpty`,
+    `testGetLastMessageIdBeforeCompaction`, `testGetLastMessageIdAfterCompaction`,
+    `testGetLastMessageIdAfterCompactionWithCompression`, `testGetLastMessageIdAfterCompactionEndWithNullMsg`,
+    `testGetLastMessageIdAfterCompactionEndWithNullMsg2` and `testGetLastMessageIdAfterCompactionAllNullMsg`, each
+    message an entry of its own and in batches. Real: `the_last_message_id_skips_what_compaction_removed`,
+    `the_last_message_id_skips_what_compaction_removed_from_batches`.
+  - Java `ClientCnxTest.testRemoveAndHandlePendingRequestInCnx` (covered): API
+    `every_call_for_the_last_message_ids_completes_as_connections_go`.
+  - Java `ConsumerImpl.getLastMessageIdAsync` and `MultiTopicsConsumerImpl.getLastMessageIdsAsync`, read for what
+    their tests leave out (new): engine `the_last_message_ids_wait_for_the_partitions_to_subscribe_again`,
+    `the_last_message_ids_fail_as_the_first_that_fails`; core
+    `a_call_for_the_last_message_ids_gets_the_machines_answer`; API `the_last_message_ids_fail_as_javas_do`; real
+    `a_non_persistent_topic_has_no_last_message_id`.
+- The total receiver queue, Java's `maxTotalReceiverQueueSizeAcrossPartitions` (new): engine
+  `each_partition_holds_its_share_of_the_receiver_queue`, API `the_partitions_share_the_total_receiver_queue`.
+
+Where the classic consumer differs from Java:
+
+- The ids of a consumer of a topic that isn't partitioned name its topic too. Its acks and seeks by an id that names
+  another topic fail, and a negative ack by one is ignored. Java's v4 consumer of one topic never looks.
+- A negative ack by an id that names a topic the consumer doesn't have is ignored. Java's throws a
+  `NullPointerException`.
+- `with_topic` replaces the topic an id names. Java's `TopicMessageId.create` keeps it.
+- A call for the last message ids has one deadline, the operation timeout. Java's gives the wait for the connection
+  and the request one each. A partition added since the call isn't asked.
+- A last message id keeps the batch index that the broker gives, so that it equals the id of the message it names,
+  alone in its batch too. Java's leaves out an index of 0. Where no message is left, both leave out the index of 0 that
+  a 5.0 broker gives a compacted topic's position.
 
 ## Behaviour no Java or Go test covers
 
@@ -651,8 +722,8 @@ New tests, in the part named:
   `on_failover_the_ack_timeout_brings_back_its_partitions_messages`.
 - Seek on `Key_Shared` (4b): `a_seek_delivers_each_key_in_order_again`.
 - Subscription properties as the broker keeps them (4b): `a_subscription_keeps_the_properties_it_was_created_with`.
-- Each partition's queue, `min(queue, 50000 / partitions)` (5a):
-  `each_partition_holds_its_share_of_the_receiver_queue`.
+- Each partition's queue, `min(queue, 50000 / partitions)` (5a), and of the total set in its place (step 4's part
+  1): `each_partition_holds_its_share_of_the_receiver_queue`.
 
 ## Not ported
 
@@ -691,19 +762,24 @@ New tests, in the part named:
 1. **The ack timeout now, redelivery backoff later?** Decided: yes ([5](../docs/5-segment-engine.md) §6, question 1).
 2. **Java v4's consumer options that step 3 doesn't name.** Decided: `readCompacted` in part 4a; pause and resume
    with `startPaused`, forced unsubscribe, non-durable subscriptions and `hasReachedEndOfTopic` not built; the nack
-   precision later. Proposed: `startMessageIdInclusive` and `getLastMessageId` with the reader, in step 4.
+   precision later; `startMessageIdInclusive`, and `getLastMessageIds` as `last_message_ids`, in step 4's part 1.
+   Java's `getLastMessageId`, a single id and deprecated there, isn't built.
 3. **The topic in the ids the consumer hands out**, as Java's `TopicMessageId`, so that a partitioned consumer seeks by
-   a received id: the same bytes, and a change to the published `MessageId`. Decided: in step 4, with the consumers of
-   several topics. Until then, acks, negative acks and seeks go to the partition whose index the id carries.
+   a received id: the same bytes, and a change to the published `MessageId`. Decided: in step 4's part 1. Acks,
+   negative acks and seeks to a message go to the partition that the id names. On a partitioned topic, one that names
+   no topic is refused, as in Java: `with_topic` names it.
 4. **Batch-index acks by default?** Decided: on, as Java's client from 4.1; 4.0.14's defaults to off. A 4.0 broker
    ignores the partial acks, and part 2a acknowledges each batch whole once all its messages are.
+5. **`maxTotalReceiverQueueSizeAcrossPartitions` on the builder?** Decided: yes, in step 4's part 1, for each topic,
+   as in Java.
 
 Behaviour inside step 3 that the ports pin down, with no question: redelivered messages already acknowledged are
 dropped; subscribe errors are retried as Java retries them; a consumer without a name gets one; the negative-ack delay
-is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`.
+is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`, at least 1.
 
 [c-consumer]: ../crates/apache-pulsar-classic/src/consumer_tests.rs
 [c-integration]: ../crates/apache-pulsar-classic/tests/integration/main.rs
+[c-message-id]: ../crates/apache-pulsar-classic/src/message_id.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs

@@ -371,6 +371,21 @@ and sticky `Key_Shared` ranges.
 **Checks:** a pattern consumer picks up a topic created after it subscribed. A reader starts at the earliest, the
 latest and a stored id, inclusive or not.
 
+In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
+namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
+and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
+`tests/PORTING-classic.md`, and ports them. The first is in. The ids a consumer hands out name the topic of their
+message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes; `with_topic`
+names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go to the
+partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned topic,
+as in Java. A consumer whose start is inclusive receives first the message it seeks to. `last_message_ids` gives the id
+of the last message of each partition, or of the topic, as Java's `getLastMessageIds` does, and waits for a partition
+that isn't subscribed. The total receiver queue of a partitioned topic can be set, as Java's
+`maxTotalReceiverQueueSizeAcrossPartitions`, and each partition holds its share of it. The checks against 4.0.14 and
+5.0.1 seek into batches and read the rest of a topic from a seek, inclusive or not; they take the last message ids of
+topics partitioned or not, of compacted topics, and of a non-persistent one, which the broker refuses; and they seek a
+partition by an id that names it.
+
 ### 5. Java's v4 tests
 
 - The client scenarios of Java's v4 tests, mapped as `tests/PORTING.md` maps the V5 ones, and those in scope

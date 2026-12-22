@@ -932,10 +932,10 @@ impl Machine for CheckpointConsumer {
     /// [`CheckpointConsumer::on_last_message_id_failed`]. It asks nothing else.
     fn on_answer(&mut self, segment: u64, generation: u64, answer: Answer, now: Instant) {
         // It asks for nothing else.
-        let Answer::LastMessageId(id) = answer else { return };
+        let Answer::LastMessageId { id, .. } = answer else { return };
         match id {
-            Some(id) => CheckpointConsumer::on_last_message_id(self, segment, generation, id, now),
-            None => self.on_last_message_id_failed(segment, generation, now),
+            Ok(id) => CheckpointConsumer::on_last_message_id(self, segment, generation, id, now),
+            Err(_) => self.on_last_message_id_failed(segment, generation, now),
         }
     }
 
@@ -974,7 +974,8 @@ impl Machine for CheckpointConsumer {
                 consumer_machine::Action::CloseConsumer { segment, generation }
             }
             Action::GetLastMessageId { segment, generation } => {
-                consumer_machine::Action::Ask { segment, generation, ask: Ask::LastMessageId }
+                // One at a time for a subscription.
+                consumer_machine::Action::Ask { segment, generation, ask: Ask::LastMessageId { call: 0 } }
             }
             Action::Subscribed(result) => consumer_machine::Action::Subscribed(result),
             Action::Closed => consumer_machine::Action::Closed,

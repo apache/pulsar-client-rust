@@ -31,10 +31,11 @@ use apache_pulsar_core::consumer::task::{Listener, subscribe_error};
 use apache_pulsar_core::consumer::writers::{self, Delivered, Writer};
 use apache_pulsar_core::local::LocalClient;
 use apache_pulsar_core::schema::SchemaInfo;
-use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, NotOwned, Partitioning};
-use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared, SeekError, SeekTo, StickyRanges, UnsubscribeError};
+use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning};
+use apache_pulsar_protocol::consumer::{
+    ConsumerOptions, KeyShared, LastMessageIdsError, NotOwned, SeekError, SeekTo, StickyRanges, UnsubscribeError,
+};
 use apache_pulsar_protocol::entry::ReceivedMessage;
-use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 
@@ -131,6 +132,7 @@ struct Settings {
     initial_position: SubscriptionInitialPosition,
     consumer_name: Option<String>,
     receiver_queue_size: u32,
+    total_queue_size: u32,
     ack_timeout: Duration,
     ack_timeout_tick: Duration,
     ack_group_time: Duration,
@@ -141,6 +143,7 @@ struct Settings {
     subscription_properties: Vec<(String, String)>,
     key_shared_policy: Option<KeySharedPolicy>,
     read_compacted: bool,
+    start_inclusive: bool,
     batch_index_acks: bool,
     auto_update_partitions: bool,
     auto_update_partitions_interval: Duration,
@@ -157,6 +160,7 @@ impl Default for Settings {
             initial_position: SubscriptionInitialPosition::Latest,
             consumer_name: None,
             receiver_queue_size: options.receiver_queue_size,
+            total_queue_size: 50_000,
             ack_timeout: options.ack_timeout,
             ack_timeout_tick: options.ack_timeout_tick,
             ack_group_time: options.ack_group_time,
@@ -167,6 +171,7 @@ impl Default for Settings {
             subscription_properties: Vec::new(),
             key_shared_policy: None,
             read_compacted: false,
+            start_inclusive: false,
             batch_index_acks: true,
             auto_update_partitions: true,
             auto_update_partitions_interval: Duration::from_secs(60),
@@ -222,6 +227,14 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
     /// without a queue, of size 0, isn't supported.
     pub fn receiver_queue_size(mut self, size: u32) -> Self {
         self.settings.receiver_queue_size = size;
+        self
+    }
+
+    /// How many messages the broker may push ahead of the application on all the partitions of a partitioned topic:
+    /// 50,000 by default. Each partition takes the [`receiver_queue_size`](Self::receiver_queue_size), or its share of
+    /// this if less, though at least 1.
+    pub fn max_total_receiver_queue_size_across_partitions(mut self, size: u32) -> Self {
+        self.settings.total_queue_size = size;
         self
     }
 
@@ -300,6 +313,13 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
         self
     }
 
+    /// The next message after a [`seek`](Consumer::seek) to a message is that one, rather than the one after it. After
+    /// a seek to the latest position, it is still the first one published from then on.
+    pub fn start_message_id_inclusive(mut self) -> Self {
+        self.settings.start_inclusive = true;
+        self
+    }
+
     /// Whether the broker hears of the messages acknowledged in a batch before all of them are, and then delivers again
     /// only the others, if it keeps track of them: 4.0's brokers don't by default, and ignore such acks. On by
     /// default, as in Java from 4.1. Either way, a batch is acknowledged whole once all its messages are.
@@ -327,9 +347,11 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
         consumer_options(&self.settings, self.schema.info(), self.listener.is_some(), operation_timeout)
     }
 
-    /// How often a consumer on a partitioned topic looks up its partition count, if it does.
-    fn update_interval(&self) -> Option<Duration> {
-        self.settings.auto_update_partitions.then_some(self.settings.auto_update_partitions_interval)
+    /// The settings of a consumer on a partitioned topic, whose partition count is still to look up.
+    fn partitioning(&self) -> Partitioning {
+        let Settings { total_queue_size, auto_update_partitions, auto_update_partitions_interval, .. } = self.settings;
+        let update_interval = auto_update_partitions.then_some(auto_update_partitions_interval);
+        Partitioning { partitions: 0, total_queue_size, update_interval }
     }
 }
 
@@ -414,6 +436,7 @@ fn consumer_options(
         properties: settings.properties.clone(),
         schema: schema.to_proto(),
         operation_timeout,
+        start_inclusive: settings.start_inclusive,
         key_shared,
         allow_out_of_order_delivery: policy.allow_out_of_order_delivery,
         ..ConsumerOptions::default()
@@ -461,11 +484,11 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     pub async fn subscribe(mut self) -> Result<Consumer<T>> {
         let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
         let (topic, options) = self.options(client.core.operation_timeout())?;
-        let (update_interval, listener) = (self.update_interval(), self.listener.take());
+        let (partitioning, listener) = (self.partitioning(), self.listener.take());
         let (slot, index) = client.core.place();
         let names = Names::new(&topic, &options);
         let subscribe = move |local: LocalClient| {
-            Box::pin(async move { subscribe_on(&local, topic, options, update_interval, listener).await }) as _
+            Box::pin(async move { subscribe_on(&local, topic, options, partitioning, listener).await }) as _
         };
         let (handle, partitioned) = client.core.run_on(index, subscribe).await?;
         Ok(Consumer::new(handle, names.partitioned(partitioned), self.schema, Some(slot)))
@@ -510,8 +533,8 @@ impl<T: 'static> ConsumerBuilder<T, Local> {
         let ApiClient::Local(client) = &self.client else { unreachable!() };
         let (topic, options) = self.options(client.core().operation_timeout())?;
         let names = Names::new(&topic, &options);
-        let (update_interval, listener) = (self.update_interval(), self.listener.take());
-        let (handle, partitioned) = subscribe_on(client.core(), topic, options, update_interval, listener).await?;
+        let (partitioning, listener) = (self.partitioning(), self.listener.take());
+        let (handle, partitioned) = subscribe_on(client.core(), topic, options, partitioning, listener).await?;
         Ok(Consumer::new(handle, names.partitioned(partitioned), self.schema, None))
     }
 }
@@ -523,7 +546,7 @@ async fn subscribe_on(
     client: &LocalClient,
     topic: String,
     options: ConsumerOptions,
-    update_interval: Option<Duration>,
+    partitioning: Partitioning,
     listener: Option<Box<dyn ConsumerEventListener>>,
 ) -> Result<(Handle<ClassicConsumer>, bool)> {
     let partitions = client.partitions(&topic).await?;
@@ -531,7 +554,7 @@ async fn subscribe_on(
     let consumer = match partitions {
         0 => ClassicConsumer::new(options, topic, Instant::now()),
         partitions => {
-            let partitioning = Partitioning { partitions, update_interval };
+            let partitioning = Partitioning { partitions, ..partitioning };
             ClassicConsumer::partitioned(options, topic, partitioning, Instant::now())
         }
     };
@@ -673,20 +696,24 @@ impl<T: 'static, Api> Consumer<T, Api> {
     /// Acknowledges a message: the broker won't deliver it again. The ack goes out with the others of its group; the
     /// broker doesn't confirm it.
     ///
+    /// The id tells which topic the message is of ([`MessageId::topic`]), as those that the consumer hands out do. On a
+    /// partitioned topic, one from a producer, or restored from its bytes, must name it first
+    /// ([`MessageId::with_topic`]).
+    ///
     /// # Errors
     ///
-    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): on a partitioned topic, the id is of none of its
-    ///   partitions.
+    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the id names a topic that the consumer gets no
+    ///   messages from, or names none, on a partitioned topic.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the consumer is closed.
     pub async fn acknowledge(&self, id: &MessageId) -> Result<()> {
-        let id = id.0;
-        let acknowledge = move |consumer: &mut ClassicConsumer, now| consumer.acknowledge(&id, now);
+        let MessageId(id, topic) = id.clone();
+        let acknowledge = move |consumer: &mut ClassicConsumer, now| consumer.acknowledge(topic.as_deref(), &id, now);
         self.shared.handle.call(acknowledge).await?.map_err(not_owned)
     }
 
     /// Acknowledges messages, as [`Consumer::acknowledge`] each, with the same errors: then it acknowledges none.
     pub async fn acknowledge_list(&self, ids: &[MessageId]) -> Result<()> {
-        let ids: Vec<EntryId> = ids.iter().map(|id| id.0).collect();
+        let ids: Vec<_> = ids.iter().map(|MessageId(id, topic)| (topic.clone(), *id)).collect();
         let acknowledge = move |consumer: &mut ClassicConsumer, now| consumer.acknowledge_list(&ids, now);
         self.shared.handle.call(acknowledge).await?.map_err(not_owned)
     }
@@ -698,19 +725,29 @@ impl<T: 'static, Api> Consumer<T, Api> {
         if matches!(self.shared.names.subscription_type, SubType::Shared | SubType::Key_Shared) {
             return Err(invalid("cumulative acks take an Exclusive or Failover subscription".into()));
         }
-        let id = id.0;
-        let acknowledge = move |consumer: &mut ClassicConsumer, now| consumer.acknowledge_cumulative(&id, now);
+        let MessageId(id, topic) = id.clone();
+        let acknowledge =
+            move |consumer: &mut ClassicConsumer, now| consumer.acknowledge_cumulative(topic.as_deref(), &id, now);
         self.shared.handle.call(acknowledge).await?.map_err(not_owned)
     }
 
     /// Asks for a message again after the negative ack delay: the broker delivers its whole batch again. On an
     /// Exclusive or Failover subscription, everything not acknowledged comes again, in order: on a partitioned topic,
-    /// of the message's partition. An id of none of the partitions of a partitioned topic is ignored. Fails only with
-    /// [`AlreadyClosed`](ErrorKind::AlreadyClosed), once the consumer is closed.
+    /// of the message's partition.
+    ///
+    /// An id that names a topic the consumer gets no messages from is ignored.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): on a partitioned topic, the id names no topic.
+    /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the consumer is closed.
     pub fn negative_acknowledge(&self, id: &MessageId) -> Result<()> {
-        let id = id.0;
+        let MessageId(id, topic) = id.clone();
+        if topic.is_none() && self.shared.names.partitions.is_some() {
+            return Err(not_owned(NotOwned::Unnamed));
+        }
         let negative_acknowledge = move |consumer: &mut ClassicConsumer, now| {
-            let _ = consumer.negative_acknowledge(&id, now);
+            let _ = consumer.negative_acknowledge(topic.as_deref(), &id, now);
         };
         self.shared.handle.apply(negative_acknowledge)
     }
@@ -722,17 +759,23 @@ impl<T: 'static, Api> Consumer<T, Api> {
     }
 
     /// Moves the subscription after the message `id`, for all its consumers: the next message received is the one
-    /// after it. [`MessageId::earliest`] moves it before the first message, and [`MessageId::latest`] after the last.
+    /// after it, or is that message itself
+    /// ([`start_message_id_inclusive`](ConsumerBuilder::start_message_id_inclusive)). [`MessageId::earliest`] moves it
+    /// before the first message, and [`MessageId::latest`] after the last.
     /// The messages received before the seek and not acknowledged yet may come again. See [`Consumer::seek_by_time`]
     /// for the errors.
     ///
-    /// On a partitioned topic, it moves the subscription on the message's partition, and the earliest and the latest
-    /// positions move it on every partition. It fails with [`InvalidConfiguration`](ErrorKind::InvalidConfiguration)
-    /// if the id is of none of the partitions. The other partitions' messages are kept, but for one that a receive had
-    /// taken and not handed over yet as the seek completed: it comes again only once asked for again, as when its ack
-    /// timeout passes. Java drops every message it has in.
+    /// On a partitioned topic, it moves the subscription on the message's partition, which the id names
+    /// ([`MessageId::topic`]). The earliest and the latest positions move it on every partition, or on the one they
+    /// name ([`MessageId::with_topic`]). The other partitions' messages are kept, but for one that a receive had taken
+    /// and not handed over yet as the seek completed: it comes again only once asked for again, as when its ack timeout
+    /// passes. Java drops every message it has in.
+    ///
+    /// Fails with [`InvalidConfiguration`](ErrorKind::InvalidConfiguration) too, for an id that
+    /// [`Consumer::acknowledge`] refuses.
     pub async fn seek(&self, id: &MessageId) -> Result<()> {
-        self.seek_to(SeekTo::Message(id.0)).await
+        let MessageId(id, topic) = id.clone();
+        self.seek_to(topic, SeekTo::Message(id)).await
     }
 
     /// Moves the subscription to the first message published at `time` or after, for all its consumers: on every
@@ -751,12 +794,38 @@ impl<T: 'static, Api> Consumer<T, Api> {
     ///   may have moved or not.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the consumer is closed, or closed before the broker answered.
     pub async fn seek_by_time(&self, time: SystemTime) -> Result<()> {
-        self.seek_to(SeekTo::PublishTime(millis(time))).await
+        self.seek_to(None, SeekTo::PublishTime(millis(time))).await
     }
 
-    async fn seek_to(&self, to: SeekTo) -> Result<()> {
-        let seek = self.shared.handle.seek(move |consumer: &mut ClassicConsumer, now| consumer.seek(to, now));
-        seek.await.map_err(seek_error)
+    async fn seek_to(&self, topic: Option<Arc<str>>, to: SeekTo) -> Result<()> {
+        let seek = move |consumer: &mut ClassicConsumer, now| consumer.seek(topic.as_deref(), to, now);
+        self.shared.handle.seek(seek).await.map_err(seek_error)
+    }
+
+    /// The id of the topic's last message, as Java's `getLastMessageIds` gives it: on a partitioned topic, one for each
+    /// partition, by index. Each names its topic ([`MessageId::topic`]). Where no message is left, its ledger and its
+    /// entry are -1, as [`MessageId::earliest`]'s.
+    ///
+    /// Where the consumer isn't subscribed, as its connection went, it asks once it is again.
+    ///
+    /// # Errors
+    ///
+    /// - [`Timeout`](ErrorKind::Timeout): the broker didn't give them all within the operation timeout.
+    /// - [`NotConnected`](ErrorKind::NotConnected): a connection closed before the broker answered.
+    /// - The broker's refusal, as on a non-persistent topic, which keeps no message.
+    /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the consumer is closed, or a partition's is, as when the
+    ///   partition was deleted.
+    pub async fn last_message_ids(&self) -> Result<Vec<MessageId>> {
+        let ids =
+            self.shared.handle.last_message_ids(|consumer: &mut ClassicConsumer, now| consumer.last_message_ids(now));
+        let ids = ids.await.map_err(|error| match error {
+            LastMessageIdsError::Closed => closed(),
+            LastMessageIdsError::Timeout => {
+                Error::new(ErrorKind::Timeout, "the last message ids didn't come within the operation timeout")
+            }
+            LastMessageIdsError::Failed(error) => failed(error),
+        })?;
+        Ok(ids.into_iter().zip(0..).map(|(id, index)| MessageId(id, Some(self.shared.names.topic_of(index)))).collect())
     }
 
     /// Removes the subscription, and closes the consumer. The broker lets only the subscription's last consumer do it.
@@ -787,9 +856,8 @@ impl<T: 'static, Api> Consumer<T, Api> {
     }
 
     fn message(&self, (message, writer): Delivered) -> Message<T> {
-        let id = MessageId(message.id.entry);
-        let topic = self.shared.names.topic_of(message.id.segment_id);
-        Message { id, message, topic, schema: self.schema.clone(), writer }
+        let id = MessageId(message.id.entry, Some(self.shared.names.topic_of(message.id.segment_id)));
+        Message { id, message, schema: self.schema.clone(), writer }
     }
 }
 
@@ -802,16 +870,16 @@ fn seek_error(error: SeekError) -> Error {
             Error::new(ErrorKind::Timeout, "the consumer didn't subscribe within the operation timeout")
         }
         SeekError::Failed(error) => failed(error),
-        SeekError::NotOwned => not_owned(NotOwned),
+        SeekError::NotOwned(error) => not_owned(error),
     }
 }
 
-/// The error of an ack or a seek of a message of none of the partitions of a consumer on a partitioned topic.
-fn not_owned(_: NotOwned) -> Error {
-    invalid("the message id is of none of the consumer's partitions".into())
+/// The error of an id whose topic the consumer doesn't have.
+fn not_owned(error: NotOwned) -> Error {
+    invalid(error.to_string())
 }
 
-/// The error of a seek or an unsubscribe that the broker refused, or didn't answer.
+/// The error of a request that the broker refused, or didn't answer: a seek, an unsubscribe, a last message id.
 fn failed(error: RegisterError) -> Error {
     match error {
         RegisterError::Unavailable(reason) => Error::new(ErrorKind::NotConnected, reason),
@@ -825,9 +893,9 @@ fn closed() -> Error {
 
 /// A message a consumer received. Immutable, and cheap to clone.
 pub struct Message<T> {
+    /// It names the topic.
     id: MessageId,
     message: ReceivedMessage,
-    topic: Arc<str>,
     schema: Schema<T>,
     /// The schema the message was written with, for a schema that decodes with it.
     writer: Writer,
@@ -838,7 +906,6 @@ impl<T> Clone for Message<T> {
         Self {
             id: self.id.clone(),
             message: self.message.clone(),
-            topic: self.topic.clone(),
             schema: self.schema.clone(),
             writer: self.writer.clone(),
         }
@@ -873,7 +940,7 @@ impl<T> Message<T> {
         &self.message.payload
     }
 
-    /// The message's id, to acknowledge it or seek to it.
+    /// The message's id, to acknowledge it or seek to it. It names its topic ([`MessageId::topic`]).
     pub fn id(&self) -> &MessageId {
         &self.id
     }
@@ -909,7 +976,7 @@ impl<T> Message<T> {
     /// The topic the message came from: `persistent://tenant/namespace/name`, or, on a partitioned topic, its
     /// partition's: `persistent://tenant/namespace/name-partition-<index>`.
     pub fn topic(&self) -> &str {
-        &self.topic
+        self.id.topic().expect("a received message's id names its topic")
     }
 
     /// How many times the broker delivered the message before, as far as it counted.

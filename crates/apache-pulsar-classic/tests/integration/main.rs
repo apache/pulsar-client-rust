@@ -20,8 +20,8 @@
 //! producer sends them to; and message ids pass between the two as bytes (docs/9-classic-api.md §9). And the broker
 //! treats the Rust consumer as the simulated broker of `apache-pulsar-testkit`, which the crate's own tests run
 //! against, does: Failover's pick, `Key_Shared`'s keys, the redeliveries, the batch acks and the seeks. The modules
-//! port Java's and Go's consumer tests by area (tests/PORTING-classic.md §4b, §5a and §5b). CI runs them against a
-//! broker of each supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
+//! port Java's and Go's consumer tests by area (tests/PORTING-classic.md §4b, §5a, §5b and step 4's part 1). CI runs
+//! them against a broker of each supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
 //!
 //! `cargo test` skips this target; run it with `cargo test -p apache-pulsar-classic --test integration`. The broker
 //! starts before the first test, serves them all, and is removed when the run ends. On a failure, the last lines of
@@ -31,6 +31,7 @@ mod acks;
 mod compaction;
 mod env;
 mod key_shared;
+mod last_message_ids;
 mod partitioned;
 mod redelivery;
 mod seek;
@@ -83,6 +84,7 @@ fn main() {
         redelivery::TESTS,
         compaction::TESTS,
         partitioned::TESTS,
+        last_message_ids::TESTS,
     ];
     let tests = TESTS.iter().chain(modules.into_iter().flatten()).map(|&(name, test)| {
         let env = env.clone();
