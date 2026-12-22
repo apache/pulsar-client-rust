@@ -113,6 +113,34 @@ impl Test {
     }
 }
 
+/// A classic producer's messages are timed here, as Java v4's are: one that waited for the first registration from
+/// then on, an entry's together, at its first message's deadline, and one that waits for a reconnect at once.
+#[test]
+fn the_send_timeout_starts_once_registered_and_fails_an_entry_whole() {
+    let ms = Duration::from_millis;
+    let batching = Batching { max_messages: 100, max_bytes: 0, max_delay: ms(10) };
+    let mut t = Test::with(ProducerOptions { send_timeout: Some(ms(100)), ..options(Some(batching)) });
+    t.producer.push(message(0, "a"), false, t.now);
+    let registered = t.now + Duration::from_secs(60);
+    t.producer.handle_timeout(registered);
+    assert_eq!(t.actions(), [Action::Connect { generation: 0 }]);
+    let success = CommandProducerSuccess { producer_name: "p".into(), ..Default::default() };
+    assert_eq!(t.producer.on_registered(0, 7, &success, usize::MAX, registered), Outcome::Registered);
+    t.producer.push(message(1, "b"), false, registered + ms(5));
+    t.producer.handle_timeout(registered + ms(10));
+    assert_eq!(Test::written(&t.actions()).len(), 1);
+    t.producer.handle_timeout(registered + ms(99));
+    assert!(t.actions().is_empty());
+    t.producer.handle_timeout(registered + ms(100));
+    let timed_out = |send| Action::Done { send, result: Err(SendError::Timeout) };
+    assert_eq!(t.actions(), [timed_out(0), timed_out(1)]);
+    let lost = registered + ms(100);
+    assert_eq!(t.producer.on_disconnected(0, lost), Outcome::Nothing);
+    t.producer.push(message(2, "c"), false, lost);
+    t.producer.handle_timeout(lost + ms(100));
+    assert!(t.actions().contains(&timed_out(2)));
+}
+
 #[test]
 fn registers_writes_and_completes_on_its_topic() {
     let mut t = Test::new(None);

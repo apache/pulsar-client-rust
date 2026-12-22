@@ -33,12 +33,13 @@
 //!   that the broker didn't store are parked, and new messages whose keys it owned are held. Once the layout no
 //!   longer has the segment and none of its messages is in flight, the parked messages are routed again in call
 //!   order, then the held ones. That keeps per-key order across a layout change (*client-behavior* §3–§4). A message
-//!   is parked at most ten times; a segment still in the layout gets ten checks, `min(100 ms × n, 500 ms)` apart,
+//!   is tried at most ten times; a segment still in the layout gets ten checks, `min(100 ms × n, 500 ms)` apart,
 //!   before its parked messages fail.
+//! - **The send timeout** is a message's, wherever it waits: it runs from the send, and nothing starts it again.
 //! - **Close** waits for what the brokers already have (a broker answers `CommandCloseProducer` once its pending
 //!   writes are done) and fails, with [`SendError::AlreadyClosed`], the messages that are still waiting.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -55,8 +56,8 @@ pub(crate) use crate::segment_producer::retriable;
 use crate::segment_producer::{self, Outcome, Queued, SegmentProducer};
 pub use crate::segment_producer::{Batching, OutgoingMessage, ProducerOptions, RegisterError, SendError, SendId};
 
-/// How many times a message is parked because its segment is gone before its send fails (Java's
-/// `SEND_RETRY_MAX_ATTEMPTS`).
+/// How many times a message is tried, the first included, before its send fails because its segments keep going away
+/// (Java's `SEND_RETRY_MAX_ATTEMPTS`). A gone segment that the layout still has gets as many checks.
 pub const MAX_SEND_ATTEMPTS: u32 = 10;
 
 /// The property that marks a producer on a legacy segment as managed by a V5 client (PIP-475).
@@ -190,6 +191,9 @@ enum Place {
 #[derive(Debug)]
 struct Pending {
     place: Place,
+    /// When it times out. Every send has the same timeout, so an older send's is never later than a newer one's.
+    deadline: Option<Instant>,
+    /// Which try it is on, from 1. Parking it counts the next one.
     attempts: u32,
     last_error: Option<SendError>,
 }
@@ -210,6 +214,8 @@ pub struct Producer {
     state: State,
     segments: BTreeMap<u64, Slot>,
     sends: BTreeMap<SendId, Pending>,
+    /// The last send that timed out: so did every older one still outstanding then.
+    expired: Option<SendId>,
     /// New sends held while segments retire, in call order.
     held: VecDeque<Queued>,
     /// The retiring segments since the hold started, with the layout each was active in.
@@ -235,6 +241,7 @@ impl Producer {
             state: State::Creating,
             segments: BTreeMap::new(),
             sends: BTreeMap::new(),
+            expired: None,
             held: VecDeque::new(),
             hold_scopes: Vec::new(),
             holding: false,
@@ -326,7 +333,8 @@ impl Machine for Producer {
         }
         let send = self.next_send;
         self.next_send += 1;
-        self.sends.insert(send, Pending { place: Place::Nowhere, attempts: 0, last_error: None });
+        let deadline = self.options.send_timeout.map(|timeout| now + timeout);
+        self.sends.insert(send, Pending { place: Place::Nowhere, deadline, attempts: 1, last_error: None });
         self.dispatch(Queued { send, message, publish_time }, false, now);
         self.release(now);
         Ok(send)
@@ -462,16 +470,19 @@ impl Machine for Producer {
 
     /// When [`Producer::handle_timeout`] must be called next.
     fn poll_timeout(&self) -> Option<Instant> {
+        let oldest = self.sends.first_key_value().and_then(|(_, pending)| pending.deadline);
         self.segments
             .values()
             .flat_map(|s| [s.producer.poll_timeout(), s.retirement_check.map(|(_, at)| at)])
+            .chain([oldest])
             .flatten()
             .min()
     }
 
-    /// Lets time pass: reconnects segments whose backoff is over, closes open batches whose delay is over, fails
-    /// messages past their send timeout, and runs the retirement checks.
+    /// Lets time pass: fails messages past their send timeout, reconnects segments whose backoff is over, closes open
+    /// batches whose delay is over, and runs the retirement checks.
     fn handle_timeout(&mut self, now: Instant) {
+        self.expire(now);
         let ids: Vec<u64> = self.segments.keys().copied().collect();
         for id in ids {
             let Some(slot) = self.segments.get_mut(&id) else { continue };
@@ -550,6 +561,8 @@ impl Producer {
             None => {
                 let info = self.layout.segment(id).expect("routed to a segment of the layout");
                 let mut options = self.options.clone();
+                // Timed here, wherever the message waits (`expire`).
+                options.send_timeout = None;
                 options.name = self.options.name.as_ref().map(|name| format!("{name}-seg-{id}"));
                 if info.is_legacy() {
                     options.properties.push((V5_MANAGED_PROPERTY.0.into(), V5_MANAGED_PROPERTY.1.into()));
@@ -648,6 +661,9 @@ impl Producer {
     }
 
     fn park(&mut self, queued: Queued, segment: u64, error: SendError) {
+        if Some(queued.send) <= self.expired {
+            return;
+        }
         let pending = self.sends.get_mut(&queued.send).unwrap();
         if pending.attempts >= MAX_SEND_ATTEMPTS {
             return self.fail(queued.send, error);
@@ -773,7 +789,50 @@ impl Producer {
 
     // --- Completion ---
 
+    /// Fails the sends past their timeout, wherever they wait, and lets go of their messages. One that shares an
+    /// entry with newer ones stays in it until they are done: an entry is stored whole.
+    fn expire(&mut self, now: Instant) {
+        let mut last = None;
+        let mut segments = BTreeSet::new();
+        while let Some((&send, pending)) = self.sends.first_key_value()
+            && pending.deadline.is_some_and(|deadline| deadline <= now)
+        {
+            // The last failure it met, if any: its segment's registration, or else what last parked it.
+            let mut failure = pending.last_error.as_ref().map(SendError::to_string);
+            match pending.place {
+                Place::Queued(segment) => {
+                    let registering = self.segments[&segment].producer.registration_failure();
+                    failure = registering.map(str::to_string).or(failure);
+                    segments.insert(segment);
+                }
+                Place::Parked(segment) => {
+                    segments.insert(segment);
+                }
+                Place::Held | Place::Nowhere => {}
+            }
+            last = Some(send);
+            self.finish(send, Err(failure.map_or(SendError::Timeout, SendError::TimedOutRetrying)));
+        }
+        let Some(last) = last else { return };
+        self.expired = Some(last);
+        // Held in call order.
+        while self.held.pop_front_if(|queued| queued.send <= last).is_some() {}
+        for id in segments {
+            let slot = self.segments.get_mut(&id).unwrap();
+            slot.producer.expire(last);
+            slot.parked.retain(|queued| queued.send > last);
+            // With no message left to wait for the next layout, the checks end: a later one gets all of its own.
+            if slot.parked.is_empty() && slot.retirement_check.take().is_some() {
+                slot.retiring = false;
+            }
+        }
+    }
+
     fn finish(&mut self, send: SendId, result: Result<MessageId, SendError>) {
+        if Some(send) <= self.expired {
+            // It timed out, and its entry is done only now.
+            return;
+        }
         let finished = self.sends.remove(&send);
         debug_assert!(finished.is_some(), "send {send} finished twice");
         self.actions.push_back(Action::Done { send, result });

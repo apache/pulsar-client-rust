@@ -77,7 +77,8 @@ pub enum ErrorKind {
     /// producer's create, and a Shared producer's sends to a segment, where it registers with its first message.
     IncompatibleSchema,
     /// The topic is terminated and takes no more messages. The producer moves the messages of a segment that a split
-    /// or a merge sealed to its successors by itself: a message fails with this kind only after ten tries.
+    /// or a merge sealed to its successors by itself: a message fails with this kind only after ten tries, or if no
+    /// layout comes to replace its sealed segment.
     TopicTerminated,
     /// The client can't connect to a broker. Retried by the client, as a timeout once the retries run out: a create or
     /// a subscribe fails with this kind when the broker that serves the topic can't be reached for its first layout,
