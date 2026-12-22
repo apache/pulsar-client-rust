@@ -530,6 +530,34 @@ fn a_member_registers_again_after_a_lost_connection() {
     });
 }
 
+/// A member whose controller moves to another broker registers there, though a producer of the topic on the same client
+/// holds a layout watch that still names the old one: the Stream consumer's case, for a member of a group.
+#[test]
+fn a_member_follows_the_controller_while_a_producer_holds_the_layout_watch() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        // Brokers that serve only the topic's controller.
+        let [leader, follower] = [WorldServer::start(world(1)).await, WorldServer::start(world(1)).await];
+        server.with(|w| w.controller.url = Some(leader.url()));
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        let consumer = member(&client, "member-0").await;
+        let registered = || [&server, &leader, &follower].map(|broker| broker.received(Type::SCALABLE_TOPIC_SUBSCRIBE));
+        assert_eq!(registered(), [0, 1, 0]);
+        server.with(|w| w.controller.url = Some(follower.url()));
+        leader.with(|w| {
+            for conn in w.open_connections() {
+                w.kill(conn);
+            }
+        });
+        wait_until("it registers again", || registered().iter().sum::<usize>() == 2).await;
+        assert_eq!(registered(), [0, 1, 1]);
+        publish(&server, 0, "after");
+        assert_eq!(consumer.receive().await.unwrap().value().unwrap(), "after");
+        client.close().await.unwrap();
+    });
+}
+
 /// Thread-safe Checkpoint consumers, and their futures, can move across threads.
 #[allow(dead_code)]
 fn thread_safe_types_are_send(consumer: &crate::CheckpointConsumer<String>) {

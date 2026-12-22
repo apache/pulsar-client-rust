@@ -54,7 +54,7 @@ use futures_util::{Stream, StreamExt};
 
 use crate::conn::Push;
 use crate::error::Result;
-use crate::local;
+use crate::{local, watch};
 
 /// What a Stream consumer's handle asks of its task.
 pub(crate) enum Request {
@@ -473,15 +473,15 @@ pub(super) async fn register(
 }
 
 /// Where the topic's controller is (docs/4-connections.md §3): behind a proxy, any broker through it; else the
-/// controller the layout names, or the service URL while it names none.
+/// controller the layout names, or the service URL while it names none. The layout is asked for each time, as in Java:
+/// the loop's watch, if a producer holds one, can still name the old controller.
 async fn controller(client: &local::PulsarClient, topic: &str) -> Result<BrokerAddress> {
     let address = client.lookup(topic).await?;
     if address.through_proxy() {
         return Ok(BrokerAddress::behind(address.physical));
     }
     let service = client.service();
-    let watch = client.watches().open(client, topic).await?;
-    match watch.current().controller(service.tls) {
+    match watch::latest(client, topic, &address).await?.controller(service.tls) {
         // A URL from the broker, not the application's: one that doesn't parse is a malformed answer.
         Some(url) => Ok(BrokerAddress::direct(parse_broker_url(url).map_err(LookupError::from)?)),
         None => Ok(BrokerAddress::direct(service.hosts[0].clone())),

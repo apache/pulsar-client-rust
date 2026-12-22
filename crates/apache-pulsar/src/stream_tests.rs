@@ -269,11 +269,67 @@ fn follows_the_controller_the_layout_names_across_brokers() {
 
 /// The same with a producer of the topic on the client, as in Java's
 /// `V5MultiBrokerControllerFailoverTest.testStreamConsumerFollowsControllerLeaderShutdown`: it holds the loop's layout
-/// watch, which the consumer's registrations share.
+/// watch, whose layout still names the old controller.
 #[test]
-#[ignore = "bug: registering again takes the controller from the layout watch the producer holds, naming the old one"]
 fn follows_the_controller_while_a_producer_holds_the_layout_watch() {
     run(controller_failover(true));
+}
+
+/// A first registration too goes to the controller there is now, not to the one named by the layout that a producer's
+/// watch has held since before the controller moved: the client's side of Java's
+/// `V5MultiBrokerControllerFailoverTest.testStreamConsumerSubscribesAfterControllerFailover`.
+#[test]
+fn a_new_consumer_finds_the_controller_that_moved_while_a_producer_held_the_layout_watch() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let [leader, follower] = [WorldServer::start(world(1)).await, WorldServer::start(world(1)).await];
+        server.with(|w| w.controller.url = Some(leader.url()));
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        server.with(|w| w.controller.url = Some(follower.url()));
+        let consumer = consumer(&client, "solo").await;
+        let registered = [&server, &leader, &follower].map(|broker| broker.received(Type::SCALABLE_TOPIC_SUBSCRIBE));
+        assert_eq!(registered, [0, 0, 1]);
+        // The producer's session stays open.
+        wait_until("the lookup's session closes", || server.received(Type::SCALABLE_TOPIC_CLOSE) == 1).await;
+        publish(&server, 0, "k", "a");
+        assert_eq!(consumer.receive().await.unwrap().value().unwrap(), "a");
+        client.close().await.unwrap();
+    });
+}
+
+/// The broker doesn't answer for the layout that a first registration asks for: the subscribe fails at the operation
+/// timeout, or as soon as the connection drops.
+#[test]
+fn a_new_consumer_fails_without_an_answer_for_the_layout() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        for (timeout, dropped) in [(Duration::from_millis(500), false), (Duration::from_secs(30), true)] {
+            server.with(|w| w.silent_lookups = false);
+            let client = local::PulsarClient::builder().service_url(server.url()).operation_timeout(timeout);
+            let client = client.build().await.unwrap();
+            let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+            server.with(|w| w.silent_lookups = true);
+            let asked = server.received(Type::SCALABLE_TOPIC_LOOKUP) + 1;
+            let builder = client.new_stream_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB);
+            let drop_connections = async {
+                if dropped {
+                    wait_until("it asks", || server.received(Type::SCALABLE_TOPIC_LOOKUP) == asked).await;
+                    server.with(|w| {
+                        for conn in w.open_connections() {
+                            w.kill(conn);
+                        }
+                    });
+                }
+            };
+            let (subscribed, ()) = futures_util::future::join(builder.subscribe(), drop_connections).await;
+            let error = subscribed.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+            assert_eq!(error.to_string().contains("disconnected"), dropped, "{error}");
+            assert_eq!(server.received(Type::SCALABLE_TOPIC_SUBSCRIBE), 0);
+            client.close().await.unwrap();
+        }
+    });
 }
 
 /// A consumer registered with the controller the layout names on `leader`; the controller moves to `follower`, and
