@@ -22,7 +22,8 @@
 //! opens a `CommandScalableTopicLookup` session there. A layout is applied only if its epoch is greater than the
 //! last applied (*client-behavior* §1), or if it is a migrated topic's first layout, which has the epoch of the
 //! synthetic layout it replaces (spec gap 29). After a connection loss the watch reopens its session with backoff,
-//! and keeps the last layout meanwhile.
+//! and keeps the last layout meanwhile. Registering with the topic's controller doesn't use the watch, but asks for the
+//! layout over a session of its own ([`latest`]).
 //!
 //! A failure before the first layout fails whoever opened the watch, as the Java client's `DagWatchClient` does:
 //! the caller of `create()` sees it, rather than a retry it can't observe.
@@ -34,9 +35,10 @@ use std::time::Duration;
 
 use apache_pulsar_core::local::jitter;
 use apache_pulsar_protocol::backoff::Backoff;
-use apache_pulsar_protocol::connection::IdKind;
+use apache_pulsar_protocol::connection::{IdKind, RequestError};
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::layout::Layout;
+use apache_pulsar_protocol::lookup::BrokerAddress;
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::{BaseCommand, CommandScalableTopicClose, CommandScalableTopicLookup};
 use buffa::{EnumValue, MessageView};
@@ -86,7 +88,7 @@ impl futures_util::Stream for LayoutWatch {
 impl LayoutWatch {
     /// The layout now: the last one applied.
     pub(crate) fn current(&self) -> Rc<Layout> {
-        self.shared.layout()
+        self.shared.state.borrow().layout.clone().expect("a watch is handed out once it has a layout")
     }
 }
 
@@ -142,16 +144,37 @@ impl Watches {
         let shared = match existing {
             Some(shared) => shared,
             None => {
-                let shared = Shared::start(client, topic);
+                let shared = Rc::new(Shared {
+                    topic: topic.to_string(),
+                    state: RefCell::new(State::default()),
+                    task: Cell::new(None),
+                });
+                let task = compio::runtime::spawn(run(Rc::downgrade(&shared), client.clone(), topic.to_string()));
+                shared.task.set(Some(task));
                 self.by_topic.borrow_mut().insert(topic.to_string(), Rc::downgrade(&shared));
                 shared
             }
         };
-        if let Err(error) = shared.ready().await {
-            // A failed watch is not reused: the next opener starts a new one.
-            let failed = Rc::downgrade(&shared);
-            self.by_topic.borrow_mut().retain(|_, watch| !watch.ptr_eq(&failed));
-            return Err(error);
+        // Wait for the first layout, unless there is one already.
+        let waiting = {
+            let mut state = shared.state.borrow_mut();
+            match state.layout {
+                Some(_) => None,
+                None => {
+                    let (ready, first) = oneshot::channel();
+                    state.waiters.push(ready);
+                    Some(first)
+                }
+            }
+        };
+        if let Some(first) = waiting {
+            // The answer comes: the waiters are the watch's, and this opener holds it.
+            if let Err(error) = first.await.expect("a watch answers its openers") {
+                // A failed watch is not reused: the next opener starts a new one.
+                let failed = Rc::downgrade(&shared);
+                self.by_topic.borrow_mut().retain(|_, watch| !watch.ptr_eq(&failed));
+                return Err(error);
+            }
         }
         let (subscriber, updates) = mpsc::unbounded();
         shared.state.borrow_mut().subscribers.push(subscriber);
@@ -159,43 +182,17 @@ impl Watches {
     }
 }
 
-/// The layout of `topic` as the broker gives it now, over a session of its own, closed once it answers. The loop's
-/// watch may hold an older one: a controller that moves changes the layout's controller URL, but not its epoch, so the
-/// watch neither hears of it nor would apply it.
-pub(crate) async fn latest(client: &local::PulsarClient, topic: &str) -> Result<Rc<Layout>> {
-    let watch = Shared::start(client, topic);
-    watch.ready().await?;
-    Ok(watch.layout())
-}
-
-impl Shared {
-    /// Starts a watch on `topic`: its task runs until the watch drops.
-    fn start(client: &local::PulsarClient, topic: &str) -> Rc<Self> {
-        let shared = Rc::new(Shared { topic: topic.to_string(), state: RefCell::default(), task: Cell::new(None) });
-        let task = compio::runtime::spawn(run(Rc::downgrade(&shared), client.clone(), topic.to_string()));
-        shared.task.set(Some(task));
-        shared
-    }
-
-    /// Waits for the first layout, unless there is one already.
-    async fn ready(&self) -> Result<()> {
-        let first = {
-            let mut state = self.state.borrow_mut();
-            if state.layout.is_some() {
-                return Ok(());
-            }
-            let (ready, first) = oneshot::channel();
-            state.waiters.push(ready);
-            first
-        };
-        // The answer comes: the waiters are the watch's, and whoever waits holds it.
-        first.await.expect("a watch answers its openers")
-    }
-
-    /// The last layout applied, once [`Shared::ready`].
-    fn layout(&self) -> Rc<Layout> {
-        self.state.borrow().layout.clone().expect("a watch is handed out once it has a layout")
-    }
+/// The layout of `topic` as the broker at `address`, found by a lookup of the topic, gives it now, over a session of
+/// its own, closed once it answers. The loop's watch may hold an older one: a controller that moves changes the
+/// layout's controller URL, but not its epoch, so the watch neither hears of it nor would apply it.
+pub(crate) async fn latest(client: &local::PulsarClient, topic: &str, address: &BrokerAddress) -> Result<Layout> {
+    let (_session, mut pushes) = open_session(client, topic, address).await?;
+    let frame = match compio::time::timeout(client.operation_timeout(), pushes.next()).await {
+        Ok(Some(Push::Command(frame))) => frame,
+        Ok(Some(Push::Closed(error))) => return Err(error),
+        _ => return Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout"))),
+    };
+    read(topic, topic, &frame)?.ok_or_else(|| malformed("no layout in it"))
 }
 
 /// How a session ended.
@@ -236,8 +233,9 @@ async fn run(shared: Weak<Shared>, client: local::PulsarClient, topic: String) {
 
 /// Opens a session and serves its updates until it ends.
 async fn session(shared: &Weak<Shared>, client: &local::PulsarClient, topic: &str, backoff: &mut Backoff) -> Ended {
+    let opened = async { open_session(client, topic, &client.lookup(topic).await?).await };
     // Closed as it drops, however the session ends.
-    let (_session, mut pushes) = match open_session(client, topic).await {
+    let (_session, mut pushes) = match opened.await {
         Ok(opened) => opened,
         Err(error) if error.kind() == ErrorKind::UnsupportedBroker => return Ended::Failed(error),
         Err(error) => return Ended::Lost(error),
@@ -273,11 +271,14 @@ async fn session(shared: &Weak<Shared>, client: &local::PulsarClient, topic: &st
     }
 }
 
-/// Opens a session on the broker that serves `topic`, if it supports scalable topics (C15), and asks for the
+/// Opens a session on `address`, the broker that serves `topic`, if it supports scalable topics (C15), and asks for the
 /// topic's layout there.
-async fn open_session(client: &local::PulsarClient, topic: &str) -> Result<(Session, mpsc::UnboundedReceiver<Push>)> {
-    let address = client.lookup(topic).await?;
-    let connection = client.connection(&address).await?;
+async fn open_session(
+    client: &local::PulsarClient,
+    topic: &str,
+    address: &BrokerAddress,
+) -> Result<(Session, mpsc::UnboundedReceiver<Push>)> {
+    let connection = client.connection(address).await?;
     if !connection.broker().features.scalable_topics {
         return Err(Error::new(
             ErrorKind::UnsupportedBroker,
@@ -304,21 +305,9 @@ async fn open_session(client: &local::PulsarClient, topic: &str) -> Result<(Sess
 /// Applies a `CommandScalableTopicUpdate`, the only command pushed to a session: a newer layout reaches every
 /// holder; an error fails the session.
 fn apply(watch: &Shared, topic: &str, frame: &Frame) -> Result<()> {
-    let command = frame.command_view().map_err(malformed)?;
-    let Some(update) = command.scalableTopicUpdate.as_option() else { return Ok(()) };
-    if let Some(error) = update.error {
-        let message = update.message.unwrap_or_default();
-        return Err(Error::new(
-            server_error_kind(EnumValue::Known(error)),
-            format!("scalable topic lookup of {topic} failed: {error:?}: {message}"),
-        ));
-    }
-    let Some(dag) = update.dag.as_option() else { return Ok(()) };
-    let dag = dag.to_owned_message().map_err(malformed)?;
     let mut state = watch.state.borrow_mut();
-    // The name the broker resolved the topic to, now or before.
-    let resolved = update.resolved_topic_name.or(state.layout.as_ref().map(|l| l.topic())).unwrap_or(topic);
-    let layout = Layout::from_dag(&dag, resolved).map_err(malformed)?;
+    let known = state.layout.as_ref().map_or(topic, |layout| layout.topic());
+    let Some(layout) = read(topic, known, frame)? else { return Ok(()) };
     if let Some(current) = &state.layout
         && !layout.supersedes(current)
     {
@@ -335,6 +324,25 @@ fn apply(watch: &Shared, topic: &str, frame: &Frame) -> Result<()> {
     Ok(())
 }
 
+/// The layout in a `CommandScalableTopicUpdate` for `topic`, if it has one, or the broker's error. It has the name the
+/// broker resolved the topic to: `known`, unless the update gives it.
+fn read(topic: &str, known: &str, frame: &Frame) -> Result<Option<Layout>> {
+    let command = frame.command_view().map_err(malformed)?;
+    let Some(update) = command.scalableTopicUpdate.as_option() else { return Ok(None) };
+    if let Some(error) = update.error {
+        let message = update.message.unwrap_or_default();
+        let code = EnumValue::Known(error);
+        return Err(Error::with_source(
+            server_error_kind(code),
+            format!("scalable topic lookup of {topic} failed: {error:?}: {message}"),
+            RequestError::Server { error: code, message: message.to_string() },
+        ));
+    }
+    let Some(dag) = update.dag.as_option() else { return Ok(None) };
+    let dag = dag.to_owned_message().map_err(malformed)?;
+    Layout::from_dag(&dag, update.resolved_topic_name.unwrap_or(known)).map(Some).map_err(malformed)
+}
+
 /// An update the client can't make sense of.
 fn malformed(error: impl std::fmt::Display) -> Error {
     Error::new(ErrorKind::Other, format!("a malformed layout update: {error}"))
@@ -343,17 +351,23 @@ fn malformed(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use apache_pulsar_protocol::frame::{FrameDecoder, encode_command};
-    use apache_pulsar_protocol::proto::{CommandScalableTopicUpdate, ScalableTopicDAG, SegmentInfoProto, SegmentState};
+    use apache_pulsar_protocol::proto::{
+        CommandScalableTopicUpdate, ScalableTopicDAG, SegmentInfoProto, SegmentState, ServerError,
+    };
 
     use super::*;
 
     /// A `CommandScalableTopicUpdate` with `dag`, for `topic://t/n/x`.
     fn update(dag: ScalableTopicDAG) -> Frame {
-        let update = CommandScalableTopicUpdate {
+        frame(CommandScalableTopicUpdate {
             dag: dag.into(),
             resolved_topic_name: Some("topic://t/n/x".into()),
             ..Default::default()
-        };
+        })
+    }
+
+    /// `update`, as the broker sends it.
+    fn frame(update: CommandScalableTopicUpdate) -> Frame {
         let command = BaseCommand {
             r#type: Type::SCALABLE_TOPIC_UPDATE.into(),
             scalableTopicUpdate: update.into(),
@@ -362,6 +376,20 @@ mod tests {
         let mut bytes = bytes::BytesMut::new();
         encode_command(&command, &mut bytes).unwrap();
         FrameDecoder::default().decode(&mut bytes).unwrap().unwrap()
+    }
+
+    /// A refused lookup keeps the broker's code, which a registration's error is made of.
+    #[test]
+    fn a_refused_lookup_keeps_the_brokers_code() {
+        let watch = Shared { topic: "topic://t/n/x".into(), state: RefCell::default(), task: Cell::new(None) };
+        let refused = CommandScalableTopicUpdate {
+            error: Some(ServerError::TopicNotFound),
+            message: Some("gone".into()),
+            ..Default::default()
+        };
+        let error = apply(&watch, &watch.topic, &frame(refused)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(error.server_error(), Some((ServerError::TopicNotFound, "gone".into())));
     }
 
     /// A layout with a segment off the hash ring is refused, and changes nothing.
