@@ -426,12 +426,13 @@ impl<T: 'static, Api> QueueConsumer<T, Api> {
         })
     }
 
-    /// Acknowledges a message. The ack goes out with the others of its group; the broker doesn't confirm it. Fails
-    /// only with [`AlreadyClosed`](ErrorKind::AlreadyClosed), once the consumer is closed. A message of a segment the
+    /// Acknowledges a message, without waiting: the ack goes out with the others of its group, and the broker doesn't
+    /// confirm it. Fails only with [`AlreadyClosed`](ErrorKind::AlreadyClosed), once the consumer is closed. An ack
+    /// made while it is closing is dropped, and the broker delivers the message again. A message of a segment the
     /// consumer no longer has is acknowledged already or gone: its ack does nothing, as in Java.
     pub async fn acknowledge(&self, id: &MessageId) -> Result<()> {
         let id = id.0.clone();
-        self.shared.link.handle.call(move |queue: &mut QueueMachine, now| queue.acknowledge(&id, now)).await
+        self.shared.link.handle.apply(move |queue: &mut QueueMachine, now| queue.acknowledge(&id, now))
     }
 
     /// Asks for a message again after the negative ack delay: the broker delivers its whole entry again. Fails only
