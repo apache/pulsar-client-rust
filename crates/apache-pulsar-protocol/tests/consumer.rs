@@ -1598,19 +1598,20 @@ fn a_seek_that_fails_changes_nothing() {
     assert_eq!(t.take_all(), [(7, -1), (8, -1)]);
 }
 
-/// As in Java, what comes first after a seek to a message is the one after it. The broker starts again at its entry, so
-/// the consumer leaves out what that entry has up to it. That counts as taken, and isn't acknowledged.
+/// As in Java, what comes first after a seek to a message is the one after it, or that message itself for a consumer
+/// whose start is inclusive. The broker starts again at its entry, so the consumer leaves out what that entry has up to
+/// it, or before it. That counts as taken, and isn't acknowledged.
 #[test]
 fn the_message_a_seek_goes_after_is_left_out() {
-    let sought = |to| {
-        let mut t = Test::subscribed(options());
+    let sought = |start_inclusive, to| {
+        let mut t = Test::subscribed(ConsumerOptions { start_inclusive, ..options() });
         t.consumer.seek(to, t.now).unwrap();
         t.consumer.on_sought(1, Ok(()));
         t.actions();
         t
     };
-    let after = |to| {
-        let mut t = sought(to);
+    let after = |start_inclusive, to| {
+        let mut t = sought(start_inclusive, to);
         for entry in [single(1), batch(2, 3, Vec::new()), single(3)] {
             t.deliver(1, entry);
         }
@@ -1622,17 +1623,24 @@ fn the_message_a_seek_goes_after_is_left_out() {
         taken
     };
     let all = vec![(1, -1), (2, 0), (2, 1), (2, 2), (3, -1)];
-    assert_eq!(after(SeekTo::Message(id(1, -1, 0))), all[1..]);
-    // An entry before it isn't left out: the broker starts after it.
-    assert_eq!(after(SeekTo::Message(id(2, 1, 3))), [(1, -1), (2, 2), (3, -1)]);
-    assert_eq!(after(SeekTo::Message(id(2, 2, 3))), [(1, -1), (3, -1)]);
-    // The id of a whole entry that is a batch leaves out none of it, as in Java.
-    assert_eq!(after(SeekTo::Message(id(2, -1, 0))), all);
-    assert_eq!(after(EARLIEST), all);
-    assert_eq!(after(SeekTo::PublishTime(1)), all);
+    // Those to come, after the message sought, then from it on. An entry before it isn't left out: the broker starts
+    // after it.
+    for (to, exclusive, inclusive) in [
+        (SeekTo::Message(id(1, -1, 0)), all[1..].to_vec(), all.clone()),
+        (SeekTo::Message(id(2, 0, 3)), vec![(1, -1), (2, 1), (2, 2), (3, -1)], all.clone()),
+        (SeekTo::Message(id(2, 1, 3)), vec![(1, -1), (2, 2), (3, -1)], vec![(1, -1), (2, 1), (2, 2), (3, -1)]),
+        // As the broker names the last message of a topic, without the size of its batch.
+        (SeekTo::Message(id(2, 2, 0)), vec![(1, -1), (3, -1)], vec![(1, -1), (2, 2), (3, -1)]),
+        // The id of a whole entry that is a batch leaves out none of it, as in Java.
+        (SeekTo::Message(id(2, -1, 0)), all.clone(), all.clone()),
+        (EARLIEST, all.clone(), all.clone()),
+        (SeekTo::PublishTime(1), all.clone(), all.clone()),
+    ] {
+        assert_eq!((after(false, to), after(true, to)), (exclusive, inclusive), "{to:?}");
+    }
 
     // Once the rest of its batch is acknowledged, the batch is, whole.
-    let mut t = sought(SeekTo::Message(id(2, 1, 3)));
+    let mut t = sought(false, SeekTo::Message(id(2, 1, 3)));
     t.deliver(1, batch(2, 3, Vec::new()));
     t.consumer.acknowledge(&id(2, 2, 3), t.now);
     t.advance(Duration::from_millis(100));

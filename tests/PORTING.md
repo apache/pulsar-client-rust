@@ -45,9 +45,9 @@ sockets, or the client against a 5.0.1 broker ([8](../docs/8-quality.md) §2). T
 
 | Tests | |
 |---|---:|
-| Covered | 303 |
+| Covered | 304 |
 | Partly covered | 2 |
-| Not ported | 10 |
+| Not ported | 9 |
 | Java-only | 104 |
 | The broker's | 80 |
 | Needing several brokers | 18 |
@@ -55,7 +55,7 @@ sockets, or the client against a 5.0.1 broker ([8](../docs/8-quality.md) §2). T
 | **All** | **694** |
 
 A class is *ported* when each of its tests in scope is covered, and *partly ported* when one is only partly covered or
-not ported. Of the 150 classes, 71 are ported, 5 partly ported and 3 not ported; of the others, whose tests are out of
+not ported. Of the 150 classes, 72 are ported, 5 partly ported and 2 not ported; of the others, whose tests are out of
 scope or have no counterpart here, 12 are Java-only, 15 the broker's, 4 need several brokers, 35 are out of scope, and 5
 have no tests.
 
@@ -79,11 +79,6 @@ The tests in scope that no test here covers, or covers only in part:
 - `V5EntryBucketDispatchTest.testRapidSubscribeCloseChurnLeavesGroupClean` (partly covered): the client's side is
   covered: a close while registering, and clean leaves. Repeated churn, and a rejoin under the same name racing a leave,
   test how the controller converges and tells sessions apart, which is the broker's.
-- `V5MultiBrokerControllerFailoverTest.testStreamConsumerFollowsControllerLeaderShutdown`: with a producer of the topic
-  on the same client, as here, a Stream consumer registers again with the old controller, a bug that
-  [`stream_tests.rs`][d-stream] `follows_the_controller_while_a_producer_holds_the_layout_watch` pins, ignored until it
-  is fixed. Without the producer, the consumer follows the controller ([`stream_tests.rs`][d-stream]
-  `follows_the_controller_the_layout_names_across_brokers`).
 - `V5ProcessingTimeoutTest.testUnackedMessageIsRedeliveredAfterProcessingTimeout`: the Queue consumer has no processing
   (ack) timeout yet, though the engine has one: [5](../docs/5-segment-engine.md) §6 leaves open when it gets it.
 - `V5TlsProducerConsumerTest.testV5MtlsViaTlsPolicy` (partly covered): the mTLS handshake is covered, with the
@@ -891,19 +886,16 @@ throughout, and the lock-out of v4 producers afterwards.
 
 ### `V5MultiBrokerControllerFailoverTest`
 
-Not ported. 2 tests: 1 not ported and 1 needing several brokers. Controller-leader failover across brokers: a Stream
+Ported. 2 tests: 1 covered and 1 needing several brokers. Controller-leader failover across brokers: a Stream
 consumer must register with the broker that takes the controller lock over. The integration tests run one broker; on
-three simulated brokers a Stream consumer follows the controller its layout names, but not with a producer of the topic
-on the same client: a bug, pinned by an ignored test until it is fixed.
+three simulated brokers a Stream consumer follows the controller, and so does a member of a Checkpoint consumer group.
 
-- Not ported: `testStreamConsumerFollowsControllerLeaderShutdown`: with a producer of the topic on the same client, as
-  here, a Stream consumer registers again with the old controller, a bug that [`stream_tests.rs`][d-stream]
-  `follows_the_controller_while_a_producer_holds_the_layout_watch` pins, ignored until it is fixed. Without the
-  producer, the consumer follows the controller ([`stream_tests.rs`][d-stream]
-  `follows_the_controller_the_layout_names_across_brokers`).
+- Driver: [`stream_tests.rs`][d-stream] `follows_the_controller_while_a_producer_holds_the_layout_watch`
+  (`testStreamConsumerFollowsControllerLeaderShutdown`; `follows_a_split_once_the_parent_is_drained` covers its split);
+  [`checkpoint_tests.rs`][d-checkpoint] `a_member_follows_the_controller_while_a_producer_holds_the_layout_watch`.
 - Need several brokers: `testStreamConsumerSubscribesAfterControllerFailover`: the client's side is tested on three
-  simulated brokers, a registration looking up the controller the current layout names once the first one is gone
-  ([`stream_tests.rs`][d-stream] `follows_the_controller_the_layout_names_across_brokers`).
+  simulated brokers, a first registration once the controller moved ([`stream_tests.rs`][d-stream]
+  `a_new_consumer_finds_the_controller_that_moved_while_a_producer_held_the_layout_watch`).
 
 ### `V5MultiBrokerNamespaceDeleteTest`
 

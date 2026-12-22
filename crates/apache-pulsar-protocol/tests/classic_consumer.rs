@@ -20,8 +20,10 @@
 
 use std::time::{Duration, Instant};
 
-use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, NotOwned, Partitioning};
-use apache_pulsar_protocol::consumer::{ConsumerOptions, SeekError, SeekTo, UnsubscribeError};
+use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning};
+use apache_pulsar_protocol::consumer::{
+    ConsumerOptions, LastMessageIdsError, NotOwned, SeekError, SeekTo, UnsubscribeError,
+};
 use apache_pulsar_protocol::consumer_machine::{Action, Answer, Ask, Machine};
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
@@ -186,13 +188,13 @@ fn passes_on_the_news_of_the_active_consumer() {
 #[test]
 fn a_seek_asks_the_broker_and_ends_with_its_answer() {
     let mut t = Test::subscribed(options());
-    assert_eq!(t.consumer.seek(SeekTo::Message(id(3)), t.now), Ok(()));
+    assert_eq!(t.consumer.seek(None, SeekTo::Message(id(3)), t.now), Ok(()));
     let actions = t.actions();
     let [Action::Ask { segment: 0, generation: 1, ask: Ask::Seek(command) }] = &actions[..] else {
         panic!("not a seek: {actions:?}")
     };
     assert!(is(command, Type::SEEK));
-    assert_eq!(t.consumer.seek(SeekTo::PublishTime(1), t.now), Err(SeekError::InProgress));
+    assert_eq!(t.consumer.seek(None, SeekTo::PublishTime(1), t.now), Err(SeekError::InProgress));
     t.consumer.on_answer(0, 1, Answer::Sought(Ok(())), t.now);
     assert!(t.actions().contains(&Action::Sought(Ok(()))));
 }
@@ -242,9 +244,9 @@ fn acks_and_redeliveries_go_out_on_segment_0() {
         t.consumer.next_message().unwrap();
     }
     assert!(t.sent().iter().all(|command| is(command, Type::FLOW)));
-    t.consumer.acknowledge(&id(0), t.now).unwrap();
-    t.consumer.acknowledge_cumulative(&id(1), t.now).unwrap();
-    t.consumer.negative_acknowledge(&id(2), t.now).unwrap();
+    t.consumer.acknowledge(None, &id(0), t.now).unwrap();
+    t.consumer.acknowledge_cumulative(None, &id(1), t.now).unwrap();
+    t.consumer.negative_acknowledge(None, &id(2), t.now).unwrap();
     let sent = t.sent();
     assert!(sent.len() == 2 && sent.iter().all(|command| is(command, Type::ACK)));
     assert!(t.consumer.poll_timeout().is_some());
@@ -254,6 +256,31 @@ fn acks_and_redeliveries_go_out_on_segment_0() {
     t.consumer.redeliver_unacknowledged();
     assert!(t.sent().iter().any(|command| is(command, Type::REDELIVER_UNACKNOWLEDGED_MESSAGES)));
     t.consumer.on_reached_end_of_topic(0, 1);
+}
+
+/// On a topic that isn't partitioned, an id that names the topic is as good as one that names none. One that names
+/// another is refused, to acknowledge or to seek to, where Java's v4 consumer never looks: a list with one acknowledges
+/// nothing, and not even the earliest position of another topic is the consumer's.
+#[test]
+fn an_id_of_another_topic_is_refused() {
+    let mut t = Test::subscribed(options());
+    t.consumer.acknowledge(Some(TOPIC), &id(0), t.now).unwrap();
+    t.consumer.acknowledge_list(&[(Some(TOPIC.into()), id(1)), (None, id(2))], t.now).unwrap();
+    assert_eq!(acks(&t.actions()), [(0, vec![0]), (0, vec![1]), (0, vec![2])]);
+    let other = format!("{TOPIC}-2");
+    let refused = NotOwned::Topic(other.clone());
+    assert_eq!(t.consumer.acknowledge(Some(&other), &id(3), t.now), Err(refused.clone()));
+    assert_eq!(t.consumer.acknowledge_cumulative(Some(&other), &id(3), t.now), Err(refused.clone()));
+    assert_eq!(t.consumer.negative_acknowledge(Some(&other), &id(3), t.now), Err(refused.clone()));
+    let list = [(Some(TOPIC.into()), id(3)), (Some(other.as_str().into()), id(3))];
+    assert_eq!(t.consumer.acknowledge_list(&list, t.now), Err(refused.clone()));
+    for to in [id(3), EntryId::EARLIEST] {
+        let seek = t.consumer.seek(Some(&other), SeekTo::Message(to), t.now);
+        assert_eq!(seek, Err(SeekError::NotOwned(refused.clone())));
+    }
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], None));
+    assert_eq!(t.consumer.seek(Some(TOPIC), SeekTo::Message(id(3)), t.now), Ok(()));
+    assert_eq!(asked(&t.actions(), seek), [0]);
 }
 
 // A partitioned topic.
@@ -310,6 +337,11 @@ fn seek(ask: &Ask) -> bool {
     matches!(ask, Ask::Seek(_))
 }
 
+/// The request for a partition's last message id, for `call`.
+fn last_id(segment: u64, generation: u64, call: u64) -> Action {
+    Action::Ask { segment, generation, ask: Ask::LastMessageId { call } }
+}
+
 struct Parts {
     consumer: ClassicConsumer,
     now: Instant,
@@ -317,8 +349,11 @@ struct Parts {
 
 impl Parts {
     fn new(options: ConsumerOptions, partitions: u32, update_interval: Option<Duration>) -> Self {
+        Self::with(options, Partitioning { partitions, total_queue_size: 50_000, update_interval })
+    }
+
+    fn with(options: ConsumerOptions, partitioning: Partitioning) -> Self {
         let now = Instant::now();
-        let partitioning = Partitioning { partitions, update_interval };
         Self { consumer: ClassicConsumer::partitioned(options, TOPIC.into(), partitioning, now), now }
     }
 
@@ -433,9 +468,9 @@ fn the_first_partition_refused_fails_the_subscribe_and_closes_the_others() {
     assert_eq!(t.actions(), [Action::Closed]);
 }
 
-/// Each partition's consumer holds its share of the receiver queue: the receiver queue, or 50,000 over the partition
-/// count if less, as Java's do with its default `maxTotalReceiverQueueSizeAcrossPartitions`. A partition added later
-/// holds its share of the new count, where Java's holds the whole receiver queue.
+/// Each partition's consumer holds the receiver queue, or its share of what they all may hold if less, as Java's do
+/// with `maxTotalReceiverQueueSizeAcrossPartitions`, though at least one message. A partition added later holds its
+/// share over the new count, where Java's holds the whole receiver queue.
 #[test]
 fn each_partition_holds_its_share_of_the_receiver_queue() {
     let mut t = Parts::new(ConsumerOptions { receiver_queue_size: 30_000, ..options() }, 2, None);
@@ -449,10 +484,16 @@ fn each_partition_holds_its_share_of_the_receiver_queue() {
     t.consumer.on_subscribed(3, 1, 7);
     assert_eq!(flows(&t.actions()), [(2, 12_500), (3, 12_500)]);
 
-    let mut t = Parts::new(ConsumerOptions { receiver_queue_size: 30_000, ..options() }, 1, None);
-    t.actions();
-    t.consumer.on_subscribed(0, 1, 7);
-    assert_eq!(flows(&t.actions()), [(0, 30_000)]);
+    for (partitions, total_queue_size, held) in [(1, 50_000, 30_000), (2, 10, 5), (2, 1, 1), (2, 0, 1)] {
+        let options = ConsumerOptions { receiver_queue_size: 30_000, ..options() };
+        let mut t = Parts::with(options, Partitioning { partitions, total_queue_size, update_interval: None });
+        t.actions();
+        for segment in 0..u64::from(partitions) {
+            t.consumer.on_subscribed(segment, 1, 7);
+        }
+        let expected: Vec<(u64, u32)> = (0..u64::from(partitions)).map(|segment| (segment, held)).collect();
+        assert_eq!(flows(&t.actions()), expected, "{total_queue_size} over {partitions}");
+    }
 }
 
 /// Receives take the partitions' messages in turn, one at a time. Each message's id carries its partition's index,
@@ -469,24 +510,31 @@ fn receives_take_the_partitions_messages_in_turn() {
     assert_eq!(t.take_all(), [(0, 0, 2), (1, 1, 1)]);
 }
 
-/// Java `UnAckedTopicMessageRedeliveryTrackerTest.testRemoveTopicMessagesDoesNotMatchPrefixTopic`, only on master,
-/// where the messages of `-partition-1` aren't those of `-partition-10`: acks, cumulative or not, go to the partition
-/// their id names. One of none of the partitions is refused, and so is a list with one, which acknowledges none.
+/// Java `UnAckedTopicMessageRedeliveryTrackerTest.testRemoveTopicMessagesDoesNotMatchPrefixTopic`, where the messages
+/// of `-partition-1` aren't those of `-partition-10`: acks, cumulative or not, go to the partition whose topic their id
+/// names. As in Java's `MultiTopicsConsumerImpl.doAcknowledge`, an id that names no topic is refused, whatever its
+/// partition, and so is one that names a topic the consumer doesn't have. A list with one such acknowledges nothing.
 #[test]
 fn acks_go_to_the_partition_their_id_names() {
     let mut t = Parts::subscribed(options(), 11);
-    t.consumer.acknowledge(&id_of(1, 3), t.now).unwrap();
-    t.consumer.acknowledge(&id_of(10, 4), t.now).unwrap();
-    t.consumer.acknowledge_cumulative(&id_of(1, 5), t.now).unwrap();
+    t.consumer.acknowledge(Some(&partition(1)), &id_of(1, 3), t.now).unwrap();
+    t.consumer.acknowledge(Some(&partition(10)), &id_of(10, 4), t.now).unwrap();
+    t.consumer.acknowledge_cumulative(Some(&partition(1)), &id_of(1, 5), t.now).unwrap();
     assert_eq!(acks(&t.actions()), [(1, vec![3]), (10, vec![4]), (1, vec![5])]);
-    for stray in [id_of(-1, 3), id_of(11, 3)] {
-        assert_eq!(t.consumer.acknowledge(&stray, t.now), Err(NotOwned));
-        assert_eq!(t.consumer.acknowledge_cumulative(&stray, t.now), Err(NotOwned));
-        assert_eq!(t.consumer.negative_acknowledge(&stray, t.now), Err(NotOwned));
+    // The partitioned topic itself isn't one of its partitions.
+    let others = [partition(11), format!("{TOPIC}-partition-01"), TOPIC.into(), "persistent://acme/sales/o".into()];
+    let strays = others.map(|topic| (Some(topic.clone()), NotOwned::Topic(topic)));
+    for (topic, refused) in strays.into_iter().chain([(None, NotOwned::Unnamed)]) {
+        let (topic, id) = (topic.as_deref(), id_of(1, 3));
+        assert_eq!(t.consumer.acknowledge(topic, &id, t.now), Err(refused.clone()));
+        assert_eq!(t.consumer.acknowledge_cumulative(topic, &id, t.now), Err(refused.clone()));
+        assert_eq!(t.consumer.negative_acknowledge(topic, &id, t.now), Err(refused.clone()));
+        let list = [(Some(partition(2).into()), id_of(2, 5)), (topic.map(Into::into), id)];
+        assert_eq!(t.consumer.acknowledge_list(&list, t.now), Err(refused));
     }
-    assert_eq!(t.consumer.acknowledge_list(&[id_of(2, 5), id_of(11, 5)], t.now), Err(NotOwned));
     assert_eq!(t.actions(), []);
-    t.consumer.acknowledge_list(&[id_of(2, 5), id_of(3, 6)], t.now).unwrap();
+    let list = [(Some(partition(2).into()), id_of(2, 5)), (Some(partition(3).into()), id_of(3, 6))];
+    t.consumer.acknowledge_list(&list, t.now).unwrap();
     assert_eq!(acks(&t.actions()), [(2, vec![5]), (3, vec![6])]);
 }
 
@@ -506,7 +554,7 @@ fn a_consumer_on_a_partition_acknowledges_its_ids_on_segment_0() {
     let received = consumer.next_message().unwrap();
     assert_eq!((received.id.segment_id, received.id.entry), (0, id_of(2, 3)));
     while consumer.poll_action().is_some() {}
-    consumer.acknowledge(&received.id.entry, Instant::now()).unwrap();
+    consumer.acknowledge(Some(&partition(2)), &received.id.entry, Instant::now()).unwrap();
     let actions: Vec<Action> = std::iter::from_fn(|| consumer.poll_action()).collect();
     assert_eq!(acks(&actions), [(0, vec![3])]);
 }
@@ -519,15 +567,15 @@ fn negative_acks_go_to_their_partition_and_redeliveries_to_all() {
     let mut t = Parts::subscribed(shared, 3);
     t.deliver(1, 1, 0);
     assert_eq!(t.take_all(), [(1, 1, 0)]);
-    t.consumer.negative_acknowledge(&id_of(1, 0), t.now).unwrap();
+    t.consumer.negative_acknowledge(Some(&partition(1)), &id_of(1, 0), t.now).unwrap();
     t.advance(Duration::from_secs(60));
     assert_eq!(sent_on(&t.actions(), Type::REDELIVER_UNACKNOWLEDGED_MESSAGES), [1]);
     t.consumer.redeliver_unacknowledged();
     assert_eq!(sent_on(&t.actions(), Type::REDELIVER_UNACKNOWLEDGED_MESSAGES), [0, 1, 2]);
 }
 
-/// Java `UnAckedTopicMessageRedeliveryTrackerTest.testRemoveTopicMessagesDoesNotMatchPrefixTopic`, only on master:
-/// a seek of `-partition-1` forgets the ack timeouts there, and leaves those of `-partition-10`, whose message comes
+/// Java `UnAckedTopicMessageRedeliveryTrackerTest.testRemoveTopicMessagesDoesNotMatchPrefixTopic`: a seek of
+/// `-partition-1` forgets the ack timeouts there, and leaves those of `-partition-10`, whose message comes
 /// again once its time is up. Each partition keeps its own.
 #[test]
 fn a_seek_of_a_partition_leaves_the_ack_timeouts_of_the_others() {
@@ -541,7 +589,7 @@ fn a_seek_of_a_partition_leaves_the_ack_timeouts_of_the_others() {
     t.deliver(1, 1, 0);
     t.deliver(10, 1, 0);
     assert_eq!(t.take_all().len(), 2);
-    t.consumer.seek(SeekTo::Message(id_of(1, 0)), t.now).unwrap();
+    t.consumer.seek(Some(&partition(1)), SeekTo::Message(id_of(1, 0)), t.now).unwrap();
     assert_eq!(asked(&t.actions(), seek), [1]);
     t.consumer.on_answer(1, 1, Answer::Sought(Ok(())), t.now);
     assert_eq!(t.actions().last(), Some(&Action::Sought(Ok(()))));
@@ -583,13 +631,13 @@ fn on_failover_the_ack_timeout_brings_back_its_partitions_messages() {
 
 /// Java `MultiTopicsConsumerImpl.seekAsync`: a seek to a publish time, or to the earliest or the latest position,
 /// moves every partition's subscription, and ends once they all have answered, failing as the first that failed.
-/// Another is refused meanwhile.
+/// Another is refused meanwhile. An earliest or a latest position that names a partition moves that one alone.
 #[test]
 fn a_seek_by_time_moves_every_partition() {
     let mut t = Parts::subscribed(options(), 3);
-    t.consumer.seek(SeekTo::PublishTime(5), t.now).unwrap();
+    t.consumer.seek(None, SeekTo::PublishTime(5), t.now).unwrap();
     assert_eq!(asked(&t.actions(), seek), [0, 1, 2]);
-    assert_eq!(t.consumer.seek(SeekTo::PublishTime(5), t.now), Err(SeekError::InProgress));
+    assert_eq!(t.consumer.seek(None, SeekTo::PublishTime(5), t.now), Err(SeekError::InProgress));
     t.consumer.on_answer(0, 1, Answer::Sought(Ok(())), t.now);
     let refused = RegisterError::Server { error: ServerError::UnknownError, message: "no".into() };
     t.consumer.on_answer(1, 1, Answer::Sought(Err(refused.clone())), t.now);
@@ -598,11 +646,16 @@ fn a_seek_by_time_moves_every_partition() {
     assert_eq!(t.actions().last(), Some(&Action::Sought(Err(SeekError::Failed(refused)))));
 
     for to in [EntryId::EARLIEST, EntryId::LATEST] {
-        t.consumer.seek(SeekTo::Message(to), t.now).unwrap();
+        t.consumer.seek(None, SeekTo::Message(to), t.now).unwrap();
         assert_eq!(asked(&t.actions(), seek), [0, 1, 2]);
         for segment in 0..3 {
             t.consumer.on_answer(segment, 1, Answer::Sought(Ok(())), t.now);
         }
+        assert_eq!(t.actions().last(), Some(&Action::Sought(Ok(()))));
+
+        t.consumer.seek(Some(&partition(1)), SeekTo::Message(to), t.now).unwrap();
+        assert_eq!(asked(&t.actions(), seek), [1]);
+        t.consumer.on_answer(1, 1, Answer::Sought(Ok(())), t.now);
         assert_eq!(t.actions().last(), Some(&Action::Sought(Ok(()))));
     }
 }
@@ -610,23 +663,25 @@ fn a_seek_by_time_moves_every_partition() {
 /// Java `MultiTopicsConsumerImpl.seekAsync`, with master's `MultiTopicsConsumerImplTest`
 /// `testSelectiveSeekKeepsMessagesOfSkippedPartition` and `testSelectiveSeekRefillsOnlySoughtPartition`: a seek to a
 /// message moves its partition's subscription alone. The messages it has in of that partition go, and their permits
-/// are granted there again; the other partitions keep their messages and their permits. One of none of the partitions
-/// is refused, as Java refuses an id whose topic it doesn't subscribe to.
+/// are granted there again; the other partitions keep their messages and their permits. An id that names no topic is
+/// refused, as Java refuses one whose "owner topic is null", and so is one that names a topic the consumer doesn't
+/// have.
 #[test]
 fn a_seek_to_a_message_moves_its_partition() {
     let mut t = Parts::subscribed(options(), 3);
     t.deliver(0, 1, 0);
     t.deliver(1, 1, 0);
     t.deliver(1, 1, 1);
-    t.consumer.seek(SeekTo::Message(id_of(1, 3)), t.now).unwrap();
+    t.consumer.seek(Some(&partition(1)), SeekTo::Message(id_of(1, 3)), t.now).unwrap();
     assert_eq!(asked(&t.actions(), seek), [1]);
     t.consumer.on_answer(1, 1, Answer::Sought(Ok(())), t.now);
     let actions = t.actions();
     assert_eq!(actions.last(), Some(&Action::Sought(Ok(()))));
     assert_eq!(flows(&actions), [(1, 2)]);
     assert_eq!(t.take_all(), [(0, 0, 0)]);
-    for stray in [id_of(-1, 3), id_of(3, 3)] {
-        assert_eq!(t.consumer.seek(SeekTo::Message(stray), t.now), Err(SeekError::NotOwned));
+    for (topic, refused) in [(None, NotOwned::Unnamed), (Some(partition(3)), NotOwned::Topic(partition(3)))] {
+        let seek = t.consumer.seek(topic.as_deref(), SeekTo::Message(id_of(1, 3)), t.now);
+        assert_eq!(seek, Err(SeekError::NotOwned(refused)));
     }
     assert_eq!(t.actions(), []);
 }
@@ -663,13 +718,124 @@ fn an_unsubscribe_removes_the_subscription_on_every_partition() {
     assert_eq!(t.actions(), [Action::Unsubscribed(Err(UnsubscribeError::Failed(refused)))]);
     assert!(!t.consumer.is_closed());
     // It goes on with partition 1 alone.
-    assert_eq!(t.consumer.seek(SeekTo::Message(id_of(0, 3)), t.now), Err(SeekError::Closed));
+    let seek = t.consumer.seek(Some(&partition(0)), SeekTo::Message(id_of(0, 3)), t.now);
+    assert_eq!(seek, Err(SeekError::Closed));
     assert_eq!(t.consumer.unsubscribe(), Ok(()));
     assert_eq!(t.actions(), [Action::Ask { segment: 1, generation: 1, ask: Ask::Unsubscribe }]);
     t.consumer.on_answer(1, 1, Answer::Unsubscribed(Ok(())), t.now);
     assert_eq!(t.actions(), [Action::Unsubscribed(Ok(())), Action::Closed]);
     assert!(t.consumer.is_closed());
-    assert_eq!(t.consumer.seek(SeekTo::PublishTime(5), t.now), Err(SeekError::Closed));
+    assert_eq!(t.consumer.seek(None, SeekTo::PublishTime(5), t.now), Err(SeekError::Closed));
+}
+
+/// Java `MultiTopicsConsumerImpl.getLastMessageIdsAsync`, and Go `TestPartitionConsumerGetLastMessageIDs`: a call asks
+/// for the last message id of every partition, and completes once they are all in, in the partitions' order, whichever
+/// comes first. Two calls at a time get each their own.
+#[test]
+fn the_last_message_ids_come_from_every_partition() {
+    let mut t = Parts::subscribed(options(), 3);
+    assert_eq!(t.consumer.last_message_ids(t.now), Ok(0));
+    assert_eq!(t.actions(), [last_id(0, 1, 0), last_id(1, 1, 0), last_id(2, 1, 0)]);
+    assert_eq!(t.consumer.last_message_ids(t.now), Ok(1));
+    assert_eq!(t.actions(), [last_id(0, 1, 1), last_id(1, 1, 1), last_id(2, 1, 1)]);
+    for (partition, call, entry) in [(2, 0, 2), (0, 1, 10), (1, 0, 1), (2, 1, 12)] {
+        let answer = Answer::LastMessageId { call, id: Ok(id_of(partition, entry)) };
+        t.consumer.on_answer(partition as u64, 1, answer, t.now);
+        assert_eq!(t.actions(), []);
+    }
+    for (partition, call, entry) in [(0, 0, 0), (1, 1, 11)] {
+        let answer = Answer::LastMessageId { call, id: Ok(id_of(partition, entry)) };
+        t.consumer.on_answer(partition as u64, 1, answer, t.now);
+        let first = entry - i64::from(partition);
+        let ids = (0..3).map(|partition| id_of(partition, first + i64::from(partition))).collect();
+        assert_eq!(t.actions(), [Action::LastMessageIds { call, ids: Ok(ids) }]);
+    }
+    assert_eq!(t.consumer.poll_timeout(), None);
+    // Where no message is left, the position before them has no batch index, though a 5.0 broker gives one to a
+    // compacted topic's. A message's index stays.
+    assert_eq!(t.consumer.last_message_ids(t.now), Ok(2));
+    t.actions();
+    let none = |partition, batch_index| EntryId { ledger_id: -1, entry_id: -1, partition, batch_index, batch_size: 0 };
+    let first = EntryId { batch_index: 0, ..id_of(2, 4) };
+    for (partition, id) in [(0, none(0, 0)), (1, none(1, -1)), (2, first)] {
+        t.consumer.on_answer(partition as u64, 1, Answer::LastMessageId { call: 2, id: Ok(id) }, t.now);
+    }
+    assert_eq!(t.actions(), [Action::LastMessageIds { call: 2, ids: Ok(vec![none(0, -1), none(1, -1), first]) }]);
+}
+
+/// A partition that isn't subscribed is asked once it is again, as Java's consumer waits for its connection. A
+/// partition added since the call isn't asked, and the call goes on if it gets no consumer.
+#[test]
+fn the_last_message_ids_wait_for_the_partitions_to_subscribe_again() {
+    let mut t = Parts::subscribed(options(), 2);
+    t.consumer.on_disconnected(1, 1, t.now);
+    let deadline = t.now + Duration::from_secs(1);
+    assert_eq!(t.consumer.last_message_ids(t.now), Ok(0));
+    assert_eq!(t.actions(), [last_id(0, 1, 0)]);
+    t.consumer.on_answer(0, 1, Answer::LastMessageId { call: 0, id: Ok(id_of(0, 5)) }, t.now);
+    t.consumer.on_partition_count(Some(4), t.now);
+    t.actions();
+    t.consumer.on_subscribed(2, 1, 7);
+    let refused = RegisterError::Server { error: ServerError::AuthorizationError, message: "no".into() };
+    t.consumer.on_subscribe_failed(3, 1, refused, t.now);
+    assert!(asked(&t.actions(), |_| true).is_empty());
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    assert_eq!(t.consumer.poll_timeout(), Some(deadline));
+    t.consumer.on_subscribed(1, 2, 7);
+    let actions = t.actions();
+    assert_eq!((flows(&actions), actions.last()), (vec![(1, 4)], Some(&last_id(1, 2, 0))));
+    t.consumer.on_answer(1, 2, Answer::LastMessageId { call: 0, id: Ok(id_of(1, 6)) }, t.now);
+    assert_eq!(t.actions(), [Action::LastMessageIds { call: 0, ids: Ok(vec![id_of(0, 5), id_of(1, 6)]) }]);
+}
+
+/// A call for the last message ids fails as the first partition that fails, and what comes for it later is ignored:
+/// when the broker refuses one, or its connection goes first; at the operation timeout, which a request that runs out
+/// of time reaches too; and, as Java's fails with `AlreadyClosedException`, when the consumer is closed, or a
+/// partition's is.
+#[test]
+fn the_last_message_ids_fail_as_the_first_that_fails() {
+    let called = || {
+        let mut t = Parts::subscribed(options(), 2);
+        assert_eq!((t.consumer.last_message_ids(t.now), t.consumer.last_message_ids(t.now)), (Ok(0), Ok(1)));
+        t.actions();
+        t
+    };
+    let failed = |call, error| Action::LastMessageIds { call, ids: Err(error) };
+    let answer = |call, id| Answer::LastMessageId { call, id };
+
+    let mut t = called();
+    let refused = RegisterError::Server { error: ServerError::MetadataError, message: "no".into() };
+    t.consumer.on_answer(1, 1, answer(0, Err(refused.clone())), t.now);
+    assert_eq!(t.actions(), [failed(0, LastMessageIdsError::Failed(refused))]);
+    t.consumer.on_answer(0, 1, answer(0, Ok(id_of(0, 5))), t.now);
+    assert_eq!(t.actions(), []);
+    // The other call goes on, until its time is up.
+    let gone = RegisterError::Unavailable("timed out".into());
+    t.consumer.on_answer(0, 1, answer(1, Err(gone)), t.now + Duration::from_secs(1));
+    assert_eq!(t.actions(), [failed(1, LastMessageIdsError::Timeout)]);
+
+    let mut t = called();
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_secs(1)));
+    t.advance(Duration::from_millis(999));
+    assert_eq!(t.actions(), []);
+    t.advance(Duration::from_millis(1));
+    assert_eq!(t.actions(), [failed(0, LastMessageIdsError::Timeout), failed(1, LastMessageIdsError::Timeout)]);
+
+    // Partition 1's topic is deleted: the call that has its id already goes on.
+    let mut t = called();
+    t.consumer.on_answer(1, 1, answer(0, Ok(id_of(1, 6))), t.now);
+    t.consumer.on_disconnected(1, 1, t.now);
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    let deleted = RegisterError::Server { error: ServerError::TopicNotFound, message: "deleted".into() };
+    t.consumer.on_subscribe_failed(1, 2, deleted, t.now);
+    assert_eq!(t.actions(), [failed(1, LastMessageIdsError::Closed)]);
+    assert_eq!(t.consumer.last_message_ids(t.now), Err(LastMessageIdsError::Closed));
+    t.consumer.close();
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 0, generation: 1 }]);
+    t.consumer.on_closed(0, 1, t.now);
+    assert_eq!(t.actions(), [failed(0, LastMessageIdsError::Closed), Action::Closed]);
 }
 
 /// Failover's active consumer is the broker's choice for each partition: the news of each goes to the application
@@ -724,7 +890,7 @@ fn subscribes_on_the_partitions_added_since() {
     assert_eq!((actions.len(), flows(&actions)), (2, vec![(2, 4), (3, 4)]));
     t.deliver(3, 1, 0);
     assert_eq!(t.take_all(), [(3, 3, 0)]);
-    t.consumer.acknowledge(&id_of(3, 0), t.now).unwrap();
+    t.consumer.acknowledge(Some(&partition(3)), &id_of(3, 0), t.now).unwrap();
     assert_eq!(acks(&t.actions()), [(3, vec![0])]);
 }
 

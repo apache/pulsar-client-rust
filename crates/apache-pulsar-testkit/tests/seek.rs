@@ -143,25 +143,25 @@ fn a_seek_to_a_message_receives_the_next_one() {
     assert_eq!(received, names(6..10));
 }
 
-/// The same for the messages of batches, as `SubscriptionSeekTest.testSeekForBatch` goes through them, whose consumer
-/// starts at the message itself (`startMessageIdInclusive`). Whether the broker keeps track of the messages acknowledged
-/// in a batch or not.
+/// The same for the messages of batches, and `SubscriptionSeekTest.testSeekForBatch`: a consumer whose start is
+/// inclusive (`startMessageIdInclusive`) receives the message itself. Whether the broker keeps track of the messages
+/// acknowledged in a batch or not.
 #[test]
-fn a_seek_to_a_message_of_a_batch_receives_the_next_one() {
-    for batch_index_acks in [true, false] {
+fn a_seek_to_a_message_of_a_batch_receives_the_next_one_or_it() {
+    for (batch_index_acks, start_inclusive) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut world = world();
         world.batch_index_acks = batch_index_acks;
         let all = names(0..10);
         for batch in all.chunks(3) {
             publish_batch(&mut world, batch);
         }
-        let mut h = ConsumerHarness::new(world, TOPIC, 0, options());
+        let mut h = ConsumerHarness::new(world, TOPIC, 0, ConsumerOptions { start_inclusive, ..options() });
         let messages = h.take(0);
         assert_eq!(values(&messages), all);
         for (at, message) in messages.iter().enumerate() {
             h.seek(0, SeekTo::Message(message.id.entry)).unwrap();
             h.advance(RECONNECT);
-            assert_eq!(h.take_values(0), all[at + 1..]);
+            assert_eq!(h.take_values(0), all[at + usize::from(!start_inclusive)..]);
         }
     }
 }

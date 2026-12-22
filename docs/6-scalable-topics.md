@@ -38,8 +38,10 @@ runs on one loop, as plain state machines fed by the driver ([2](2-architecture.
 A **layout watch** holds a topic's current `ScalableTopicDAG` and pushes changes to the objects that use it.
 
 - **One watch per topic per loop,** shared by every producer and Queue or ungrouped Checkpoint consumer of
-  that topic on the loop, and closed with the last of them. Stream and grouped Checkpoint consumers use one
-  only to find the controller, then close it, as Java does: their segments come from the assignment (§5).
+  that topic on the loop, and closed with the last of them. Stream and grouped Checkpoint consumers don't keep
+  one: their segments come from the assignment (§5). Each time they register, they ask for the layout over a
+  session of their own to find the controller, then close it, as Java does. The shared watch can still name the
+  old controller: when the controller moves, the 5.0.1 broker pushes no layout, and the epoch stays the same.
 - **Opening:** connect as described in [4](4-connections.md) §3, check `supports_scalable_topics`, and send
   `CommandScalableTopicLookup`. If the first `CommandScalableTopicUpdate` carries an `error`, the create or
   subscribe that opened the watch fails with the mapped category, `NotFound` included (*error-model* §2). An

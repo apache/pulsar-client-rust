@@ -231,9 +231,8 @@ async fn subscribe_on(
     name: String,
     options: ConsumerOptions,
 ) -> Result<Link> {
-    // Held until subscribed: the task's first look for the controller shares it.
-    let watch = client.watches().open(&client, &topic).await?;
-    let layout = watch.current();
+    // The watch isn't held: the controller's assignments say what to consume from here.
+    let layout = client.watches().open(&client, &topic).await?.current();
     let initial: BTreeSet<u64> = layout.segments().map(|segment| segment.id).collect();
     let writers = Writers::new(client.core().clone(), writers::wanted(&options));
     let machine = Machine::new(options, layout.topic().to_string(), name, initial, Instant::now());

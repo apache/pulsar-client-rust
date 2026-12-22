@@ -94,7 +94,11 @@ The same shape as `apache-pulsar` ([7](7-api.md)):
 - **Errors:** `apache-pulsar`'s `Error` and `ErrorKind`, plus the kinds the classic API needs.
 - **`MessageId`:** Java's v4 message id: ledger, entry, partition and batch index. Its bytes are Java's
   `MessageId.toByteArray()`, so that a position stored by one SDK can be restored by another. The protocol crate's
-  `EntryId` is that id already; the V5 id embeds it ([7](7-api.md) §7).
+  `EntryId` is that id already; the V5 id embeds it ([7](7-api.md) §7). Beside it, an id can name its message's topic,
+  as Java's `TopicMessageId` does, a partition's with its suffix: those that a consumer hands out do. A producer's
+  don't, nor does an id restored from its bytes, until the application names the topic, with `with_topic` for Java's
+  `TopicMessageId.create` and `fromByteArrayWithTopic`. As in Java, the topic counts neither in an id's equality nor in
+  its order.
 
 ## 6. Behavior
 
@@ -163,9 +167,15 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   acknowledged on request, Java's `redeliverUnacknowledgedMessages()`. On Exclusive and Failover each brings everything
   back, in order ([5](5-segment-engine.md) §3). Redelivery backoff comes later ([5](5-segment-engine.md) §6,
   question 1).
-- **Seek** by message id or by publish time, as Java's: what comes first after a seek to a message is the next one, and
-  the consumer drops what it holds. A seek made while the consumer isn't subscribed waits until it is, for the operation
-  timeout at most, and while one is under way another fails ([5](5-segment-engine.md) §3).
+- **Seek** by message id or by publish time, as Java's: what comes first after a seek to a message is the next one, or
+  with Java's `startMessageIdInclusive` that message itself, and the consumer drops what it holds. A seek made while the
+  consumer isn't subscribed waits until it is, for the operation timeout at most, and while one is under way another
+  fails ([5](5-segment-engine.md) §3).
+- **The last message ids,** as Java's `getLastMessageIds` gives them: the id of the topic's last message, or one for
+  each partition, with -1 for the ledger, the entry and the batch index where no message is left. The consumer asks the
+  broker with `CommandGetLastMessageId`, or, where it isn't subscribed, once it is again. The call fails as the first of
+  these that the broker refuses, as it does on a non-persistent topic, or past the operation timeout. Java's
+  `getLastMessageId`, deprecated there, gives a single id, and isn't built.
 - **Unsubscribe:** it removes the subscription and closes the consumer. The broker lets only the subscription's last
   consumer do it.
 - **Read compacted:** the consumer reads a compacted topic's compacted view, as Java's `readCompacted` does: on a
@@ -180,24 +190,28 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 - **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, as Java's
   `MultiTopicsConsumerImpl` runs a `ConsumerImpl` per partition. `subscribe` subscribes on every partition at once, and
   fails as the first partition's fails, closing the others; no partition asks for messages before all have subscribed.
-  Each holds `min(queue, 50000 / partitions)` messages, Java's share, and receives take the partitions' messages in
-  turn. A message's id carries its partition's index, which the broker stamps: acks, negative acks and seeks to a
-  message go to that partition. An ack or a seek with an id of none of the partitions is refused, and a negative ack
-  ignored. Seeks by time or to the earliest or latest position, redeliveries and unsubscribes go to every partition. An
-  unsubscribe is refused while a partition isn't subscribed, and if the broker refuses it on some partitions, the
-  consumer goes on with those, where Java's unsubscribes the partitions it can and turns `Failed`, failing its acks and
-  any other unsubscribe. Partitions added later are subscribed, on the same one-minute check as the producer's, each
-  with its share of the new count, where Java gives them the whole queue. Each partition keeps its own ack timeout,
-  which on Exclusive and Failover brings back that partition's messages only, where Java's brings back every
-  partition's. A seek of one partition keeps the others' messages, as master's Java does.
+  Each holds `min(queue, total / partitions)` messages, Java's share of a total of 50,000 by default
+  (`maxTotalReceiverQueueSizeAcrossPartitions`), and receives take the partitions' messages in turn. Acks, negative
+  acks and seeks to a message go to the partition that its id names (§5). As in Java, an id that names no topic is
+  refused. One that names a topic the consumer doesn't have is refused too, but for a negative ack, which is ignored.
+  Seeks by time or to the earliest or latest position, redeliveries and unsubscribes go to every partition, but a seek
+  to an earliest or latest position that names a partition goes to that one alone. An unsubscribe is refused while a
+  partition isn't subscribed, and if the broker refuses it on some partitions, the consumer goes on with those, where
+  Java's unsubscribes the partitions it can and turns `Failed`, failing its acks and any other unsubscribe. Partitions
+  added later are subscribed, on the same one-minute check as the producer's, each with its share of the new count,
+  where Java gives them the whole queue. Each partition keeps its own ack timeout, which on Exclusive and Failover
+  brings back that partition's messages only, where Java's brings back every partition's. A seek of one partition keeps
+  the others' messages, as master's Java does.
+- **A topic that isn't partitioned:** the ids that its consumer hands out name it too, where Java's name none, and the
+  consumer takes an id that names no topic. It treats one that names another topic as a partitioned topic's consumer
+  does, where Java's never looks at the name.
 - **Not built:** Java's consumer without a receiver queue, of size 0, pause and resume, forced unsubscribe,
-  non-durable subscriptions and `hasReachedEndOfTopic`. `startMessageIdInclusive` and `getLastMessageId` come with the
-  reader (§6.4).
+  non-durable subscriptions and `hasReachedEndOfTopic`.
 
 ### 6.3 Several topics
 
 A consumer on a list of topics, or on the topics of one namespace that match a pattern. The ids it hands out name
-their topic, as Java's `TopicMessageId` does, so that acks and seeks go to it. As in Java, the pattern's
+their topic (§5), so that acks and seeks go to it. As in Java, the pattern's
 topics come from `CommandGetTopicsOfNamespace`, then from the topic-list watch (`CommandWatchTopicList`) where the
 broker advertises `supports_topic_watchers`, which the connection reads already. A check every minute by default
 reconciles the list, through the watch when it is connected and with `CommandGetTopicsOfNamespace` otherwise. The V5
@@ -206,8 +220,8 @@ API's namespace subscription, a later capability, needs the same commands.
 ### 6.4 Reader
 
 The engine's reader ([5](5-segment-engine.md) §4), on a topic partitioned or not, plus what the classic reader adds:
-an inclusive start, seek, and `has_message_available`, which asks for the topic's last message id with
-`CommandGetLastMessageId`, as the Checkpoint consumer does already.
+an inclusive start and seek, as the consumer has them (§6.2), and `has_message_available`, which compares where the
+reader is with the topic's last message id.
 
 ## 7. The engine, apart from the scalable layer
 
@@ -229,9 +243,9 @@ code is cut that way:
   what the broker pushes for it, and close it. The task keeps the layout watch, or the controller's assignments, and
   the application's requests. The consumer task in core takes the layouts as a stream of updates, and a Checkpoint
   consumer in a group registers with the topic's controller through the `Controller` that `apache-pulsar` gives its
-  task: the controller is found with the topic's layout. It tells the application how a seek or an unsubscribe went,
-  and passes the news of Failover's active consumer to a listener. The Stream consumer, which only follows the
-  controller, keeps its own task in `apache-pulsar`.
+  task: the controller is found with the topic's layout. It tells the application how a seek or an unsubscribe went, and
+  the last message ids it asked for, and passes the news of Failover's active consumer to a listener. The Stream
+  consumer, which only follows the controller, keeps its own task in `apache-pulsar`.
 - `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition counts,
   the `Links`, the producer task, which runs either API's producer, the consumer task, which runs the Queue,
   Checkpoint and classic consumers, and the handles the APIs' producers and consumers hold on them, the connections

@@ -258,7 +258,7 @@ fn close_command(consumer_id: u64, request_id: u64) -> BaseCommand {
 /// The request that asks the broker `ask` for the consumer `consumer_id`.
 fn ask_command(ask: Ask, consumer_id: u64, request_id: u64) -> BaseCommand {
     match ask {
-        Ask::LastMessageId => BaseCommand {
+        Ask::LastMessageId { .. } => BaseCommand {
             r#type: Type::GET_LAST_MESSAGE_ID.into(),
             getLastMessageId: CommandGetLastMessageId { consumer_id, request_id, ..Default::default() }.into(),
             ..Default::default()
@@ -278,14 +278,18 @@ fn ask_command(ask: Ask, consumer_id: u64, request_id: u64) -> BaseCommand {
 /// The answer to `ask`, from the broker's response or the request's failure.
 fn answer(ask: &Ask, response: Result<Frame>) -> Answer {
     match ask {
-        Ask::LastMessageId => Answer::LastMessageId(response.ok().and_then(|frame| last_message_id(&frame))),
+        Ask::LastMessageId { call } => {
+            let id = response.map(|frame| last_message_id(&frame)).map_err(RegisterError::from);
+            Answer::LastMessageId { call: *call, id }
+        }
         Ask::Seek(_) => Answer::Sought(response.map(drop).map_err(RegisterError::from)),
         Ask::Unsubscribe => Answer::Unsubscribed(response.map(drop).map_err(RegisterError::from)),
     }
 }
 
 /// The last message id of a `CommandGetLastMessageIdResponse`.
-fn last_message_id(frame: &Frame) -> Option<EntryId> {
-    let command = frame.command_view().ok()?.to_owned_message().ok()?;
-    Some(EntryId::from_proto(&command.getLastMessageIdResponse.last_message_id))
+fn last_message_id(frame: &Frame) -> EntryId {
+    // It decoded once already, as the connection matched it to its request.
+    let command = frame.command_view().ok().and_then(|view| view.to_owned_message().ok()).unwrap_or_default();
+    EntryId::from_proto(&command.getLastMessageIdResponse.last_message_id)
 }

@@ -15,14 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Seeks against real brokers: Java's `SubscriptionSeekTest`.
+//! Seeks against real brokers: Java's `SubscriptionSeekTest`, and the tests of `SimpleProducerConsumerTest` and of Go's
+//! consumer that seek.
 
 use super::*;
 use apache_pulsar_classic::SubscriptionInitialPosition::Earliest;
 use apache_pulsar_classic::SubscriptionType::{KeyShared, Shared};
 
 pub(super) const TESTS: &[Test] = &[
-    ("a_seek_into_a_batch_resumes_after_the_message", a_seek_into_a_batch_resumes_after_the_message),
+    ("a_seek_into_a_batch_resumes_at_the_message_or_after_it", a_seek_into_a_batch_resumes_at_the_message_or_after_it),
+    ("a_seek_gives_the_rest_of_the_topic", a_seek_gives_the_rest_of_the_topic),
+    (
+        "a_seek_back_to_an_acknowledged_message_receives_it_again",
+        a_seek_back_to_an_acknowledged_message_receives_it_again,
+    ),
     (
         "a_seek_reconnects_every_consumer_of_a_shared_subscription",
         a_seek_reconnects_every_consumer_of_a_shared_subscription,
@@ -40,35 +46,101 @@ fn connected_since(env: &Env, topic: &str) -> BTreeMap<String, String> {
     since.collect()
 }
 
-/// Java `SubscriptionSeekTest.testSeekForBatch`, without `startMessageIdInclusive`, which the classic consumer doesn't
-/// have: after a seek to a message of a batch, the consumer receives the message after it, from the same batch or from
-/// the next entry. A broker that keeps the acks of a batch's messages delivers the batch from the message on; one that
-/// doesn't delivers it whole, and the consumer drops the messages up to it.
-fn a_seek_into_a_batch_resumes_after_the_message(env: &Env) {
-    let topic = topic(env, "seek-batch", 0);
+/// The consumer whose start is inclusive (`startMessageIdInclusive`), or not.
+fn starting(consumer: ConsumerBuilder<String>, inclusive: bool) -> ConsumerBuilder<String> {
+    if inclusive { consumer.start_message_id_inclusive() } else { consumer }
+}
+
+/// Java `SubscriptionSeekTest.testSeekForBatch` and `testSeekForBatchMessageAndSpecifiedBatchIndex`, whose consumer's
+/// start is inclusive, and the same for one whose isn't: after a seek to a message of a batch, the consumer receives
+/// that message, or the one after it, from the same batch or from the next entry. A broker that keeps the acks of a
+/// batch's messages delivers the batch from the message on; one that doesn't delivers it whole, and the consumer drops
+/// the messages before. The latest position gives nothing, whether the start is inclusive or not.
+fn a_seek_into_a_batch_resumes_at_the_message_or_after_it(env: &Env) {
+    for inclusive in [false, true] {
+        let topic = topic(env, "seek-batch", 0);
+        block_on(async {
+            let client = client().await;
+            // Three messages to a batch, and the last alone.
+            let producer = client.new_producer(Schema::string()).topic(&topic).batching_max_messages(3);
+            let producer = producer.batching_max_publish_delay(Duration::from_millis(100)).create().await.unwrap();
+            let ids = join_all(numbered(0..10).into_iter().map(|value| producer.send(value))).await;
+            let ids: Vec<MessageId> = ids.into_iter().map(Result::unwrap).collect();
+            let indexes: Vec<Option<i32>> = ids.iter().map(batch_index).collect();
+            let batches = [0, 1, 2].map(Some).repeat(3);
+            assert_eq!(indexes, [&batches[..], &[None]].concat(), "{ids:?}");
+            let consumer = consumer(&client, &topic).subscription_initial_position(Earliest);
+            let consumer = starting(consumer, inclusive).subscribe().await.unwrap();
+            consumer.seek(&MessageId::earliest()).await.unwrap();
+            assert_eq!(next(&consumer).await.value().unwrap(), "my-message-0");
+            consumer.seek(&MessageId::latest()).await.unwrap();
+            assert_quiet(&consumer, Duration::from_secs(1)).await;
+            for (at, id) in ids.iter().enumerate() {
+                consumer.seek(id).await.unwrap();
+                let first = if inclusive { at } else { at + 1 };
+                if first == ids.len() {
+                    assert_quiet(&consumer, Duration::from_secs(1)).await;
+                    continue;
+                }
+                let message = next(&consumer).await;
+                let received = (message.id(), message.value().unwrap());
+                let expected = (&ids[first], format!("my-message-{first}"));
+                assert_eq!(received, expected, "after a seek to {id}, inclusive: {inclusive}");
+            }
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `SimpleProducerConsumerTest.testConsumerStartMessageIdAtExpectedPos`: after a seek to a message, a consumer
+/// receives the messages after it, or, if its start is inclusive, from it on, in order, and nothing more: of 10 or 100
+/// messages, in batches or not. Java seeks to a message picked at random: here, to the first, to one in the middle, and
+/// to the last.
+fn a_seek_gives_the_rest_of_the_topic(env: &Env) {
+    for (batching, count) in [(true, 10), (true, 100), (false, 10), (false, 100)] {
+        let topic = topic(env, "seek-rest", 0);
+        block_on(async {
+            let client = client().await;
+            let sent = numbered(0..count);
+            let mut ids = Vec::new();
+            if batching {
+                // Of seven messages, so that the middle one is neither the first of its batch nor the last.
+                for batch in sent.chunks(7) {
+                    ids.extend(send_batch(&client, &topic, batch).await);
+                }
+            } else {
+                ids = send_each(&producer(&client, &topic).await, &sent).await;
+            }
+            for inclusive in [false, true] {
+                let consumer = starting(consumer(&client, &topic), inclusive).subscribe().await.unwrap();
+                for at in [0, count / 2, count - 1] {
+                    let what = format!("{count} messages, batching: {batching}, inclusive: {inclusive}, from {at}");
+                    consumer.seek(&ids[at]).await.unwrap();
+                    let expected = &sent[if inclusive { at } else { at + 1 }..];
+                    assert_eq!(values(&receive_messages(&consumer, expected.len()).await), expected, "{what}");
+                    assert_quiet(&consumer, Duration::from_millis(500)).await;
+                }
+                consumer.close().await.unwrap();
+            }
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Go `TestConsumerSeek`: an inclusive consumer that received and acknowledged 1080 messages of 1100, more than its
+/// receiver queue holds, seeks back to one of them, and receives it next, ahead of those it had queued.
+fn a_seek_back_to_an_acknowledged_message_receives_it_again(env: &Env) {
+    let topic = topic(env, "seek-back", 0);
     block_on(async {
         let client = client().await;
-        // Three messages to a batch, and the last alone.
-        let producer = client.new_producer(Schema::string()).topic(&topic).batching_max_messages(3);
-        let producer = producer.batching_max_publish_delay(Duration::from_millis(100)).create().await.unwrap();
-        let ids = join_all(numbered(0..10).into_iter().map(|value| producer.send(value))).await;
-        let ids: Vec<MessageId> = ids.into_iter().map(Result::unwrap).collect();
-        let indexes: Vec<Option<i32>> = ids.iter().map(batch_index).collect();
-        let batches = [0, 1, 2].map(Some).repeat(3);
-        assert_eq!(indexes, [&batches[..], &[None]].concat(), "{ids:?}");
-        let consumer = consumer(&client, &topic).subscription_initial_position(Earliest).subscribe().await.unwrap();
-        consumer.seek(&MessageId::earliest()).await.unwrap();
-        assert_eq!(next(&consumer).await.value().unwrap(), "my-message-0");
-        consumer.seek(&MessageId::latest()).await.unwrap();
-        assert_quiet(&consumer, Duration::from_secs(1)).await;
-        for (k, (id, after)) in ids.iter().zip(&ids[1..]).enumerate() {
-            consumer.seek(id).await.unwrap();
-            let message = next(&consumer).await;
-            let received = (message.id(), message.value().unwrap());
-            assert_eq!(received, (after, format!("my-message-{}", k + 1)), "after a seek to {id}");
+        let consumer = starting(consumer(&client, &topic), true).subscribe().await.unwrap();
+        let ids = send_each(&producer(&client, &topic).await, &numbered(0..1100)).await;
+        for (message, value) in receive_messages(&consumer, 1080).await.iter().zip(numbered(0..1080)) {
+            assert_eq!(message.value().unwrap(), value);
+            consumer.acknowledge(message.id()).await.unwrap();
         }
-        consumer.seek(&ids[9]).await.unwrap();
-        assert_quiet(&consumer, Duration::from_secs(1)).await;
+        consumer.seek(&ids[1050]).await.unwrap();
+        assert_eq!(next(&consumer).await.value().unwrap(), "my-message-1050");
         client.close().await.unwrap();
     });
 }

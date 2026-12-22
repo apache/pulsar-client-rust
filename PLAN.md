@@ -228,17 +228,12 @@ migrates (spec gap 28, J18). An ignored test keeps what a Stream consumer should
 The checks are done. `tests/conformance/README.md` holds the conformance suite, the spec's interoperability cases
 described for any SDK, each with what this client runs for it, and the checklist, which names for each of C1–C15 the
 tests that show the client meets it. `tests/PORTING.md` lists each Java test class that uses the V5 API, 150 classes
-and 694 tests at apache/pulsar `a0e7f7de62`, with the tests here that cover its scenarios: 303 covered and 2 partly;
-104 Java-only, 80 the broker's, 18 needing several brokers and 177 out of scope. The 10 in scope that aren't ported,
+and 694 tests at apache/pulsar `a0e7f7de62`, with the tests here that cover its scenarios: 304 covered and 2 partly;
+104 Java-only, 80 the broker's, 18 needing several brokers and 177 out of scope. The 9 in scope that aren't ported,
 and what the 2 partly covered miss, each have their reason there: what the client doesn't have (a processing timeout,
 a TLS certificate apart from authentication, metrics, a proxy URL, Java V5's `autoProduceBytes()` and
-`generic(SchemaInfo)`), a failed `CONNECT` write, which nothing can cause over loopback, how the controller converges
-under churn, which is the broker's, and a bug. Java's tests added since `a0e7f7de62` aren't mapped yet.
-
-The bug is the checklist's known gap under C7: once the controller moves to another broker, a Stream consumer whose
-client holds the topic's layout watch for something else too, a producer say, registers again with the old
-controller. From the code, a member of a Checkpoint consumer group, which registers the same way and holds the watch
-itself, would too. An ignored test pins it until it is fixed.
+`generic(SchemaInfo)`), a failed `CONNECT` write, which nothing can cause over loopback, and how the controller
+converges under churn, which is the broker's. Java's tests added since `a0e7f7de62` aren't mapped yet.
 
 ## After the first release
 
@@ -375,6 +370,21 @@ and sticky `Key_Shared` ranges.
 
 **Checks:** a pattern consumer picks up a topic created after it subscribed. A reader starts at the earliest, the
 latest and a stored id, inclusive or not.
+
+In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
+namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
+and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
+`tests/PORTING-classic.md`, and ports them. The first is in. The ids a consumer hands out name the topic of their
+message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes; `with_topic`
+names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go to the
+partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned topic,
+as in Java. A consumer whose start is inclusive receives first the message it seeks to. `last_message_ids` gives the id
+of the last message of each partition, or of the topic, as Java's `getLastMessageIds` does, and waits for a partition
+that isn't subscribed. The total receiver queue of a partitioned topic can be set, as Java's
+`maxTotalReceiverQueueSizeAcrossPartitions`, and each partition holds its share of it. The checks against 4.0.14 and
+5.0.1 seek into batches and read the rest of a topic from a seek, inclusive or not; they take the last message ids of
+topics partitioned or not, of compacted topics, and of a non-persistent one, which the broker refuses; and they seek a
+partition by an id that names it.
 
 ### 5. Java's v4 tests
 

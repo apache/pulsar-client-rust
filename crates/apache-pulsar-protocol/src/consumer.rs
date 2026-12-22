@@ -65,8 +65,8 @@
 //!   and they subscribe again. Until the answer, the acks wait. If the broker answers the new subscribe first, so do its
 //!   permits. Once the subscription moved, the consumer forgets the messages it has in and the acks waiting, which are
 //!   from before. The broker starts again at the entry of the message, so the consumer leaves out that message and those
-//!   before it in its batch: they count as taken, and aren't acknowledged. As in Java, only the consumer that seeks does:
-//!   another one of the subscription takes them.
+//!   before it in its batch, or only those before it ([`ConsumerOptions::start_inclusive`]): they count as taken, and
+//!   aren't acknowledged. As in Java, only the consumer that seeks does: another one of the subscription takes them.
 //! - **Unsubscribing** removes the subscription, which the broker lets its last consumer do, and closes the consumer.
 //! - **The end of the topic.** The broker sends `CommandReachedEndOfTopic` to the consumers of a terminated segment
 //!   once their subscription has acknowledged everything there. [`SegmentConsumer::is_drained`] then tells the layer
@@ -145,9 +145,12 @@ pub struct ConsumerOptions {
     pub properties: Vec<(String, String)>,
     /// The schema declared on subscribing; `None` for raw bytes.
     pub schema: Option<Schema>,
-    /// How long the first subscribe may keep failing with errors worth retrying, and a seek wait for the consumer to
-    /// subscribe.
+    /// How long the first subscribe may keep failing with errors worth retrying, a seek wait for the consumer to
+    /// subscribe, and a classic consumer take to get its last message ids.
     pub operation_timeout: Duration,
+    /// Whether the next message after a seek to a message is that one, rather than the one after it: Java v4's
+    /// `startMessageIdInclusive`, for the classic consumer.
+    pub start_inclusive: bool,
     /// For a `Key_Shared` subscription, how the consumer takes its share of the keys.
     pub key_shared: KeyShared,
     /// For a `Key_Shared` subscription by key, whether the broker may give a consumer the messages of a key that came
@@ -235,6 +238,7 @@ impl Default for ConsumerOptions {
             properties: Vec::new(),
             schema: None,
             operation_timeout: Duration::from_secs(30),
+            start_inclusive: false,
             key_shared: KeyShared::AutoSplit,
             allow_out_of_order_delivery: false,
             classic_reconnects: false,
@@ -271,8 +275,9 @@ pub enum Action {
 /// Where a seek moves the subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeekTo {
-    /// After a message, as in Java v4: the next one that the consumer takes follows it. [`EntryId::EARLIEST`] is before
-    /// the first message of the topic, [`EntryId::LATEST`] after the last one.
+    /// After a message, as in Java v4: the next one that the consumer takes follows it, or is the message itself
+    /// ([`ConsumerOptions::start_inclusive`]). [`EntryId::EARLIEST`] is before the first message of the topic,
+    /// [`EntryId::LATEST`] after the last one.
     Message(EntryId),
     /// To the first message published at this time or after it, in milliseconds since the Unix epoch.
     PublishTime(u64),
@@ -289,9 +294,31 @@ pub enum SeekError {
     Timeout,
     /// The broker refused it, or didn't answer: then the subscription may have moved or not.
     Failed(RegisterError),
-    /// The message named is of none of the partitions of a classic consumer on a partitioned topic, and isn't the
-    /// earliest or the latest position either.
-    NotOwned,
+    /// A classic consumer doesn't have the topic of the message named.
+    NotOwned(NotOwned),
+}
+
+/// Why a classic consumer refuses a message's id, to acknowledge or to seek to: it can't tell which of its topics the
+/// message is of, or has none such.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotOwned {
+    /// The id names no topic, and the consumer's is partitioned.
+    #[error("the message id names no topic, as it must for a consumer on a partitioned topic")]
+    Unnamed,
+    /// The id names this topic, which is neither the consumer's nor one of its partitions.
+    #[error("the message id names {0}, which the consumer gets no messages from")]
+    Topic(String),
+}
+
+/// Why a classic consumer couldn't tell its last message ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastMessageIdsError {
+    /// The consumer is closed, or a partition's consumer is.
+    Closed,
+    /// The broker didn't give them all within the operation timeout.
+    Timeout,
+    /// The broker refused one, or the connection went before its answer.
+    Failed(RegisterError),
 }
 
 /// Why an unsubscribe failed: [`SegmentConsumer::unsubscribe`] asked the broker nothing, or the broker refused it.
@@ -409,7 +436,7 @@ pub struct SegmentConsumer {
     paused: bool,
     end_of_topic: bool,
     seek: Option<Seek>,
-    /// The message the last seek went after, if it named one: what its entry has up to it is left out.
+    /// The message after which the last seek starts, if it named one: what its entry has up to it is left out.
     start_after: Option<EntryId>,
     /// A reader's position: the last message taken, or where it starts. `None` for a durable subscription.
     position: Option<EntryId>,
@@ -941,7 +968,11 @@ impl SegmentConsumer {
             self.cumulative_sent = None;
             self.end_of_topic = false;
             self.start_after = match to {
-                SeekTo::Message(id) if self.persistent => Some(id),
+                SeekTo::Message(id) if self.persistent && !self.options.start_inclusive => Some(id),
+                // The one before it in its batch.
+                SeekTo::Message(id) if self.persistent && id.batch_index > 0 => {
+                    Some(EntryId { batch_index: id.batch_index - 1, ..id })
+                }
                 _ => None,
             };
         }

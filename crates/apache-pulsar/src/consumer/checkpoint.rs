@@ -237,8 +237,7 @@ impl<T: 'static> CheckpointConsumerBuilder<T, Local> {
 
 /// Creates a Checkpoint consumer on `client`'s loop: opens the topic's layout watch, starts the consumer's task on the
 /// first layout, and waits for every segment's reader to be subscribed. A member of a group registers first, and
-/// follows its assignments, not the layouts: it holds the watch only until subscribed, as its task's first look for
-/// the controller shares it.
+/// follows its assignments, not the layouts: it doesn't hold the watch.
 async fn create_on(
     client: local::PulsarClient,
     topic: String,
@@ -250,15 +249,15 @@ async fn create_on(
     let watch = client.watches().open(&client, &topic).await?;
     let layout = watch.current();
     let now = Instant::now();
-    let (machine, updates, controller, _held): (_, Updates<Reader>, Option<Box<dyn Controller<Reader>>>, _) =
-        match member {
-            Some((group, name)) => {
-                let reader = Reader::grouped(options, start, layout.topic().to_string(), group, name, now);
-                let membership = Membership::new(client.clone(), topic);
-                (reader, Box::pin(futures_util::stream::pending()), Some(Box::new(membership)), Some(watch))
-            }
-            None => (Reader::new(options, start, layout, now), Box::pin(watch), None, None),
-        };
+    let (machine, updates, controller): (_, Updates<Reader>, Option<Box<dyn Controller<Reader>>>) = match member {
+        Some((group, name)) => {
+            drop(watch);
+            let reader = Reader::grouped(options, start, layout.topic().to_string(), group, name, now);
+            let membership = Membership::new(client.clone(), topic);
+            (reader, Box::pin(futures_util::stream::pending()), Some(Box::new(membership)))
+        }
+        None => (Reader::new(options, start, layout, now), Box::pin(watch), None),
+    };
     let topic = Arc::from(machine.topic());
     let handle = Handle::start(client.core(), machine, updates, controller, None, schemas).await?;
     Ok(Link { handle, topic })
