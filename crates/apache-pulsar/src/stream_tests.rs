@@ -108,6 +108,25 @@ fn receives_in_order_and_acknowledges_cumulatively() {
     });
 }
 
+/// An ack doesn't wait for the consumer's task, which has no chance to run here, and goes out before a later close.
+#[test]
+fn acks_dont_wait_and_go_out_before_a_close() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        publish(&server, 0, "k", "m0");
+        publish(&server, 0, "k", "m1");
+        let consumer = consumer(&client, "solo").await;
+        let messages = consumer.receive_batch(2, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((messages.len(), backlog(&server, 0)), (2, 2));
+        let ack = consumer.acknowledge_cumulative(messages[1].id());
+        ack.now_or_never().expect("an ack that doesn't wait").unwrap();
+        consumer.close().await.unwrap();
+        assert_eq!(backlog(&server, 0), 0);
+        client.close().await.unwrap();
+    });
+}
+
 /// Without a name, a consumer gets a random one, which it registers under.
 #[test]
 fn a_consumer_without_a_name_gets_one() {

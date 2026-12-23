@@ -369,12 +369,11 @@ impl<T: 'static, Api> StreamConsumer<T, Api> {
     }
 
     /// Acknowledges the message and every message received before it, from every part of the topic (*client-api*
-    /// §4.1). The ack goes out with the others of its group; the broker doesn't confirm it. Fails only with
-    /// [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed), once the consumer is closed.
+    /// §4.1), without waiting: the ack goes out with the others of its group, and the broker doesn't confirm it. Fails
+    /// only with [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed), once the consumer is closed. An ack made while it
+    /// is closing is dropped, and the broker delivers the messages again.
     pub async fn acknowledge_cumulative(&self, id: &MessageId) -> Result<()> {
-        let (reply, done) = oneshot::channel();
-        self.shared.link.requests.unbounded_send(Request::Ack { id: id.0.clone(), reply }).map_err(consumer_closed)?;
-        done.await.map_err(consumer_closed)?
+        self.shared.link.requests.unbounded_send(Request::Ack(id.0.clone())).map_err(consumer_closed)
     }
 
     /// Closes the consumer: sends the acks waiting, closes every segment's consumer, and leaves the controller's group,

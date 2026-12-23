@@ -63,7 +63,7 @@ pub(crate) enum Request {
     /// Messages a receive was answered with, and went away without taking: the next receives get them first.
     Return(Vec<Delivered>),
     /// A cumulative ack.
-    Ack { id: MessageId, reply: oneshot::Sender<Result<()>> },
+    Ack(MessageId),
     /// `None` when the last handle dropped, or the client is closing: close in the background.
     Close { reply: Option<oneshot::Sender<Result<()>>> },
 }
@@ -146,8 +146,8 @@ impl Task {
 
     pub(crate) async fn run(mut self) {
         poll_fn(|cx| self.poll(cx)).await;
-        // Requests that came in as the consumer closed fail as they drop: their senders see no answer coming.
-        self.requests.close();
+        // Requests that came in as the consumer closed fail as they drop: their senders see no answer coming. An ack,
+        // which has no answer, is lost: the broker delivers its messages again.
         while self.requests.try_recv().is_ok() {}
         self.links.close_unfinished().await;
     }
@@ -178,7 +178,7 @@ impl Task {
 
     fn poll_requests(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
-        // Once closing, requests wait for the end of the task, which fails them.
+        // Once closing, requests wait for the end of the task, which drops them.
         while !self.stream.is_closed()
             && let Poll::Ready(Some(request)) = self.requests.poll_next_unpin(cx)
         {
@@ -189,10 +189,7 @@ impl Task {
                     self.waiters.push_back(Waiter { max, deadline, got: Vec::new(), reply });
                 }
                 Request::Return(messages) => self.give_back(messages),
-                Request::Ack { id, reply } => {
-                    self.stream.acknowledge_cumulative(&id, now);
-                    let _ = reply.send(Ok(()));
-                }
+                Request::Ack(id) => self.stream.acknowledge_cumulative(&id, now),
                 Request::Close { reply } => {
                     self.close_replies.extend(reply);
                     self.stream.close(now);
@@ -401,6 +398,8 @@ impl Task {
                 }
                 Action::Closed => {
                     self.closed = true;
+                    // Before the answers: what the application asks after them must fail.
+                    self.requests.close();
                     for reply in self.close_replies.drain(..) {
                         let _ = reply.send(Ok(()));
                     }

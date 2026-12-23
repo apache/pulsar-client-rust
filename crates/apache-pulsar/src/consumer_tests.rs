@@ -114,6 +114,27 @@ fn receives_what_a_producer_sends_and_acknowledges_it() {
     });
 }
 
+/// An ack doesn't wait for the consumer's task, which has no chance to run here, and goes out before a later close.
+#[test]
+fn acks_dont_wait_and_go_out_before_a_close() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        for i in 0..3 {
+            publish(&server, 0, &format!("m{i}"));
+        }
+        let consumer = consumer(&client).await;
+        let messages = consumer.receive_batch(3, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((messages.len(), backlog(&server, 0)), (3, 3));
+        for message in &messages {
+            consumer.acknowledge(message.id()).now_or_never().expect("an ack that doesn't wait").unwrap();
+        }
+        consumer.close().await.unwrap();
+        assert_eq!(backlog(&server, 0), 0);
+        client.close().await.unwrap();
+    });
+}
+
 #[test]
 fn messages_show_what_their_metadata_says() {
     run(async {

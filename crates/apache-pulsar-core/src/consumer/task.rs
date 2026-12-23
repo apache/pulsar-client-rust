@@ -206,7 +206,6 @@ impl<M: Machine> Task<M> {
     pub(crate) async fn run(mut self) {
         poll_fn(|cx| self.poll(cx)).await;
         // Requests that came in as the consumer closed fail as they drop: their senders see no answer coming.
-        self.requests.close();
         while self.requests.try_recv().is_ok() {}
         self.links.close_unfinished().await;
     }
@@ -530,6 +529,8 @@ impl<M: Machine> Task<M> {
                 }
                 Action::Closed => {
                     self.closed = true;
+                    // Before the answers: what the application asks after them must fail.
+                    self.requests.close();
                     for reply in self.close_replies.drain(..) {
                         let _ = reply.send(Ok(()));
                     }
