@@ -239,11 +239,35 @@ Java's does depends on which of the two lookups is answered first. A list of one
 - **The check for partitions** looks up every partitioned topic at once, but no other. A topic found without partitions
   leaves the others to go on, and is subscribed again if it has some later.
 
-**A pattern.** As in Java, its topics come from `CommandGetTopicsOfNamespace`, then from the topic-list watch
-(`CommandWatchTopicList`) where the broker advertises `supports_topic_watchers`, which the connection reads already. A
-check every minute by default reconciles the list, through the watch when it is connected and with
-`CommandGetTopicsOfNamespace` otherwise. The V5 API's namespace subscription, a later capability, needs the same
-commands.
+**A pattern.** The builder's `topics_pattern` takes a regular expression, and the consumer is on the topics of one
+namespace that match it, as they come and go. Together they are one consumer, as a list's are, but their last message
+ids come by name.
+
+- **What matches,** as in Java, is a topic's whole name, `tenant/namespace/name`, without its domain or a partition's
+  suffix. The pattern starts with the namespace, or is of `public/default` without one. A `^` can come first, and
+  backslashes before punctuation, where Java refuses both. A domain in the pattern chooses nothing: the mode does,
+  Java's `RegexSubscriptionMode`, for the persistent topics, its default, the others, or all. The syntax is that of the
+  `regex-lite` crate, which refuses some of Java's: look-around, backreferences, `\p{…}`, `\Q…\E` and operations on
+  character classes.
+- **The topics come from a broker,** any of the service URL's, with `CommandGetTopicsOfNamespace`, which is sent again
+  if its connection closes before the answer, until the operation timeout. The consumer asks before it subscribes, then
+  every minute by default, with the hash of the topics that it has: if they are still the same, the broker only says so.
+  The broker leaves out the topics that don't match, unless the pattern is longer than it takes, 50 characters by
+  default: then the consumer does. A partitioned topic is listed as its partitions that exist, so the consumer looks no
+  partition count up. A non-persistent topic is listed only by the broker that serves it.
+- **The topics come and go.** The consumer subscribes on those that came, and closes its consumers of those that went,
+  whose subscriptions stay. No subscribe creates a topic, where Java's lets a partition found later be created. With no
+  topic, the consumer waits for one.
+- **A topic that refuses the consumer** fails the first subscribe, as on a list, but not one that was deleted since the
+  list came, where Java's subscribe fails too. Later, the consumer goes on without it, and tries it again with the next
+  list.
+- **Reading compacted** needs the mode of the persistent topics. In the others, Java's subscribe fails if a topic that
+  matches isn't persistent.
+
+Still to come is the topic-list watch (`CommandWatchTopicList`), where the broker advertises `supports_topic_watchers`,
+which the connection reads already. As in Java, the broker then tells of the persistent topics as they come and go, and
+the check every minute goes through the watch while it is connected, and by listing otherwise. The V5 API's namespace
+subscription, a later capability, needs the same commands.
 
 ### 6.4 Reader
 
@@ -262,9 +286,9 @@ code is cut that way:
   partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
   `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for. The
   Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs, which also looks up the
-  partition counts a classic consumer asks for. So is `ClassicConsumer`, which runs one on each of its topics that
-  isn't partitioned, as Java's v4 `ConsumerImpl` does, and one per partition on each that is, as
-  `MultiTopicsConsumerImpl` does.
+  partition counts a classic consumer asks for, or the topics that match its pattern. So is `ClassicConsumer`, which
+  runs one on each of its topics that isn't partitioned, as Java's v4 `ConsumerImpl` does, and one per partition on
+  each that is, as `MultiTopicsConsumerImpl` does.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, ask the broker what a consumer asks (its last message id, a seek, an unsubscribe), hand back
@@ -275,15 +299,15 @@ code is cut that way:
   the last message ids it asked for, and passes the news of Failover's active consumer to a listener. The Stream
   consumer, which only follows the controller, keeps its own task in `apache-pulsar`.
 - `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition counts,
-  the `Links`, the producer task, which runs either API's producer, the consumer task, which runs the Queue,
-  Checkpoint and classic consumers, and the handles the APIs' producers and consumers hold on them, the connections
-  and their pool, authentication and TLS, schemas, errors, the client's options and memory limit, and the producers'
-  access modes and codecs.
+  and list a namespace's topics, the `Links`, the producer task, which runs either API's producer, the consumer task,
+  which runs the Queue, Checkpoint and classic consumers, and the handles the APIs' producers and consumers hold on
+  them, the connections and their pool, authentication and TLS, schemas, errors, the client's options and memory limit,
+  and the producers' access modes and codecs.
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without
-entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks and unsubscribes. It still needs
-`CommandGetTopicsOfNamespace` and the topic-list watch.
+entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes and
+`CommandGetTopicsOfNamespace`. It still needs the topic-list watch.
 
 ## 8. Brokers
 

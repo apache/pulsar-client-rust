@@ -18,11 +18,11 @@
 //!
 //! A [`ClassicConsumer`] is a consumer on one regular topic or several, as Java v4's are: a `ConsumerImpl` on one topic
 //! that isn't partitioned, and otherwise a `MultiTopicsConsumerImpl` over a `ConsumerImpl` per topic, or per partition
-//! of a topic that is. It runs a [`SegmentConsumer`] for each, that subscribes again as Java v4's does
-//! ([`ConsumerOptions::classic_reconnects`]), and its driver runs it as it runs the V5 consumers, through [`Machine`].
-//! The actions and events of each carry its segment, a number that no two share, even once one is gone: 0 for the first
-//! topic, or its first partition, and so on. So do the ids of its messages, whose positions carry the partition's
-//! index, or -1, as the broker gives them.
+//! of a topic that is; its `PatternMultiTopicsConsumerImpl` is one on the topics that match a pattern. It runs a
+//! [`SegmentConsumer`] for each, that subscribes again as Java v4's does ([`ConsumerOptions::classic_reconnects`]), and
+//! its driver runs it as it runs the V5 consumers, through [`Machine`]. The actions and events of each carry its
+//! segment, a number that no two share, even once one is gone: 0 for the first topic, or its first partition, and so
+//! on. So do the ids of its messages, whose positions carry the partition's index, or -1, as the broker gives them.
 //!
 //! Below, a partition is also a topic that isn't partitioned. What the consumer adds to the segment consumers is what
 //! Java v4's consumer tells the application, and what Java's consumer of several topics or partitions does:
@@ -57,11 +57,20 @@
 //!   `ConsumerEventListener` with the partition's index.
 //! - **Partitions added later** ([`Partitioning::update_interval`]): every interval, it asks its driver for the
 //!   partition count of each partitioned topic ([`Machine::poll_partition_lookup`]), and subscribes on the partitions
-//!   added since. One whose subscribe fails for good gets no consumer, as in Java. A count that shrank changes nothing,
-//!   but none at all closes the consumers of the topic's partitions, until it has some again.
+//!   added since. One whose subscribe fails for good gets no consumer, as in Java ([`Action::Refused`]). A count that
+//!   shrank changes nothing, but none at all closes the consumers of the topic's partitions, until it has some again.
+//! - **The topics that match a pattern** ([`ClassicConsumer::with_pattern`]) are those of a list from a broker, then of
+//!   another every [`Pattern::period`], which the consumer asks its driver for with the hash of the topics it has
+//!   ([`Action::ListTopics`]). It subscribes on the topics that came, and closes the consumers of those that went,
+//!   whose subscriptions stay. A partitioned topic is listed as its partitions: nothing looks their count up. No
+//!   subscribe creates a topic, and one that is gone since the list fails nothing. Any other refusal fails the first
+//!   subscribe, as above. Later, it leaves the topic out until the next list, as does a topic that is deleted. With no
+//!   topic at all, the consumer waits for one: it closes only as the application closes it, or removes the
+//!   subscription.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
+use std::fmt;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,7 +83,8 @@ use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::message_id::EntryId;
 use crate::producer::RegisterError;
-use crate::proto::{BaseCommand, CommandMessage};
+use crate::proto::{BaseCommand, CommandMessage, ServerError};
+use crate::topic_list::{ListTopics, TopicList, partition_of, topics_hash};
 
 /// How a [`ClassicConsumer`] consumes its partitioned topics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +96,30 @@ pub struct Partitioning {
     /// How often to look the partition counts up, to subscribe on partitions added since (Java's
     /// `autoUpdatePartitionsInterval`); `None` not to.
     pub update_interval: Option<Duration>,
+}
+
+/// What finds the topics of a [`ClassicConsumer`] by their names: [`ClassicConsumer::with_pattern`].
+pub struct Pattern {
+    /// What asks a broker for them, the first time.
+    pub listing: ListTopics,
+    /// Whether a topic matches, by its full name: for a list that the broker didn't filter.
+    pub matches: Box<dyn Fn(&str) -> bool + Send>,
+    /// How often to ask for them again (Java's `patternAutoDiscoveryPeriod`).
+    pub period: Duration,
+}
+
+impl fmt::Debug for Pattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pattern").field("listing", &self.listing).field("period", &self.period).finish_non_exhaustive()
+    }
+}
+
+impl Pattern {
+    /// The topics of `list` that match.
+    fn pick(&self, list: TopicList) -> BTreeSet<String> {
+        let TopicList { topics, filtered, .. } = list;
+        topics.into_iter().filter(|topic| filtered || (self.matches)(topic)).collect()
+    }
 }
 
 /// The consumer of a partition, or of a topic that isn't partitioned.
@@ -103,7 +137,8 @@ struct Partition {
     closed: bool,
     /// How many seeks moved its subscription.
     seeks: u64,
-    /// Its topic has no partitions any more: it goes once nothing of it is left on a connection.
+    /// Its topic has no partitions any more, or is one that a pattern found, and that is gone, or refused its consumer:
+    /// it goes once nothing of it is left on a connection.
     dropped: bool,
 }
 
@@ -147,25 +182,31 @@ pub struct ClassicConsumer {
     /// What its topics' consumers start with.
     options: ConsumerOptions,
     partitioning: Partitioning,
+    /// What finds its topics, if it isn't given them.
+    pattern: Option<Pattern>,
     /// The consumer of each partition, by segment.
     partitions: BTreeMap<u64, Partition>,
     next_segment: u64,
     /// The segment of each partition, by name.
     segments: HashMap<String, u64>,
-    /// The partitioned topics, each with its partition count as it was last looked up.
+    /// The partitioned topics, each with its partition count as it was last looked up. None with a pattern.
     partitioned: BTreeMap<String, u32>,
-    /// When to look the partition counts up next.
+    /// When to look the partition counts up next, or to ask for the topics that match the pattern.
     next_lookup: Option<Instant>,
     /// The topics to look up, for the driver to start ([`Machine::poll_partition_lookup`]), and how many lookups are
     /// under way.
     lookups: VecDeque<String>,
     looking_up: usize,
+    /// Whether the topics that [`Action::ListTopics`] asked for are still to come.
+    listing: bool,
     /// The first subscribe, while it is under way.
     subscribing: Option<Pending<RegisterError>>,
     /// Why it failed, until the consumer is closed, and [`Action::Subscribed`] tells.
     failure: Option<RegisterError>,
     /// Closed by the application, or as its subscribe failed.
     closing: bool,
+    /// Whether [`Action::Closed`] told that it is closed.
+    finished: bool,
     /// The segment that the last message taken came from: the next one is taken from those after it first.
     turn: Option<u64>,
     seek: Option<Pending<SeekError>>,
@@ -181,33 +222,8 @@ impl ClassicConsumer {
     /// A consumer on `topics`, each with its partition count, or 0 if it isn't partitioned, subscribing on them all
     /// now. Poll [`Machine::poll_action`] for [`Action::Subscribed`]. There is at least one topic, none is there twice,
     /// and none beside one of its own partitions.
-    pub fn new(
-        mut options: ConsumerOptions,
-        topics: Vec<(String, u32)>,
-        partitioning: Partitioning,
-        now: Instant,
-    ) -> Self {
-        options.classic_reconnects = true;
-        let mut classic = Self {
-            options,
-            partitioning,
-            partitions: BTreeMap::new(),
-            next_segment: 0,
-            segments: HashMap::new(),
-            partitioned: BTreeMap::new(),
-            next_lookup: None,
-            lookups: VecDeque::new(),
-            looking_up: 0,
-            subscribing: None,
-            failure: None,
-            closing: false,
-            turn: None,
-            seek: None,
-            unsubscribe: None,
-            last_ids: BTreeMap::new(),
-            next_call: 0,
-            actions: VecDeque::new(),
-        };
+    pub fn new(options: ConsumerOptions, topics: Vec<(String, u32)>, partitioning: Partitioning, now: Instant) -> Self {
+        let mut classic = Self::without_topics(options, partitioning);
         for (topic, partitions) in topics {
             if partitions == 0 {
                 classic.subscribe(topic, -1, classic.options.receiver_queue_size, 0, now);
@@ -224,14 +240,91 @@ impl ClassicConsumer {
         classic
     }
 
+    /// A consumer on the topics that match `pattern`, subscribing on those of `topics` now: what the broker answered
+    /// [`Pattern::listing`]. Poll [`Machine::poll_action`] for [`Action::Subscribed`]: with no topic to subscribe on,
+    /// it is there at once. The partitions of a topic, found together, hold `total_queue_size` messages in all, at
+    /// most.
+    pub fn with_pattern(
+        options: ConsumerOptions,
+        pattern: Pattern,
+        topics: TopicList,
+        total_queue_size: u32,
+        now: Instant,
+    ) -> Self {
+        let options = ConsumerOptions { create_topic: false, ..options };
+        let partitioning = Partitioning { total_queue_size, update_interval: Some(pattern.period) };
+        let mut classic = Self::without_topics(options, partitioning);
+        classic.next_lookup = Some(now + pattern.period);
+        let topics = pattern.pick(topics);
+        classic.pattern = Some(pattern);
+        classic.add_topics(topics, Some(0), now);
+        if classic.partitions.is_empty() {
+            classic.actions.push_back(Action::Subscribed(Ok(())));
+        } else {
+            classic.subscribing = Some(Pending::new(classic.partitions.len()));
+        }
+        classic
+    }
+
+    fn without_topics(options: ConsumerOptions, partitioning: Partitioning) -> Self {
+        Self {
+            options: ConsumerOptions { classic_reconnects: true, ..options },
+            partitioning,
+            pattern: None,
+            partitions: BTreeMap::new(),
+            next_segment: 0,
+            segments: HashMap::new(),
+            partitioned: BTreeMap::new(),
+            next_lookup: None,
+            lookups: VecDeque::new(),
+            looking_up: 0,
+            listing: false,
+            subscribing: None,
+            failure: None,
+            closing: false,
+            finished: false,
+            turn: None,
+            seek: None,
+            unsubscribe: None,
+            last_ids: BTreeMap::new(),
+            next_call: 0,
+            actions: VecDeque::new(),
+        }
+    }
+
     /// Subscribes on the partitions of `topic` that it isn't on yet, up to `count` in all, in the group `group`.
     fn add_partitions(&mut self, topic: &str, count: u32, group: u64, now: Instant) {
         let had = self.partitioned.insert(topic.to_string(), count).unwrap_or(0);
-        let share = self.partitioning.total_queue_size / count;
-        let queue_size = self.options.receiver_queue_size.min(share).max(1);
+        let queue_size = self.partition_queue_size(count);
         for index in had..count {
             self.subscribe(format!("{topic}-partition-{index}"), index as i32, queue_size, group, now);
         }
+    }
+
+    /// Subscribes on those of `topics` that it isn't on yet, by topic, then by partition: in the group `group`, or
+    /// without one, the partitions of each topic in a group of their own.
+    fn add_topics(&mut self, topics: BTreeSet<String>, group: Option<u64>, now: Instant) {
+        let mut found: BTreeMap<String, Vec<(i32, String)>> = BTreeMap::new();
+        for name in topics {
+            let (topic, index) = partition_of(&name).unwrap_or((&name, -1));
+            found.entry(topic.to_string()).or_default().push((index, name));
+        }
+        for mut partitions in found.into_values() {
+            partitions.sort_unstable();
+            let share = self.partition_queue_size(partitions.len() as u32);
+            let group = group.unwrap_or(self.next_segment);
+            for (index, name) in partitions {
+                if !self.segments.contains_key(&name) {
+                    let queue_size = if index < 0 { self.options.receiver_queue_size } else { share };
+                    self.subscribe(name, index, queue_size, group, now);
+                }
+            }
+        }
+    }
+
+    /// How many messages the consumer of each of a topic's `count` partitions holds, at most.
+    fn partition_queue_size(&self, count: u32) -> u32 {
+        self.options.receiver_queue_size.min(self.partitioning.total_queue_size / count).max(1)
     }
 
     /// Starts the consumer of `topic`, a partition of index `index` or a topic that isn't partitioned, holding its
@@ -252,22 +345,33 @@ impl ClassicConsumer {
     /// Closes the consumers of the partitions that `topic` had: it has none any more.
     fn drop_partitions(&mut self, topic: &str) {
         let had = self.partitioned.insert(topic.to_string(), 0).unwrap_or(0);
-        let segments = (0..had).filter_map(|index| self.segments.remove(&format!("{topic}-partition-{index}")));
-        let segments: Vec<u64> = segments.collect();
+        let segments = (0..had).filter_map(|index| self.segments.get(&format!("{topic}-partition-{index}")));
+        self.drop_segments(segments.copied().collect());
+    }
+
+    /// Closes the consumers of `segments`: their topics are gone.
+    fn drop_segments(&mut self, segments: Vec<u64>) {
         for segment in &segments {
-            self.partitions.get_mut(segment).expect("a partition it has").dropped = true;
+            self.forget(*segment);
         }
         for segment in segments {
             self.on(segment, SegmentConsumer::close);
         }
     }
 
-    /// The segment whose consumer gets the messages of `topic`. Without a name, that of the only topic, if it isn't
-    /// partitioned.
+    /// The segment's topic isn't the consumer's any more. Its consumer goes as it closes.
+    fn forget(&mut self, segment: u64) {
+        let partition = self.partitions.get_mut(&segment).expect("a partition it has");
+        partition.dropped = true;
+        self.segments.remove(partition.consumer.topic());
+    }
+
+    /// The segment whose consumer gets the messages of `topic`. Without a name, that of the only topic it was given, if
+    /// it isn't partitioned.
     fn owner(&self, topic: Option<&str>) -> Result<u64, NotOwned> {
         match topic {
             Some(topic) => self.segments.get(topic).copied().ok_or_else(|| NotOwned::Topic(topic.to_string())),
-            None if self.partitioned.is_empty() && self.partitions.len() == 1 => Ok(0),
+            None if self.pattern.is_none() && self.partitioned.is_empty() && self.partitions.len() == 1 => Ok(0),
             None => Err(NotOwned::Unnamed),
         }
     }
@@ -352,6 +456,11 @@ impl ClassicConsumer {
         } else {
             self.open()
         };
+        if targets.is_empty() {
+            // The pattern has no topic: there is nothing to move.
+            self.actions.push_back(Action::Sought(Ok(())));
+            return Ok(());
+        }
         let mut started = 0;
         for segment in targets {
             // Only the topic that it names can refuse it, being closed.
@@ -376,12 +485,27 @@ impl ClassicConsumer {
         if targets.iter().any(|segment| self.partitions[segment].consumer.subscription().is_none()) {
             return Err(UnsubscribeError::NotSubscribed);
         }
+        if targets.is_empty() {
+            // The pattern has no topic: there is nothing to remove.
+            self.finish_unsubscribe(Ok(()));
+            return Ok(());
+        }
         self.unsubscribe = Some(Pending::new(targets.len()));
         for segment in targets {
             // Subscribed, it takes it.
             self.on(segment, |consumer| drop(consumer.unsubscribe()));
         }
         Ok(())
+    }
+
+    /// The unsubscribe is over, which is told before the consumer is closed: it is once its subscriptions are removed.
+    fn finish_unsubscribe(&mut self, result: Result<(), RegisterError>) {
+        self.unsubscribe = None;
+        let removed = result.is_ok();
+        self.actions.push_back(Action::Unsubscribed(result.map_err(UnsubscribeError::Failed)));
+        if removed {
+            self.close();
+        }
     }
 
     /// Asks the broker for the id of the last message of each partition. Returns the number of the call, which
@@ -395,6 +519,11 @@ impl ClassicConsumer {
         let missing: BTreeSet<u64> = partitions().map(|(segment, _)| *segment).collect();
         let call = self.next_call;
         self.next_call += 1;
+        if missing.is_empty() {
+            // The pattern has no topic.
+            self.actions.push_back(Action::LastMessageIds { call, ids: Ok(Vec::new()) });
+            return Ok(call);
+        }
         let deadline = now + self.options.operation_timeout;
         let ids = LastIds { deadline, unasked: missing.clone(), missing: missing.clone(), ids: BTreeMap::new() };
         self.last_ids.insert(call, ids);
@@ -493,32 +622,58 @@ impl ClassicConsumer {
         let partition = self.partitions.get_mut(&segment).expect("the partition that subscribed");
         partition.subscribed = result.is_ok();
         let group = partition.group;
-        let result = result.map_err(|error| naming(error, partition.consumer.topic()));
-        if let Some(done) = self.subscribing.as_mut().and_then(|subscribing| subscribing.answer(result)) {
-            self.subscribing = None;
-            match done {
-                Ok(()) => self.actions.push_back(Action::Subscribed(Ok(()))),
-                Err(error) => {
-                    self.failure = Some(error);
-                    self.close();
+        let result = match result {
+            // The topic is gone since the broker listed it: the pattern matches one less.
+            Err(RegisterError::Server { error: ServerError::TopicNotFound, .. }) if self.pattern.is_some() => Ok(()),
+            result => result.map_err(|error| naming(error, partition.consumer.topic())),
+        };
+        match (&mut self.subscribing, result) {
+            (Some(subscribing), result) => {
+                if let Some(done) = subscribing.answer(result) {
+                    self.finish_subscribe(done);
                 }
             }
+            (None, Err(error)) => self.actions.push_back(Action::Refused(error)),
+            (None, Ok(())) => {}
         }
         self.release(group);
     }
 
-    /// A partition's consumer is closed. The consumer is once they all are, which is when a subscribe that failed is
-    /// told: nothing of it is left at the brokers.
+    /// The first subscribe is over. If it failed, the consumer closes, which is when that is told.
+    fn finish_subscribe(&mut self, result: Result<(), RegisterError>) {
+        self.subscribing = None;
+        match result {
+            Ok(()) => self.actions.push_back(Action::Subscribed(Ok(()))),
+            Err(error) => {
+                self.failure = Some(error);
+                self.close();
+            }
+        }
+    }
+
+    /// A partition's consumer is closed. A pattern can find the topic of one that gave up again.
     fn on_partition_closed(&mut self, segment: u64) {
         let partition = self.partitions.get_mut(&segment).expect("the partition that closed");
         partition.closed = true;
         let group = partition.group;
+        if self.pattern.is_some() && partition.consumer.failure().is_some() {
+            self.forget(segment);
+        }
         self.release(group);
         self.fail_last_ids(LastMessageIdsError::Closed, |_, ids| ids.missing.contains(&segment));
-        if self.partitions.values().all(|partition| partition.closed) {
-            let failure = self.failure.take().map(|error| Action::Subscribed(Err(error)));
-            self.actions.extend(failure.into_iter().chain([Action::Closed]));
+        self.finish_close();
+    }
+
+    /// Tells that the consumer is closed, once its partitions' consumers all are, and how a subscribe that failed went:
+    /// nothing of it is left at the brokers. A consumer on a pattern may only wait for a topic.
+    fn finish_close(&mut self) {
+        let waits = self.pattern.is_some() && !self.closing;
+        if self.finished || waits || self.partitions.values().any(|partition| !partition.closed) {
+            return;
         }
+        self.finished = true;
+        let failure = self.failure.take().map(|error| Action::Subscribed(Err(error)));
+        self.actions.extend(failure.into_iter().chain([Action::Closed]));
     }
 
     /// Whether it subscribes on partitions added since: once subscribed, unless it is closed or unsubscribes, as Java's
@@ -530,9 +685,11 @@ impl ClassicConsumer {
     /// Grants the partitions of `group` their first permits, once none of them still subscribes: once they all
     /// subscribed, or gave up. Again, it does nothing, nor as they close.
     fn release(&mut self, group: u64) {
-        let group = || self.partitions.range(group..).filter(move |(_, partition)| partition.group == group);
-        let waits = |partition: &Partition| partition.dropped || !partition.subscribed && !partition.closed;
-        if self.closing || group().any(|(_, partition)| waits(partition)) {
+        let group = || {
+            let partitions = self.partitions.range(group..);
+            partitions.filter(move |(_, partition)| partition.group == group && !partition.dropped)
+        };
+        if self.closing || group().any(|(_, partition)| !partition.subscribed && !partition.closed) {
             return;
         }
         for segment in group().map(|(segment, _)| *segment).collect::<Vec<_>>() {
@@ -555,9 +712,11 @@ impl Machine for ClassicConsumer {
     /// A classic consumer takes none: it looks its partition counts up itself.
     type Update = Infallible;
 
-    /// Closed by the application, or as its subscribe failed, or as each of its partitions' consumers closed.
+    /// Closed by the application, or as its subscribe failed, or as each of its partitions' consumers closed, but for a
+    /// consumer on a pattern, which can find others.
     fn is_closed(&self) -> bool {
-        self.closing || self.partitions.values().all(|partition| partition.consumer.is_closed())
+        self.closing
+            || self.pattern.is_none() && self.partitions.values().all(|partition| partition.consumer.is_closed())
     }
 
     /// Closes every partition's consumer. A consumer closed as it subscribes doesn't tell how the subscribe went.
@@ -565,6 +724,7 @@ impl Machine for ClassicConsumer {
         self.closing = true;
         self.subscribing = None;
         self.on_each(SegmentConsumer::close);
+        self.finish_close();
     }
 
     fn on_update(&mut self, update: Infallible, _now: Instant) {
@@ -610,28 +770,27 @@ impl Machine for ClassicConsumer {
     }
 
     /// A seek's answer goes to the partition's consumer, which tells how the seek went there. An unsubscribe's counts
-    /// toward the application's, and, if the broker removed the subscription, goes to the partition's consumer, which
-    /// closes. A last message id goes to the call that asked for it.
+    /// toward the application's, even if the partition is gone, and, if the broker removed the subscription, goes to
+    /// the partition's consumer, which closes. A last message id goes to the call that asked for it.
     fn on_answer(&mut self, segment: u64, generation: u64, answer: Answer, now: Instant) {
-        let Some(Partition { consumer, .. }) = self.partitions.get_mut(&segment) else { return };
-        match answer {
-            Answer::Sought(result) => consumer.on_sought(generation, result),
-            Answer::Unsubscribed(result) => {
-                if result.is_ok() {
+        let consumer = self.partitions.get_mut(&segment).map(|partition| &mut partition.consumer);
+        match (answer, consumer) {
+            (Answer::Unsubscribed(result), consumer) => {
+                if let Some(consumer) = consumer.filter(|_| result.is_ok()) {
                     consumer.on_unsubscribed(generation);
                 }
-                // How it went is told before the consumer is closed.
                 if let Some(done) = self.unsubscribe.as_mut().and_then(|unsubscribe| unsubscribe.answer(result)) {
-                    self.unsubscribe = None;
-                    self.actions.push_back(Action::Unsubscribed(done.map_err(UnsubscribeError::Failed)));
+                    self.finish_unsubscribe(done);
                 }
             }
-            Answer::LastMessageId { call, id } => {
+            (Answer::Sought(result), Some(consumer)) => consumer.on_sought(generation, result),
+            (Answer::LastMessageId { call, id }, Some(consumer)) => {
                 let topic = consumer.topic().into();
                 // A request that runs out of time does as its call does, which is then what failed.
                 self.fail_last_ids(LastMessageIdsError::Timeout, |_, ids| ids.deadline <= now);
                 self.on_last_id(segment, topic, call, id);
             }
+            (Answer::Sought(_) | Answer::LastMessageId { .. }, None) => {}
         }
         self.sync(segment);
     }
@@ -662,15 +821,21 @@ impl Machine for ClassicConsumer {
     }
 
     /// Lets time pass for every partition's consumer, and for the calls for the last message ids. Every interval, the
-    /// partition counts are looked up, once subscribed, unless some of the last lookups are still to end, or an
-    /// unsubscribe is under way.
+    /// partition counts are looked up, or the topics that match the pattern asked for, once subscribed, unless some of
+    /// the last lookups are still to end, or an unsubscribe is under way.
     fn handle_timeout(&mut self, now: Instant) {
         self.on_each(|consumer| consumer.handle_timeout(now));
         self.fail_last_ids(LastMessageIdsError::Timeout, |_, ids| ids.deadline <= now);
         if self.next_lookup.is_some_and(|at| at <= now) {
             self.next_lookup = self.partitioning.update_interval.map(|interval| now + interval);
-            if self.takes_partitions() && self.lookups.is_empty() && self.looking_up == 0 {
+            if self.takes_partitions() && self.lookups.is_empty() && self.looking_up == 0 && !self.listing {
                 self.lookups.extend(self.partitioned.keys().cloned());
+                if let Some(pattern) = &self.pattern {
+                    self.listing = true;
+                    let hash = topics_hash(self.segments.keys().map(String::as_str));
+                    let listing = ListTopics { hash: Some(hash), ..pattern.listing.clone() };
+                    self.actions.push_back(Action::ListTopics(listing));
+                }
             }
         }
     }
@@ -695,5 +860,17 @@ impl Machine for ClassicConsumer {
         } else if count > self.partitioned[topic] {
             self.add_partitions(topic, count, self.next_segment, now);
         }
+    }
+
+    /// Closes the consumers of the topics that no longer match the pattern, or are gone, and subscribes on those that
+    /// match since. Without a list, it waits for the next one.
+    fn on_topics(&mut self, topics: Option<TopicList>, now: Instant) {
+        self.listing = false;
+        let Some(list) = topics.filter(|list| list.changed && self.takes_partitions()) else { return };
+        let topics = self.pattern.as_ref().expect("the pattern that asked").pick(list);
+        let held = self.partitions.iter().filter(|(_, partition)| !partition.dropped);
+        let gone = held.filter(|(_, partition)| !topics.contains(partition.consumer.topic()));
+        self.drop_segments(gone.map(|(segment, _)| *segment).collect());
+        self.add_topics(topics, None, now);
     }
 }

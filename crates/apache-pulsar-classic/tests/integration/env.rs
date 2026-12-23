@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort};
+use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, Mount};
 use testcontainers::runners::SyncRunner;
 use testcontainers::{Container, GenericImage, ImageExt};
 
@@ -63,7 +63,11 @@ impl Env {
             .with_container_name(BROKER)
             .with_mapped_port(PORT, PORT.tcp())
             .with_copy_to("/it/broker.conf", config.into_bytes())
-            .with_env_var("PULSAR_MEM", "-Xms256m -Xmx256m -XX:MaxDirectMemorySize=256m")
+            // In memory: the broker syncs each write of its metadata to disk, and the tests create hundreds of topics,
+            // of several writes each. A subscribe that waits behind them can take longer than its timeout.
+            .with_mount(Mount::tmpfs_mount("/pulsar/data"))
+            // Those topics fill a heap of 256 MB, and the broker's threads then wait for memory.
+            .with_env_var("PULSAR_MEM", "-Xms256m -Xmx1g -XX:MaxDirectMemorySize=256m")
             .with_startup_timeout(STARTUP_TIMEOUT)
             .with_cmd([
                 "bash",

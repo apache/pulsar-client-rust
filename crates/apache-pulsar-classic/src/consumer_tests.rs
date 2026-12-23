@@ -29,16 +29,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apache_pulsar_protocol::hash::murmur3_32;
 use apache_pulsar_protocol::proto::base_command::Type;
+use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{self, KeySharedMode, MessageMetadata, ServerError};
 use apache_pulsar_testkit::scalable::World;
 use apache_pulsar_testkit::server::WorldServer;
 use futures_util::FutureExt;
 
+use crate::pattern::TopicsPattern;
 use crate::producer_tests::{local_client, on_another_thread, run, wait_until};
 use crate::{
     CompressionType, ConsumerEventListener, ErrorKind, GenericValue, KeySharedPolicy, KeyValue, Message, MessageId,
-    MessageRouter, PulsarClient, RoutedMessage, Schema, SubscriptionInitialPosition, SubscriptionType, blocking, local,
+    MessageRouter, PulsarClient, RegexSubscriptionMode, RoutedMessage, Schema, SubscriptionInitialPosition,
+    SubscriptionType, blocking, local,
 };
 
 const TOPIC: &str = "persistent://acme/sales/orders";
@@ -188,7 +191,9 @@ impl Events {
 /// `TopicsConsumerImplTest.testTopicsNameSubscribeWithBuilderFail`, `MultiTopicsConsumerImplTest.testValidTopicNames`
 /// and `MultiTopicsConsumerTest.testSameTopics`: no topic, a blank or an invalid one, or one under two names. As
 /// `TopicsConsumerImplTest.testResubscribeSameTopic` refuses to add a partition of a topic that the consumer has, a
-/// list with both is refused. Then Java `testInvalidSequence`: a closed client subscribes nothing.
+/// list with both is refused. Of a pattern, Java `PatternTopicsConsumerImplTest`
+/// `testPatternTopicsSubscribeWithBuilderFail`: a blank one, or one along with a topic, or with several. Then Java
+/// `testInvalidSequence`: a closed client subscribes nothing.
 #[test]
 fn subscribe_refuses_invalid_settings() {
     run(async {
@@ -211,13 +216,25 @@ fn subscribe_refuses_invalid_settings() {
             (exclusive().topic("persistent://acme/invalid-topic"), "persistent://acme/invalid-topic"),
             (exclusive().topic("acme/sales/orders"), "twice"),
             (exclusive().topic("persistent://acme/sales/orders-partition-1"), "the topic it is a partition of"),
+            (exclusive().topics_pattern(PATTERN), "not both"),
+            (matching(&client, PATTERN).topics([TOPIC, RETURNS]), "not both"),
+            (matching(&client, ""), "can't be blank"),
+            (matching(&client, "acme/sales/(?!orders).*"), "look-around"),
             (client.new_consumer(Schema::string()).topic(TOPIC), "a subscription name is required"),
             (exclusive().subscription_name(" "), "a subscription name is required"),
+            (matching(&client, PATTERN).subscription_name(""), "a subscription name is required"),
             (exclusive().key_shared_policy(KeySharedPolicy::auto_split_hash_range()), "Key_Shared policy needs"),
             (builder(&client, SubscriptionType::Shared).read_compacted(true), "reading compacted"),
             (exclusive().topic(NON_PERSISTENT).read_compacted(true), "reading compacted"),
             (
                 builder_on(&client, [NON_PERSISTENT], SubscriptionType::Exclusive).read_compacted(true),
+                "reading compacted",
+            ),
+            (
+                matching(&client, PATTERN)
+                    .subscription_type(SubscriptionType::Exclusive)
+                    .subscription_topics_mode(RegexSubscriptionMode::AllTopics)
+                    .read_compacted(true),
                 "reading compacted",
             ),
             (exclusive().consumer_event_listener(Events::default()), "listener needs"),
@@ -244,6 +261,7 @@ fn subscribe_refuses_invalid_settings() {
         let schema = client.new_consumer(parts).topic(TOPIC).subscription_name(SUBSCRIPTION).subscribe().await;
         assert_eq!(schema.unwrap_err().kind(), ErrorKind::InvalidConfiguration);
         assert_eq!(server.received(Type::PARTITIONED_METADATA), 0);
+        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), 0);
         assert_eq!(server.received(Type::SUBSCRIBE), 0);
 
         client.close().await.unwrap();
@@ -1521,7 +1539,8 @@ fn a_consumer_on_a_partitioned_topic_gets_every_partitions_messages() {
 }
 
 /// Java's `maxTotalReceiverQueueSizeAcrossPartitions`: each partition takes the receiver queue, 1000 messages by
-/// default, or its share of the total if less, though at least one.
+/// default, or its share of the total if less, though at least one. So does each partition of a topic that a pattern
+/// found.
 #[test]
 fn the_partitions_share_the_total_receiver_queue() {
     run(async {
@@ -1533,6 +1552,7 @@ fn the_partitions_share_the_total_receiver_queue() {
             (consumer().receiver_queue_size(10), 10),
             (consumer().max_total_receiver_queue_size_across_partitions(31), 10),
             (consumer().max_total_receiver_queue_size_across_partitions(0), 1),
+            (matching(&client, PARTITIONED).max_total_receiver_queue_size_across_partitions(31), 10),
         ]
         .into_iter()
         .enumerate()
@@ -2361,4 +2381,315 @@ fn the_other_apis_consume_from_several_topics() {
         });
     });
     rt.block_on(wait_until("the acks reached the broker", || backlog(&server, SUBSCRIPTION) == 0));
+}
+
+// The topics that match a pattern.
+
+/// Java's topics, each with its partition count: the last isn't persistent.
+const MATCHING: [(&str, u32); 4] = [
+    ("persistent://acme/sales/pattern-topic-1", 0),
+    ("persistent://acme/sales/pattern-topic-2", 2),
+    ("persistent://acme/sales/pattern-topic-3", 3),
+    ("non-persistent://acme/sales/pattern-topic-4", 0),
+];
+/// The pattern of [`MATCHING`]'s topics.
+const PATTERN: &str = "acme/sales/pattern-topic.*";
+
+/// The topics of [`world`], which don't match, and [`MATCHING`]'s, on a broker that evaluates patterns, or lists every
+/// topic.
+fn world_to_match(evaluates: bool) -> World {
+    let mut world = world();
+    for (topic, partitions) in MATCHING {
+        world.create_legacy_topic(topic, partitions);
+    }
+    let matches = |pattern: &str, topic: &str| TopicsPattern::new(pattern).unwrap().matches(topic);
+    world.topic_matcher = evaluates.then_some(matches);
+    world
+}
+
+/// A Shared string consumer of [`SUBSCRIPTION`] on the topics that match `pattern`, which it looks for every second.
+fn matching(client: &local::PulsarClient, pattern: &str) -> local::ConsumerBuilder<String> {
+    let consumer = client.new_consumer(Schema::string()).topics_pattern(pattern).subscription_name(SUBSCRIPTION);
+    consumer.subscription_type(SubscriptionType::Shared).pattern_auto_discovery_period(Duration::from_secs(1))
+}
+
+/// A producer of `topic` that sends each message as an entry of its own.
+async fn producer_on(client: &local::PulsarClient, topic: &str) -> local::Producer<String> {
+    client.new_producer(Schema::string()).topic(topic).enable_batching(false).create().await.unwrap()
+}
+
+/// How many consumers [`SUBSCRIPTION`] has on each partition of `topic`.
+fn consumers_on(server: &WorldServer, topic: &str, partitions: u64) -> Vec<usize> {
+    let world = server.world.borrow();
+    (0..partitions).map(|partition| world.consumer_count(topic, partition, SUBSCRIPTION)).collect()
+}
+
+/// Java `PatternTopicsConsumerImplTest` `testBinaryProtoToGetTopicsOfNamespacePersistent`,
+/// `testBinaryProtoToGetTopicsOfNamespaceNonPersistent` and `testBinaryProtoToGetTopicsOfNamespaceAll`, and
+/// `LookupServiceTest.testGetTopicsOfGetTopicsResult`: a consumer on a pattern subscribes on the topics that match, of
+/// the domains that its mode says, the persistent ones by default: on a partitioned one's partitions, as the broker
+/// lists them, without looking their count up. It gets their messages, and those of no other, also from a broker that
+/// lists every topic. Its own topic is a name that Java makes up too.
+#[test]
+fn a_consumer_on_a_pattern_gets_the_messages_of_the_topics_that_match() {
+    let by_mode = [
+        (RegexSubscriptionMode::PersistentOnly, Mode::PERSISTENT, 6, &MATCHING[..3]),
+        (RegexSubscriptionMode::NonPersistentOnly, Mode::NON_PERSISTENT, 1, &MATCHING[3..]),
+        (RegexSubscriptionMode::AllTopics, Mode::ALL, 7, &MATCHING[..]),
+    ];
+    for (evaluates, (mode, asked, consumers, topics)) in [true, false].into_iter().flat_map(|e| by_mode.map(|m| (e, m)))
+    {
+        run(async {
+            let server = WorldServer::start(world_to_match(evaluates)).await;
+            let client = local_client(&server).await;
+            let mut producers = Vec::new();
+            for (topic, _) in MATCHING {
+                producers.push(producer_on(&client, topic).await);
+            }
+            let looked_up = server.received(Type::PARTITIONED_METADATA);
+            let consumer = matching(&client, PATTERN).property("team", "audit");
+            let consumer = if mode == RegexSubscriptionMode::default() {
+                consumer
+            } else {
+                consumer.subscription_topics_mode(mode)
+            };
+            let consumer = consumer.subscribe().await.unwrap();
+            assert!(consumer.topic().starts_with("MultiTopicsConsumer-"), "{}", consumer.topic());
+            assert_eq!(
+                (server.received(Type::SUBSCRIBE), server.received(Type::PARTITIONED_METADATA)),
+                (consumers, looked_up)
+            );
+            server.with(|w| {
+                let ask = &w.received(Type::GET_TOPICS_OF_NAMESPACE)[0].getTopicsOfNamespace;
+                assert_eq!(
+                    (&*ask.namespace, ask.mode(), ask.topics_pattern.as_deref()),
+                    ("acme/sales", asked, Some(PATTERN))
+                );
+                assert_eq!((pairs(&ask.properties), &ask.topics_hash), (vec![("team", "audit")], &None));
+            });
+            for producer in &producers {
+                send_each(producer, &numbered(0..10)).await;
+            }
+            let messages = receive_messages(&consumer, 10 * topics.len()).await;
+            assert!(consumer.receive_timeout(Duration::from_millis(50)).await.unwrap().is_none());
+            for (topic, partitions) in topics {
+                let of_topic = messages.iter().filter(|message| message.topic().starts_with(topic));
+                let values = of_topic.map(|message| message.value().unwrap()).collect();
+                assert_eq!(sorted(values), numbered(0..10), "{topic}");
+                let subscribed = consumers_on(&server, topic, u64::from(*partitions).max(1));
+                assert!(subscribed.iter().all(|count| *count == 1), "{topic}: {subscribed:?}");
+            }
+            consumer.unsubscribe().await.unwrap();
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `PatternTopicsConsumerImplTest` `testAutoSubscribePatternConsumer`, `testAutoUnsubscribePatternConsumer`,
+/// `testSubscribePatterBrokerDisable` and `testPreciseRegexpSubscribeDisabledTopicWatcher`, and Go
+/// `TestRegexConsumerDiscover`: with no topic at first, the consumer finds those that come, whichever broker lists
+/// them, then a partition added to one, and leaves those that are deleted. It gets the messages of those it has.
+#[test]
+fn a_consumer_on_a_pattern_follows_the_topics_that_come_and_go() {
+    for evaluates in [true, false] {
+        run(async {
+            let mut world = world();
+            world.topic_matcher = world_to_match(evaluates).topic_matcher;
+            let server = WorldServer::start(world).await;
+            let client = local_client(&server).await;
+            let consumer = matching(&client, PATTERN).subscribe().await.unwrap();
+            assert_eq!(server.received(Type::SUBSCRIBE), 0);
+
+            let [one, two, three] = [0, 1, 2].map(|at| MATCHING[at].0);
+            server.with(|w| {
+                MATCHING[..3].iter().for_each(|(topic, partitions)| w.create_legacy_topic(topic, *partitions))
+            });
+            let all = || server.received(Type::FLOW) == 6;
+            wait_until("the consumer is on the topics", all).await;
+            for topic in [one, two, three] {
+                send_each(&producer_on(&client, topic).await, &numbered(0..10)).await;
+            }
+            assert_eq!(receive(&consumer, 30).await.len(), 30);
+
+            server.with(|w| {
+                w.update_partitions(two, 3);
+                w.delete_segment(one, 0);
+                (0..3).for_each(|partition| w.delete_segment(three, partition));
+            });
+            let added = || server.received(Type::FLOW) > 6 && consumers_on(&server, two, 3) == [1, 1, 1];
+            wait_until("the consumer is on the partition added", added).await;
+            let last = consumer.last_message_ids().await.unwrap();
+            let topics = [0, 1, 2].map(|index| format!("{two}-partition-{index}"));
+            assert!(last.iter().map(|id| id.topic().unwrap()).eq(topics.iter().map(String::as_str)), "{last:?}");
+            send_each(&producer_on(&client, two).await, &numbered(10..40)).await;
+            assert_eq!(sorted(receive(&consumer, 30).await), numbered(10..40));
+            consumer.unsubscribe().await.unwrap();
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `PatternTopicsConsumerImplAuthTest.testBinaryProtoToGetTopicsOfNamespace`: a client that may not list the
+/// namespace's topics doesn't subscribe on a pattern.
+#[test]
+fn a_subscribe_on_a_pattern_fails_when_the_broker_refuses_the_list() {
+    run(async {
+        let server = WorldServer::start(world_to_match(true)).await;
+        server.with(|w| w.fail_topic_lists.push_back(ServerError::AuthorizationError));
+        let client = local_client(&server).await;
+        let refused = matching(&client, PATTERN).subscribe().await.unwrap_err();
+        assert_eq!((refused.kind(), server.received(Type::SUBSCRIBE)), (ErrorKind::Authorization, 0));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `PatternMultiTopicsConsumerTest.testFailedSubscribe`: a topic that refuses the consumer fails the subscribe on
+/// a pattern too, which leaves no consumer on the others. A topic deleted since the list came doesn't.
+#[test]
+fn a_topic_that_refuses_the_consumer_fails_the_subscribe_on_a_pattern() {
+    run(async {
+        let server = WorldServer::start(world_to_match(true)).await;
+        let client = local_client(&server).await;
+        let [one, two, three] = [0, 1, 2].map(|at| MATCHING[at].0);
+        let held = builder_on(&client, [one], SubscriptionType::Exclusive).subscribe().await.unwrap();
+        let failover = || matching(&client, PATTERN).subscription_type(SubscriptionType::Failover);
+        let refused = failover().subscribe().await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ConsumerBusy);
+        assert!(refused.to_string().contains(one), "{refused}");
+        assert_eq!((consumers_on(&server, two, 2), consumers_on(&server, three, 3)), (vec![0; 2], vec![0; 3]));
+
+        held.close().await.unwrap();
+        server.with(|w| w.fail_subscribes_to.insert(one.into(), [ServerError::TopicNotFound].into()));
+        let consumer = failover().subscribe().await.unwrap();
+        assert_eq!((consumers_on(&server, two, 2), consumers_on(&server, three, 3)), (vec![1; 2], vec![1; 3]));
+        // It is there again the next time.
+        wait_until("the consumer is on the topic", || consumers_on(&server, one, 1) == [1]).await;
+        consumer.close().await.unwrap();
+        client.close().await.unwrap();
+    });
+}
+
+/// Go `TestMultiTopicAckIDList` and `TestRegexTopicGetLastMessageIDs`, on a pattern: acks go to the topics that their
+/// ids name, and the messages left come again to the next consumer. An id that names no topic is refused, though only
+/// one matches. Each topic has its last message id, by name.
+#[test]
+fn a_consumer_on_a_pattern_acknowledges_on_the_topics_that_its_ids_name() {
+    run(async {
+        let server = WorldServer::start(world_to_match(true)).await;
+        let client = local_client(&server).await;
+        let [one, two] = [MATCHING[0].0.to_string(), format!("{}-partition-0", MATCHING[1].0)];
+        let consumer = matching(&client, "acme/sales/pattern-topic-[12]").subscribe().await.unwrap();
+        send_each(&producer_on(&client, &one).await, &numbered(0..3)).await;
+        let sent = send_each(&producer_on(&client, &two).await, &numbered(0..2)).await;
+        let messages = receive_messages(&consumer, 5).await;
+        let received = by_topic(&messages);
+        let ((first, on_first), (second, on_second)) = (&received[one.as_str()], &received[two.as_str()]);
+        assert_eq!((first, second), (&numbered(0..3), &numbered(0..2)));
+        let last = consumer.last_message_ids().await.unwrap();
+        let last: Vec<_> = last.iter().map(|id| (id.topic().unwrap(), id.0.entry_id)).collect();
+        assert_eq!(last, [(&*one, 2), (&*two, 1), (&*format!("{}-partition-1", MATCHING[1].0), -1)]);
+        consumer.acknowledge_list(&[on_first[0].clone(), on_first[2].clone(), on_second[1].clone()]).await.unwrap();
+        consumer.close().await.unwrap();
+
+        let consumer = matching(&client, "acme/sales/pattern-topic-[12]").subscribe().await.unwrap();
+        let again = receive_messages(&consumer, 2).await;
+        let left = by_topic(&again);
+        assert_eq!((&left[one.as_str()].0, &left[two.as_str()].0), (&numbered(1..2), &numbered(0..1)));
+        consumer.close().await.unwrap();
+        let alone = matching(&client, &regex_lite::escape(&one)).subscribe().await.unwrap();
+        let refused = alone.acknowledge(&sent[0]).await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidConfiguration);
+        assert!(refused.to_string().contains("names no topic"), "{refused}");
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `TopicGCTest` `testRecreateConsumerAfterOnePartGc` and `testAppendCreateConsumerAfterOnePartGc`, on a pattern:
+/// a partitioned topic that lost a partition, as the broker deletes an inactive one, though its metadata still counts
+/// it, keeps its other partition's consumer, and a new consumer takes that one.
+#[test]
+fn a_partition_that_is_gone_keeps_no_consumer_from_the_others() {
+    run(async {
+        let server = WorldServer::start(world_to_match(true)).await;
+        let client = local_client(&server).await;
+        let two = MATCHING[1].0;
+        let consumer = matching(&client, two).subscribe().await.unwrap();
+        let producer = producer_on(&client, &format!("{two}-partition-1")).await;
+        send_each(&producer, &numbered(0..2)).await;
+        server.with(|w| w.delete_segment(two, 0));
+        for message in receive_messages(&consumer, 2).await {
+            consumer.acknowledge(message.id()).await.unwrap();
+        }
+        consumer.close().await.unwrap();
+        let consumer = matching(&client, two).subscribe().await.unwrap();
+        send_each(&producer, &numbered(2..3)).await;
+        assert_eq!(receive(&consumer, 1).await, numbered(2..3));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ConsumerBuilderImplTest.testLoadConfNotModified`: a consumer looks for the topics that match its pattern every
+/// 60 s by default, and as Java's `setPatternAutoDiscoveryPeriod` has it, every second at most. Java
+/// `PulsarClientImplTest.testConsumerIsClosed`: closing the client closes a consumer that found none.
+#[test]
+fn a_consumer_on_a_pattern_looks_for_its_topics_every_minute_by_default() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let consumer = client.new_consumer(Schema::string()).topics_pattern(PATTERN).subscription_name(SUBSCRIPTION);
+        let settings = format!("{consumer:?}");
+        assert!(settings.contains("pattern_period: 60s, pattern_mode: PersistentOnly"), "{settings}");
+        let consumer = consumer.subscribe().await.unwrap();
+        assert!(consumer.last_message_ids().await.unwrap().is_empty());
+        let often = matching(&client, PATTERN).pattern_auto_discovery_period(Duration::ZERO).subscribe().await.unwrap();
+        assert!(often.receive_timeout(Duration::from_millis(500)).await.unwrap().is_none());
+        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), 2);
+        client.close().await.unwrap();
+        assert_eq!(consumer.receive().await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+    });
+}
+
+/// Java `MultiTopicsConsumerTest.testMultipleIOThreads`: a client with several event loops subscribes on a pattern that
+/// matches a topic of 100 partitions and 100 others, in the thread-safe and the blocking API. Then Java
+/// `SchemaTest.testGetSchemaWithPatternTopic`: with a schema that reads any message, of whichever topic.
+#[test]
+fn the_other_apis_consume_from_a_pattern() {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (server, url) = rt.block_on(async {
+        let mut world = world_to_match(true);
+        world.create_legacy_topic("persistent://acme/billing/many", 100);
+        (0..100).for_each(|i| world.create_legacy_topic(&format!("persistent://acme/billing/many-{i}"), 0));
+        let server = WorldServer::start(world).await;
+        let url = server.url();
+        (server, url)
+    });
+    let topics = ["persistent://acme/billing/many-partition-99", "persistent://acme/billing/many-99"];
+    on_another_thread(&rt, || {
+        let client = blocking::PulsarClient::builder().service_url(url.clone()).io_threads(4).build().unwrap();
+        let consumer = client.new_consumer(Schema::string()).topics_pattern("acme/billing/many.*");
+        let consumer = consumer.subscription_name(SUBSCRIPTION).subscribe().unwrap();
+        assert_eq!(consumer.last_message_ids().unwrap().len(), 200);
+        for topic in topics {
+            let producer = client.new_producer(Schema::string()).topic(topic).create().unwrap();
+            producer.send("blocking".into()).unwrap();
+            let message = consumer.receive_timeout(Duration::from_secs(10)).unwrap().expect("a message");
+            assert_eq!(message.topic(), topic);
+        }
+        client.close().unwrap();
+        futures_executor::block_on(async {
+            let client = PulsarClient::builder().service_url(url).io_threads(4).build().await.unwrap();
+            let consumer = client.new_consumer(Schema::auto_consume()).topics_pattern("acme/billing/many.*");
+            let consumer = consumer.subscription_name("any-schema").subscribe().await.unwrap();
+            assert_eq!(consumer.last_message_ids().await.unwrap().len(), 200);
+            for topic in topics {
+                let producer = client.new_producer(Schema::string()).topic(topic).create().await.unwrap();
+                producer.send("async".into()).await.unwrap();
+                let message = consumer.receive_timeout(Duration::from_secs(10)).await.unwrap().expect("a message");
+                assert_eq!(message.topic(), topic);
+                assert_eq!(message.value().unwrap().into_value(), GenericValue::String("async".into()));
+            }
+            client.close().await.unwrap();
+        });
+    });
+    drop(server);
 }

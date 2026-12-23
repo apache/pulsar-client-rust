@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 //! The classic consumer's state machine, driven by hand: what it adds to the segment consumers it runs, which
-//! `consumer.rs` tests, on a topic that isn't partitioned, on one that is, then on several topics. Its task runs it
-//! against a simulated broker in `apache-pulsar-core`'s tests.
+//! `consumer.rs` tests, on a topic that isn't partitioned, on one that is, on several topics, then on those that match
+//! a pattern. Its task runs it against a simulated broker in `apache-pulsar-core`'s tests.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning};
+use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning, Pattern};
 use apache_pulsar_protocol::consumer::{
     ConsumerOptions, LastMessageIdsError, NotOwned, SeekError, SeekTo, UnsubscribeError,
 };
@@ -30,8 +30,10 @@ use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
+use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::SubType;
 use apache_pulsar_protocol::proto::{BaseCommand, CommandMessage, MessageIdData, MessageMetadata, ServerError};
+use apache_pulsar_protocol::topic_list::{ListTopics, TopicList, topics_hash};
 use buffa::{EnumValue, Message};
 use bytes::Bytes;
 
@@ -951,15 +953,15 @@ fn subscribes_on_the_partitions_added_since() {
 }
 
 /// Java `MultiTopicsConsumerImpl`'s partition updates: a partition added later whose subscribe fails for good gets no
-/// consumer, and the consumer goes on with the others.
+/// consumer, which is for the log, and the consumer goes on with the others.
 #[test]
 fn a_partition_added_later_that_fails_gets_no_consumer() {
     let mut t = Parts::new(options(), 1, Some(MINUTE)).subscribe();
     t.look_up(Some(3));
     t.actions();
-    let refused = RegisterError::Server { error: ServerError::AuthorizationError, message: "no".into() };
-    t.consumer.on_subscribe_failed(1, 1, refused, t.now);
-    assert_eq!(t.actions(), []);
+    let (no, told) = refused(&partition(1), ServerError::AuthorizationError);
+    t.consumer.on_subscribe_failed(1, 1, no, t.now);
+    assert_eq!(t.actions(), [Action::Refused(told)]);
     t.consumer.on_subscribed(2, 1, 7);
     assert_eq!(flows(&t.actions()), [(2, 4)]);
     assert!(!t.consumer.is_closed());
@@ -1276,4 +1278,369 @@ fn a_consumer_whose_only_topic_is_left_without_partitions_closes() {
     assert_eq!(t.actions(), [Action::CloseConsumer { segment: 1, generation: 1 }]);
     t.consumer.on_closed(1, 1, t.now);
     assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], None));
+}
+
+// The topics that match a pattern.
+
+const REFUNDS: &str = "persistent://acme/sales/refunds";
+
+/// What asks for the topics of `acme/sales` whose names start with an o or an r, with the hash of those had.
+fn listing(hash: Option<String>) -> ListTopics {
+    let (namespace, pattern) = ("acme/sales".into(), "acme/sales/[or].*".into());
+    ListTopics { namespace, mode: Mode::PERSISTENT, pattern, hash, properties: Vec::new() }
+}
+
+/// The `topics` that a broker found to match.
+fn listed(topics: &[&str]) -> TopicList {
+    TopicList { topics: topics.iter().map(|topic| topic.to_string()).collect(), filtered: true, changed: true }
+}
+
+/// The first subscribe on `topic`, the segment's.
+fn connect(segment: u64, topic: &str) -> Action {
+    Action::Connect { segment, generation: 1, topic: topic.into() }
+}
+
+/// The topic is gone, as the broker says to a subscribe.
+fn gone() -> RegisterError {
+    RegisterError::Server { error: ServerError::TopicNotFound, message: "no such topic".into() }
+}
+
+impl Parts {
+    /// On the topics that match the pattern of [`listing`], `topics` at first, which it asks for every minute. The
+    /// partitions of a topic hold 50 messages in all, at most.
+    fn matching(options: ConsumerOptions, topics: &[&str]) -> Self {
+        let matches = |topic: &str| ["orders", "re"].iter().any(|name| topic.contains(&format!("acme/sales/{name}")));
+        let pattern = Pattern { listing: listing(None), matches: Box::new(matches), period: MINUTE };
+        let now = Instant::now();
+        Self { consumer: ClassicConsumer::with_pattern(options, pattern, listed(topics), 50, now), now }
+    }
+
+    /// A minute later, it asks for the topics, with the hash of those that it has, `had`.
+    fn asks_for_topics(&mut self, had: &[&str]) {
+        self.advance(MINUTE);
+        let hash = topics_hash(had.iter().copied());
+        assert_eq!(self.actions(), [Action::ListTopics(listing(Some(hash)))]);
+    }
+
+    /// A minute later, it asks for the topics, having `had`, and a broker lists `topics`.
+    fn list(&mut self, had: &[&str], topics: &[&str]) {
+        self.asks_for_topics(had);
+        self.consumer.on_topics(Some(listed(topics)), self.now);
+    }
+}
+
+/// Java `PatternTopicsConsumerImplTest.testBinaryProtoToGetTopicsOfNamespacePersistent`, the consumer's part: it
+/// subscribes on the topics listed, a partitioned one as its partitions, by name and by index, and asks for messages
+/// once it has subscribed on them all. Each partition holds its share over those listed, then and later. No subscribe
+/// creates a topic. An id must name its topic, though there may be one.
+#[test]
+fn subscribes_on_the_topics_that_match() {
+    let options = ConsumerOptions { sub_type: SubType::Failover, receiver_queue_size: 30, ..options() };
+    let (two, ten) = (partition(2), partition(10));
+    let mut t = Parts::matching(options, &[RETURNS, &ten, &two]);
+    assert!(format!("{:?}", t.consumer).contains("acme/sales/[or].*"));
+    assert_eq!(t.actions(), [connect(0, &two), connect(1, &ten), connect(2, RETURNS)]);
+    assert_eq!(t.consumer.subscribe_command(0, 7).unwrap().subscribe.force_topic_creation, Some(false));
+    t.consumer.on_active_consumer_change(1, 1, true);
+    assert_eq!(t.actions(), [Action::ActiveConsumerChange { topic: ten.clone(), partition: 10, active: true }]);
+    t.consumer.on_subscribed(2, 1, 7);
+    t.consumer.on_subscribed(0, 1, 7);
+    assert_eq!(t.actions(), []);
+    t.consumer.on_subscribed(1, 1, 7);
+    let actions = t.actions();
+    assert_eq!(actions[0], Action::Subscribed(Ok(())));
+    assert_eq!(flows(&actions), [(0, 25), (1, 25), (2, 30)]);
+    let others = [partition(0), partition(1), partition(3)];
+    t.list(&[&two, &ten, RETURNS], &[&others[0], &others[1], &two, &others[2], &ten, RETURNS]);
+    assert_eq!(t.actions(), [connect(3, &others[0]), connect(4, &others[1]), connect(5, &others[2])]);
+    for segment in 3..6 {
+        t.consumer.on_subscribed(segment, 1, 7);
+    }
+    assert_eq!(flows(&t.actions()), [(3, 10), (4, 10), (5, 10)]);
+    t.list(&[&others[0], &others[1], &two, &others[2], &ten, RETURNS], &[RETURNS]);
+    for segment in [0, 1, 3, 4, 5] {
+        t.consumer.on_closed(segment, 1, t.now);
+    }
+    t.actions();
+    assert_eq!(t.consumer.acknowledge(None, &id(0), t.now), Err(NotOwned::Unnamed));
+    t.consumer.acknowledge(Some(RETURNS), &id(0), t.now).unwrap();
+    assert_eq!(acks(&t.actions()), [(2, vec![0])]);
+}
+
+/// Java `PatternMultiTopicsConsumerImplTest` `testChangedUnfilteredResponse`, `testChangedFilteredResponse`,
+/// `testUnchangedResponse` and `testPatternSubscribeWithoutWatcher`: it filters a list that the broker didn't, takes
+/// one that it did as it is, and none that didn't change. With no topic at first, the subscribe completes at once.
+#[test]
+fn takes_the_topics_of_each_list_that_match() {
+    let mut t = Parts::matching(options(), &[]);
+    assert_eq!(t.actions(), [Action::Subscribed(Ok(()))]);
+    t.asks_for_topics(&[]);
+    let unfiltered = |topics| TopicList { filtered: false, ..listed(topics) };
+    t.consumer.on_topics(Some(unfiltered(&[RETURNS, "persistent://acme/sales/invoices", TOPIC])), t.now);
+    assert_eq!(t.actions(), [connect(0, TOPIC), connect(1, RETURNS)]);
+    // The broker's reading of the pattern goes.
+    const OTHER: &str = "persistent://acme/sales/others";
+    t.list(&[TOPIC, RETURNS], &[TOPIC, OTHER, RETURNS]);
+    assert_eq!(t.actions(), [connect(2, OTHER)]);
+    t.asks_for_topics(&[TOPIC, OTHER, RETURNS]);
+    t.consumer.on_topics(Some(TopicList { changed: false, ..listed(&[]) }), t.now);
+    assert_eq!(t.actions(), []);
+    t.asks_for_topics(&[TOPIC, OTHER, RETURNS]);
+}
+
+/// No Java or Go test: a topic deleted since the list came is left out of the first subscribe, where Java's subscribe
+/// fails. Those that are left ask for their messages. The next list that has it finds it again.
+#[test]
+fn a_topic_gone_since_the_list_fails_nothing() {
+    let mut t = Parts::matching(options(), &[TOPIC, RETURNS]);
+    t.actions();
+    t.consumer.on_subscribed(1, 1, 7);
+    assert_eq!(t.actions(), []);
+    t.consumer.on_subscribe_failed(0, 1, gone(), t.now);
+    let actions = t.actions();
+    assert_eq!(actions[0], Action::Subscribed(Ok(())));
+    assert_eq!(flows(&actions), [(1, 4)]);
+    t.list(&[RETURNS], &[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(2, TOPIC)]);
+    // Later too.
+    t.consumer.on_subscribe_failed(2, 1, gone(), t.now);
+    assert_eq!(t.actions(), []);
+    t.list(&[RETURNS], &[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(3, TOPIC)]);
+    // It can be the only one.
+    let mut t = Parts::matching(options(), &[TOPIC]);
+    t.actions();
+    t.consumer.on_subscribe_failed(0, 1, gone(), t.now);
+    assert_eq!((t.actions(), t.consumer.is_closed()), (vec![Action::Subscribed(Ok(()))], false));
+}
+
+/// Java `PatternMultiTopicsConsumerTest.testFailedSubscribe` and `PatternConsumerUpdateQueueTest.testFailedSubscribe`:
+/// any other refusal fails the first subscribe, as on a list of topics, and closes the consumers of the others. It asks
+/// for no topics after that.
+#[test]
+fn a_refusal_fails_the_first_subscribe_on_a_pattern() {
+    let mut t = Parts::matching(options(), &[TOPIC, RETURNS]);
+    t.actions();
+    let (no, told) = refused(TOPIC, ServerError::ConsumerBusy);
+    t.consumer.on_subscribe_failed(0, 1, no, t.now);
+    t.consumer.on_subscribed(1, 1, 7);
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 1, generation: 1 }]);
+    t.consumer.on_closed(1, 1, t.now);
+    assert_eq!(t.actions(), [Action::Subscribed(Err(told)), Action::Closed]);
+    t.advance(2 * MINUTE);
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], None));
+}
+
+/// Master's Java `PatternMultiTopicsConsumerImplTest`, `testFailedChildIsRemovedAndFullRecheckCreatesReadyReplacement`,
+/// `testPartialPartitionLookupReconcilesCountAcrossRechecks`,
+/// `testPartitionSubscribeFailureDoesNotRollBackHealthySiblingCount`,
+/// `testFailedPartitionExpansionPreservesHealthyAndReconnectingChildren` and
+/// `testAllFailedPartitionsRemoveEmptyBaseEntry`: a topic or a partition found later that refuses the consumer is left
+/// out, which is for the log, and every list that has it tries it again. The others go on, one that subscribes again
+/// included.
+#[test]
+fn a_topic_found_later_that_refuses_the_consumer_is_tried_again() {
+    let (one, two) = (partition(0), partition(1));
+    let mut t = Parts::matching(options(), &[RETURNS]).subscribe();
+    t.list(&[RETURNS], &[&one, &two, RETURNS]);
+    assert_eq!(t.actions(), [connect(1, &one), connect(2, &two)]);
+    for (segment, topic) in [(1, &one), (2, &two)] {
+        let (no, told) = refused(topic, ServerError::AuthorizationError);
+        t.consumer.on_subscribe_failed(segment, 1, no, t.now);
+        assert_eq!(t.actions(), [Action::Refused(told)]);
+    }
+    t.list(&[RETURNS], &[&one, &two, RETURNS]);
+    assert_eq!(t.actions(), [connect(3, &one), connect(4, &two)]);
+    t.consumer.on_subscribed(3, 1, 7);
+    assert_eq!(t.actions(), []);
+    let (no, told) = refused(&two, ServerError::AuthorizationError);
+    t.consumer.on_subscribe_failed(4, 1, no, t.now);
+    let actions = t.actions();
+    assert_eq!((&actions[0], flows(&actions)), (&Action::Refused(told), vec![(3, 4)]));
+    t.asks_for_topics(&[&one, RETURNS]);
+    t.consumer.on_disconnected(3, 1, t.now);
+    t.consumer.on_topics(Some(listed(&[&one, &two, RETURNS])), t.now);
+    assert_eq!(t.actions(), [connect(5, &two)]);
+    t.consumer.on_subscribed(5, 1, 7);
+    assert_eq!(flows(&t.actions()), [(5, 4)]);
+}
+
+/// Java `PatternMultiTopicsConsumerImplTest.testOnTopicsRemovedCleansUnackedMessagesForRemovedPartitionedTopic`, and
+/// `PatternTopicsConsumerImplTest` `testAutoUnsubscribePatternConsumer` and `testTopicDeletion`, the consumer's part:
+/// the topics that are no longer listed have their consumers closed. The messages they had in go, and those taken leave
+/// the ack timeout, unlike those of the topics that stay. A call for the last message ids that waits on one fails. With
+/// none left, the consumer waits for another.
+#[test]
+fn closes_the_consumers_of_the_topics_that_are_gone() {
+    let options = ConsumerOptions {
+        sub_type: SubType::Shared,
+        ack_timeout: Duration::from_secs(1),
+        ack_timeout_tick: Duration::from_millis(100),
+        ..options()
+    };
+    let (one, two) = (partition(0), partition(1));
+    let mut t = Parts::matching(options, &[&one, &two, RETURNS]).subscribe();
+    t.asks_for_topics(&[&one, &two, RETURNS]);
+    t.deliver(0, 1, 0);
+    t.deliver(2, 1, 0);
+    assert_eq!(t.take_named(), [(one.clone(), 0), (RETURNS.into(), 0)]);
+    t.deliver(1, 1, 1);
+    assert_eq!(t.consumer.last_message_ids(t.now), Ok(0));
+    t.actions();
+    t.consumer.on_topics(Some(listed(&[RETURNS])), t.now);
+    let closes = [0, 1].map(|segment| Action::CloseConsumer { segment, generation: 1 });
+    assert_eq!((t.actions(), t.take_named()), (closes.to_vec(), vec![]));
+    let late = t.consumer.acknowledge(Some(&one), &id_of(0, 0), t.now);
+    assert_eq!(late, Err(NotOwned::Topic(one)));
+    t.consumer.on_closed(0, 1, t.now);
+    t.consumer.on_closed(1, 1, t.now);
+    assert_eq!(t.actions(), [Action::LastMessageIds { call: 0, ids: Err(LastMessageIdsError::Closed) }]);
+    let mut redelivered = Vec::new();
+    for _ in 0..12 {
+        t.advance(Duration::from_millis(100));
+        redelivered.extend(sent_on(&t.actions(), Type::REDELIVER_UNACKNOWLEDGED_MESSAGES));
+    }
+    assert_eq!(redelivered, [2]);
+    t.list(&[RETURNS], &[]);
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 2, generation: 1 }]);
+    t.consumer.on_closed(2, 1, t.now);
+    assert_eq!((t.actions(), t.consumer.is_closed()), (vec![], false));
+    t.list(&[], &[RETURNS]);
+    assert_eq!(t.actions(), [connect(3, RETURNS)]);
+}
+
+/// No Java or Go test: a consumer whose topic is deleted closes, as on a list of topics, and the consumer on the
+/// pattern goes on, even without any. A topic created again under the name is found as another one is.
+#[test]
+fn a_deleted_topic_is_found_again_once_it_is_back() {
+    let mut t = Parts::matching(options(), &[TOPIC]).subscribe();
+    t.consumer.on_disconnected(0, 1, t.now);
+    t.advance(Duration::from_millis(200));
+    assert_eq!(t.actions(), [Action::Connect { segment: 0, generation: 2, topic: TOPIC.into() }]);
+    t.consumer.on_subscribe_failed(0, 2, gone(), t.now);
+    assert_eq!((t.actions(), t.consumer.is_closed()), (vec![], false));
+    t.list(&[], &[TOPIC]);
+    assert_eq!(t.actions(), [connect(1, TOPIC)]);
+}
+
+/// No Java or Go test: the partitions of a topic found later wait for each other before they ask for messages, not for
+/// the other topics found with it, nor for one that goes meanwhile, which closes unused once it has subscribed.
+#[test]
+fn the_topics_found_later_ask_for_messages_each_once_its_partitions_have_subscribed() {
+    let (one, two) = (partition(0), partition(1));
+    let mut t = Parts::matching(options(), &[]);
+    t.actions();
+    t.list(&[], &[&one, &two, RETURNS]);
+    assert_eq!(t.actions(), [connect(0, &one), connect(1, &two), connect(2, RETURNS)]);
+    t.consumer.on_subscribed(2, 1, 7);
+    assert_eq!(flows(&t.actions()), [(2, 4)]);
+    t.consumer.on_subscribed(0, 1, 7);
+    assert_eq!(t.actions(), []);
+    t.list(&[&one, &two, RETURNS], &[&one, RETURNS]);
+    assert_eq!(flows(&t.actions()), [(0, 4)]);
+    t.consumer.on_subscribed(1, 1, 7);
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 1, generation: 1 }]);
+}
+
+/// Java `PatternConsumerUpdateQueueTest`, `testRecheckTask`, `testDelayedRecheckTask` and `testErrorTask`, and master's
+/// `PatternMultiTopicsConsumerImplTest.testPartitionLookupFailureRollsBackCountBeforeRecheckRetries`: every period, it
+/// asks for the topics, once subscribed, and not again before it has an answer. After one that failed, the next period
+/// asks again.
+#[test]
+fn asks_for_the_topics_once_at_a_time() {
+    let mut t = Parts::matching(options(), &[TOPIC]);
+    t.actions();
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), []);
+    t.consumer.on_subscribed(0, 1, 7);
+    t.actions();
+    t.asks_for_topics(&[TOPIC]);
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), []);
+    t.consumer.on_topics(None, t.now);
+    assert_eq!(t.actions(), []);
+    t.list(&[TOPIC], &[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+}
+
+/// Master's Java `PatternConsumerUpdateQueueTest.testFailedAddWithQueuedRecheckAfterClose` and
+/// `PatternMultiTopicsConsumerImplTest.testLateFailedChildCallbackAfterCloseDoesNotScheduleCleanup`: once closed, it
+/// takes neither the topics that it asked for before nor how a subscribe went, and asks for none.
+#[test]
+fn a_closed_consumer_takes_no_topics() {
+    let mut t = Parts::matching(options(), &[TOPIC]).subscribe();
+    t.list(&[TOPIC], &[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.asks_for_topics(&[TOPIC, RETURNS]);
+    t.consumer.close();
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 0, generation: 1 }]);
+    t.consumer.on_topics(Some(listed(&[TOPIC, REFUNDS, RETURNS])), t.now);
+    t.consumer.on_subscribe_failed(1, 1, refused(RETURNS, ServerError::AuthorizationError).0, t.now);
+    assert_eq!(t.actions(), []);
+    t.consumer.on_closed(0, 1, t.now);
+    assert_eq!(t.actions(), [Action::Closed]);
+    t.advance(2 * MINUTE);
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], None));
+}
+
+/// Java `PulsarClientImplTest.testConsumerIsClosed`, the consumer's part, and what Java's does with no topic: a seek by
+/// time, a call for the last message ids and an unsubscribe have nothing to wait for, nor does its close, which is told
+/// once.
+#[test]
+fn with_no_topic_there_is_nothing_to_wait_for() {
+    let mut t = Parts::matching(options(), &[]);
+    t.actions();
+    assert_eq!(t.consumer.seek(None, SeekTo::PublishTime(5), t.now), Ok(()));
+    assert_eq!(t.consumer.last_message_ids(t.now), Ok(0));
+    let ids = Action::LastMessageIds { call: 0, ids: Ok(Vec::new()) };
+    assert_eq!(t.actions(), [Action::Sought(Ok(())), ids]);
+    assert_eq!(t.consumer.seek(None, SeekTo::PublishTime(5), t.now), Ok(()));
+    t.actions();
+    assert_eq!(t.consumer.unsubscribe(), Ok(()));
+    assert_eq!(t.actions(), [Action::Unsubscribed(Ok(())), Action::Closed]);
+    assert_eq!(t.consumer.unsubscribe(), Err(UnsubscribeError::Closed));
+    let mut t = Parts::matching(options(), &[]);
+    t.actions();
+    t.consumer.close();
+    t.consumer.close();
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![Action::Closed], None));
+}
+
+/// Java `MultiTopicsConsumerImpl.unsubscribeAsync`, on a pattern: the topics that come during an unsubscribe aren't the
+/// consumer's. If the broker refuses it on one, the consumer goes on with that one, and doesn't subscribe again on the
+/// others while they are there: their subscriptions would come back.
+#[test]
+fn an_unsubscribe_leaves_the_topics_that_it_was_removed_from() {
+    let mut t = Parts::matching(options(), &[TOPIC, RETURNS]).subscribe();
+    t.asks_for_topics(&[TOPIC, RETURNS]);
+    assert_eq!(t.consumer.unsubscribe(), Ok(()));
+    assert_eq!(asked(&t.actions(), |ask| *ask == Ask::Unsubscribe), [0, 1]);
+    t.consumer.on_topics(Some(listed(&[TOPIC, REFUNDS])), t.now);
+    assert_eq!(t.actions(), []);
+    t.consumer.on_answer(0, 1, Answer::Unsubscribed(Ok(())), t.now);
+    let (no, _) = refused(RETURNS, ServerError::MetadataError);
+    t.consumer.on_answer(1, 1, Answer::Unsubscribed(Err(no.clone())), t.now);
+    assert_eq!(t.actions(), [Action::Unsubscribed(Err(UnsubscribeError::Failed(no)))]);
+    t.list(&[TOPIC, RETURNS], &[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), []);
+    // Deleted, then created again, it is another topic.
+    t.list(&[TOPIC, RETURNS], &[RETURNS]);
+    t.list(&[RETURNS], &[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(2, TOPIC)]);
+}
+
+/// No Java or Go test: an unsubscribe ends even if a topic is gone before its answer comes.
+#[test]
+fn an_unsubscribe_ends_though_a_topic_goes_meanwhile() {
+    let mut t = Parts::matching(options(), &[TOPIC, RETURNS]).subscribe();
+    t.consumer.unsubscribe().unwrap();
+    t.consumer.on_disconnected(0, 1, t.now);
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    t.consumer.on_subscribe_failed(0, 2, gone(), t.now);
+    t.consumer.on_answer(1, 1, Answer::Unsubscribed(Ok(())), t.now);
+    assert_eq!(t.actions(), []);
+    let lost = RegisterError::Unavailable("connection closed".into());
+    t.consumer.on_answer(0, 1, Answer::Unsubscribed(Err(lost.clone())), t.now);
+    assert_eq!(t.actions(), [Action::Unsubscribed(Err(UnsubscribeError::Failed(lost)))]);
 }

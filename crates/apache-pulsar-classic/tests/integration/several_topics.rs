@@ -46,14 +46,14 @@ pub(super) const TESTS: &[Test] = &[
 ];
 
 /// A namespace of its own, beside `public/default`.
-fn namespace(env: &Env, name: &str) -> String {
+pub(super) fn namespace(env: &Env, name: &str) -> String {
     let namespace = format!("public/{}", unique(name));
     env.admin(&["namespaces", "create", &namespace]);
     namespace
 }
 
 /// The messages' values, by topic, each topic's in the order that they came.
-fn by_topic(messages: &[Message<String>]) -> BTreeMap<String, Vec<String>> {
+pub(super) fn by_topic(messages: &[Message<String>]) -> BTreeMap<String, Vec<String>> {
     let mut by_topic: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for message in messages {
         by_topic.entry(message.topic().to_string()).or_default().push(message.value().unwrap());

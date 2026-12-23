@@ -42,6 +42,7 @@ pub mod producer;
 pub mod queue_consumer;
 pub mod segment_producer;
 pub mod stream_consumer;
+pub mod topic_list;
 
 /// Generated from the vendored `PulsarApi.proto` by `cargo run -p xtask -- codegen`.
 ///

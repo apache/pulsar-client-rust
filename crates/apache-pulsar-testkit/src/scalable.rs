@@ -62,14 +62,17 @@ use apache_pulsar_protocol::hash::KeyHash;
 use apache_pulsar_protocol::layout::Layout;
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_ack::AckType;
+use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::schema::Type as SchemaKind;
 use apache_pulsar_protocol::proto::{
     BaseCommand, CommandCloseConsumer, CommandCloseProducer, CommandGetLastMessageIdResponse, CommandGetSchemaResponse,
-    CommandMessage, CommandProducerSuccess, CommandReachedEndOfTopic, CommandScalableTopicUpdate, CommandSendError,
-    CommandSendReceipt, CompressionType, FeatureFlags, MessageIdData, MessageMetadata, ProducerAccessMode,
-    ScalableTopicDAG, Schema, SegmentInfoProto, SegmentState, ServerError, SingleMessageMetadata,
+    CommandGetTopicsOfNamespaceResponse, CommandMessage, CommandProducerSuccess, CommandReachedEndOfTopic,
+    CommandScalableTopicUpdate, CommandSendError, CommandSendReceipt, CompressionType, FeatureFlags, MessageIdData,
+    MessageMetadata, ProducerAccessMode, ScalableTopicDAG, Schema, SegmentInfoProto, SegmentState, ServerError,
+    SingleMessageMetadata,
 };
+use apache_pulsar_protocol::topic_list::topics_hash;
 use buffa::{EnumValue, Message};
 use bytes::{Buf, Bytes, BytesMut};
 
@@ -264,6 +267,14 @@ pub struct World {
     pub silent_lookups: bool,
     /// Errors to answer the next `CommandPartitionedTopicMetadata` with, one each.
     pub fail_partition_lookups: VecDeque<ServerError>,
+    /// Tells whether a pattern, the first argument, matches a topic's full name, for a broker that evaluates the
+    /// patterns of `CommandGetTopicsOfNamespace`. Without it, the broker lists every topic, as one does that is set not
+    /// to, or for a pattern longer than it takes.
+    pub topic_matcher: Option<fn(&str, &str) -> bool>,
+    /// While set, `CommandGetTopicsOfNamespace` gets no answer.
+    pub silent_topic_lists: bool,
+    /// Errors to answer the next `CommandGetTopicsOfNamespace` with, one each.
+    pub fail_topic_lists: VecDeque<ServerError>,
     /// Every command received, per connection.
     pub log: Vec<(ConnId, BaseCommand)>,
     /// The topics' controllers.
@@ -311,6 +322,9 @@ impl Default for World {
             fail_schemas: VecDeque::new(),
             silent_lookups: false,
             fail_partition_lookups: VecDeque::new(),
+            topic_matcher: None,
+            silent_topic_lists: false,
+            fail_topic_lists: VecDeque::new(),
             log: Vec::new(),
             topics: BTreeMap::new(),
             conns: BTreeMap::new(),
@@ -931,8 +945,51 @@ impl World {
             Type::GET_LAST_MESSAGE_ID => self.last_message_id(conn, &command),
             Type::GET_SCHEMA if self.hold_schemas => self.held_schemas.push((conn, command)),
             Type::GET_SCHEMA => self.get_schema(conn, &command),
+            Type::GET_TOPICS_OF_NAMESPACE if self.silent_topic_lists => {}
+            Type::GET_TOPICS_OF_NAMESPACE => self.topic_list(conn, &command),
             _ => {}
         }
+    }
+
+    /// Answers a `CommandGetTopicsOfNamespace` as the broker does, with the regular topics that the mode asks for, a
+    /// partitioned one as its partitions, unless the list has the hash given: every persistent topic, and the
+    /// non-persistent ones in use, with a producer or a subscription.
+    fn topic_list(&mut self, conn: ConnId, command: &BaseCommand) {
+        let get = &command.getTopicsOfNamespace;
+        if let Some(error) = self.fail_topic_lists.pop_front() {
+            let error = reply::error(get.request_id, error, &format!("no list of topics: {error:?}"));
+            return self.push(conn, error);
+        }
+        let filter = self.topic_matcher.zip(get.topics_pattern.as_deref());
+        let segments =
+            self.topics.values().flat_map(|topic| topic.segments.values()).filter(|segment| !segment.deleted);
+        let listed = segments.filter(|segment| {
+            let Some((domain, name)) = segment.name.split_once("://") else { return false };
+            let in_use = !segment.producers.is_empty() || !segment.subscriptions.is_empty();
+            let asked = (domain == "persistent" && get.mode() != Mode::NON_PERSISTENT)
+                || (domain == "non-persistent" && get.mode() != Mode::PERSISTENT && in_use);
+            let namespace = name.rsplit_once('/').map(|(namespace, _)| namespace);
+            asked
+                && namespace == Some(get.namespace.as_str())
+                && filter.is_none_or(|(matches, pattern)| matches(pattern, &segment.name))
+        });
+        let topics: Vec<String> = listed.map(|segment| segment.name.clone()).collect();
+        let hash = topics_hash(topics.iter().map(String::as_str));
+        let changed = get.topics_hash.as_ref() != Some(&hash);
+        let response = CommandGetTopicsOfNamespaceResponse {
+            request_id: get.request_id,
+            topics: if changed { topics } else { Vec::new() },
+            filtered: Some(filter.is_some()),
+            topics_hash: Some(hash),
+            changed: Some(changed),
+            ..Default::default()
+        };
+        let response = BaseCommand {
+            r#type: Type::GET_TOPICS_OF_NAMESPACE_RESPONSE.into(),
+            getTopicsOfNamespaceResponse: response.into(),
+            ..Default::default()
+        };
+        self.push(conn, response);
     }
 
     /// Answers a `CommandGetSchema` on a segment as the broker does: with its topic's schema of the version asked,

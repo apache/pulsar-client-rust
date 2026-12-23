@@ -38,9 +38,10 @@ use apache_pulsar_protocol::connection::RequestError;
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::lookup::{BrokerAddress, HostPort, Lookup, LookupStep, ServiceUrl};
 use apache_pulsar_protocol::proto::{
-    self, BaseCommand, CommandGetSchema, CommandPartitionedTopicMetadata, ServerError,
-    base_command::Type as CommandType, command_partitioned_topic_metadata_response::LookupType,
+    self, BaseCommand, CommandGetSchema, CommandGetTopicsOfNamespace, CommandPartitionedTopicMetadata, KeyValue,
+    ServerError, base_command::Type as CommandType, command_partitioned_topic_metadata_response::LookupType,
 };
+use apache_pulsar_protocol::topic_list::{ListTopics, TopicList};
 use buffa::{EnumValue, MessageView};
 
 use crate::config::ClientConfig;
@@ -158,6 +159,17 @@ impl LocalClient {
             let asked = topic.to_string();
             let frame = connection.request(move |request_id| partitions_command(asked, create, request_id)).await?;
             partitions_response(topic, &frame)
+        })
+        .await
+    }
+
+    /// The topics that `listing` asks for, from a broker of the service URL. Retries connection failures as a lookup
+    /// does. The non-persistent topics are those that this broker has: another may have others.
+    pub async fn topics(&self, listing: &ListTopics) -> Result<TopicList> {
+        self.on_service(&format!("the topics of {}", listing.namespace), |host| async move {
+            let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
+            let listing = listing.clone();
+            topics_response(&connection.request(move |request_id| topics_command(listing, request_id)).await?)
         })
         .await
     }
@@ -305,15 +317,6 @@ fn schema_response(frame: &Frame) -> Result<Option<proto::Schema>> {
     }
 }
 
-/// The partitioned topic that `topic` is a partition of, by its name, as Java's `TopicName` tells: `x` for
-/// `x-partition-3`, `None` for `x` or `x-partition-03`.
-pub fn partitioned_topic(topic: &str) -> Option<&str> {
-    let (partitioned, index) = topic.rsplit_once("-partition-")?;
-    let is_index =
-        index == "0" || index.starts_with(|first| matches!(first, '1'..='9')) && index.parse::<u32>().is_ok();
-    is_index.then_some(partitioned)
-}
-
 /// Asks for the partitioned metadata of `topic`, letting the broker create the topic or not.
 fn partitions_command(topic: String, create: bool, request_id: u64) -> BaseCommand {
     let ask = CommandPartitionedTopicMetadata {
@@ -350,10 +353,45 @@ fn partitions_response(topic: &str, frame: &Frame) -> Result<u32> {
     }
 }
 
+/// Asks for the topics of a namespace.
+fn topics_command(listing: ListTopics, request_id: u64) -> BaseCommand {
+    let property = |(key, value)| KeyValue { key, value, ..Default::default() };
+    let ask = CommandGetTopicsOfNamespace {
+        request_id,
+        namespace: listing.namespace,
+        mode: Some(listing.mode),
+        topics_pattern: Some(listing.pattern),
+        topics_hash: listing.hash,
+        properties: listing.properties.into_iter().map(property).collect(),
+        ..Default::default()
+    };
+    BaseCommand {
+        r#type: CommandType::GET_TOPICS_OF_NAMESPACE.into(),
+        getTopicsOfNamespace: ask.into(),
+        ..Default::default()
+    }
+}
+
+/// The topics in a `CommandGetTopicsOfNamespaceResponse`. A broker that doesn't say has filtered none, and has a list
+/// that changed.
+fn topics_response(frame: &Frame) -> Result<TopicList> {
+    let command = frame.command_view().ok().and_then(|view| view.to_owned_message().ok()).unwrap_or_default();
+    let Some(response) = command.getTopicsOfNamespaceResponse.as_option() else {
+        return Err(Error::new(ErrorKind::Other, "the broker's answer has no topics"));
+    };
+    Ok(TopicList {
+        topics: response.topics.clone(),
+        filtered: response.filtered.unwrap_or(false),
+        changed: response.changed.unwrap_or(true),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use apache_pulsar_protocol::frame::{FrameDecoder, encode_command};
-    use apache_pulsar_protocol::proto::{CommandGetSchemaResponse, CommandPartitionedTopicMetadataResponse};
+    use apache_pulsar_protocol::proto::{
+        CommandGetSchemaResponse, CommandGetTopicsOfNamespaceResponse, CommandPartitionedTopicMetadataResponse,
+    };
     use bytes::BytesMut;
 
     use super::*;
@@ -391,24 +429,6 @@ mod tests {
         assert_eq!(schema_response(&success).unwrap_err().kind(), ErrorKind::Other);
     }
 
-    /// As Java's `TopicNameTest` has `TopicName.getPartitionIndex` read an index.
-    #[test]
-    fn a_partitions_name_tells_its_partitioned_topic() {
-        for (topic, partitioned) in [
-            ("persistent://acme/sales/orders-partition-0", Some("persistent://acme/sales/orders")),
-            ("persistent://acme/sales/orders-partition-10", Some("persistent://acme/sales/orders")),
-            ("orders-partition-1-partition-2", Some("orders-partition-1")),
-            ("persistent://acme/sales/orders", None),
-            ("orders-partition-", None),
-            ("orders-partition-01", None),
-            ("orders-partition--1", None),
-            ("orders-partition-+1", None),
-            ("orders-partition-1a", None),
-        ] {
-            assert_eq!(partitioned_topic(topic), partitioned, "{topic}");
-        }
-    }
-
     /// The broker's answers to `CommandPartitionedTopicMetadata`, as Java reads them.
     #[test]
     fn partitions_responses() {
@@ -443,6 +463,25 @@ mod tests {
         assert_eq!(read(&answer(empty)).unwrap_err().kind(), ErrorKind::Other);
         let success = frame(BaseCommand { r#type: CommandType::SUCCESS.into(), ..Default::default() });
         assert_eq!(read(&success).unwrap_err().kind(), ErrorKind::Other);
+    }
+
+    /// The broker's answers to `CommandGetTopicsOfNamespace`, as Java reads them.
+    #[test]
+    fn topics_responses() {
+        let answer = |response: CommandGetTopicsOfNamespaceResponse| {
+            let kind = CommandType::GET_TOPICS_OF_NAMESPACE_RESPONSE.into();
+            frame(BaseCommand { r#type: kind, getTopicsOfNamespaceResponse: response.into(), ..Default::default() })
+        };
+        let topics = vec!["persistent://acme/sales/orders".to_string()];
+        let read = |response| topics_response(&answer(response)).unwrap();
+        let bare = CommandGetTopicsOfNamespaceResponse { topics: topics.clone(), ..Default::default() };
+        assert_eq!(read(bare.clone()), TopicList { topics: topics.clone(), filtered: false, changed: true });
+        let filtered = CommandGetTopicsOfNamespaceResponse { filtered: Some(true), ..bare };
+        assert_eq!(read(filtered), TopicList { topics, filtered: true, changed: true });
+        let unchanged = CommandGetTopicsOfNamespaceResponse { changed: Some(false), ..Default::default() };
+        assert_eq!(read(unchanged), TopicList { topics: Vec::new(), filtered: false, changed: false });
+        let success = frame(BaseCommand { r#type: CommandType::SUCCESS.into(), ..Default::default() });
+        assert_eq!(topics_response(&success).unwrap_err().kind(), ErrorKind::Other);
     }
 
     /// One value of each type per client, made when first asked for, and shared by the client's clones.

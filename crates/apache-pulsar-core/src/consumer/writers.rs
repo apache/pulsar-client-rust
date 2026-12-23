@@ -32,9 +32,10 @@ use apache_pulsar_protocol::consumer::ConsumerOptions;
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::proto;
 use apache_pulsar_protocol::proto::schema::Type;
+use apache_pulsar_protocol::topic_list::partition_of;
 
 use crate::error::{Error, Result};
-use crate::local::{LocalClient, partitioned_topic};
+use crate::local::LocalClient;
 use crate::schema::SchemaInfo;
 
 /// The schema a message was written with, for a consumer that decodes with it: none for a message without one, or of
@@ -87,7 +88,10 @@ pub fn wanted(options: &ConsumerOptions) -> bool {
 fn history(topic: &str) -> &str {
     let (domain, name) = topic.split_once("://").unwrap_or(("", topic));
     // `segment://tenant/namespace/name/<descriptor>`, or `persistent://tenant/namespace/name-partition-<index>`.
-    let whole = if domain == "segment" { name.rsplit_once('/').map(|(name, _)| name) } else { partitioned_topic(name) };
+    let whole = match domain {
+        "segment" => name.rsplit_once('/').map(|(name, _)| name),
+        _ => partition_of(name).map(|(name, _)| name),
+    };
     whole.unwrap_or(name)
 }
 
