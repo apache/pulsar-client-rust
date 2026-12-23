@@ -19,11 +19,11 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use apache_pulsar_core::config::ClientOptions;
+pub use apache_pulsar_core::config::TlsPolicy;
 pub(crate) use apache_pulsar_core::config::{ClientConfig, bounded};
 
 use crate::auth::Authentication;
@@ -76,27 +76,9 @@ impl<Api> ClientBuilder<Api> {
         self
     }
 
-    /// PEM file of CA certificates to trust. Without it the platform's roots are trusted.
-    pub fn tls_trust_certs_file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.options.tls_trust_certs_file = Some(path.into());
-        self
-    }
-
-    /// Whether to trust the platform's roots too. Defaults to `true` without a trust file, `false` with one.
-    pub fn tls_trust_platform_roots(mut self, trust: bool) -> Self {
-        self.options.tls_trust_platform_roots = Some(trust);
-        self
-    }
-
-    /// Accept any server certificate. For tests only.
-    pub fn allow_insecure_connection(mut self, allow: bool) -> Self {
-        self.options.allow_insecure_connection = allow;
-        self
-    }
-
-    /// Check that the server certificate names the host. On by default.
-    pub fn tls_hostname_verification(mut self, verify: bool) -> Self {
-        self.options.tls_hostname_verification = verify;
+    /// How the client connects to a `pulsar+ssl://` URL: [`TlsPolicy::default`], Java's, unless set.
+    pub fn tls_policy(mut self, policy: TlsPolicy) -> Self {
+        self.options.tls = policy;
         self
     }
 

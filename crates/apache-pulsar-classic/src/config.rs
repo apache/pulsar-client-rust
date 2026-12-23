@@ -106,19 +106,19 @@ impl<Api> ClientBuilder<Api> {
     /// A PEM file of the CA certificates to trust, for a `pulsar+ssl://` URL. Without it, the platform's roots are
     /// trusted.
     pub fn tls_trust_certs_file_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.options.tls_trust_certs_file = Some(path.into());
+        self.options.tls.trust_certs_file_path = Some(path.into());
         self
     }
 
     /// Accept any server certificate. For tests only.
     pub fn allow_tls_insecure_connection(mut self, allow: bool) -> Self {
-        self.options.allow_insecure_connection = allow;
+        self.options.tls.allow_insecure_connection = allow;
         self
     }
 
     /// Check that the server certificate names the host. On by default.
     pub fn enable_tls_hostname_verification(mut self, enable: bool) -> Self {
-        self.options.tls_hostname_verification = enable;
+        self.options.tls.enable_hostname_verification = enable;
         self
     }
 

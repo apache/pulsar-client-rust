@@ -41,7 +41,7 @@ use compio::runtime::JoinHandle;
 use compio::tls::TlsAcceptor;
 
 use crate::error::ErrorKind;
-use crate::{PulsarClient, Token, local};
+use crate::{PulsarClient, TlsPolicy, Token, local};
 
 mod clients;
 mod driver;
@@ -356,7 +356,7 @@ fn tls_with_a_trusted_ca() {
         let server = SimServer::start(Some(acceptor), self_serving).await;
         let url = format!("pulsar+ssl://localhost:{}", server.address.port);
         let client =
-            local::PulsarClient::builder().service_url(url).tls_trust_certs_file(ca_file.path()).build().await.unwrap();
+            local::PulsarClient::builder().service_url(url).tls_policy(trusting(ca_file.path())).build().await.unwrap();
         // The lookup answer names 127.0.0.1, which the certificate also covers.
         let lookups: Vec<_> = (0..50).map(|_| client.lookup(TOPIC)).collect();
         assert!(futures_util::future::join_all(lookups).await.iter().all(|r| r.is_ok()));
@@ -366,7 +366,7 @@ fn tls_with_a_trusted_ca() {
         let url = format!("pulsar+ssl://localhost:{}", server.address.port);
         let untrusting = local::PulsarClient::builder()
             .service_url(url)
-            .tls_trust_platform_roots(true)
+            .tls_policy(TlsPolicy { trust_platform_roots: Some(true), ..Default::default() })
             .operation_timeout(Duration::from_millis(500))
             .build()
             .await
@@ -399,15 +399,15 @@ fn tls_verification_options() {
         };
 
         // Trusted CA, wrong name: refused by default, accepted with hostname verification off.
-        assert!(attempt(builder().tls_trust_certs_file(ca_file.path())).await.is_err());
-        attempt(builder().tls_trust_certs_file(ca_file.path()).tls_hostname_verification(false)).await.unwrap();
+        assert!(attempt(builder().tls_policy(trusting(ca_file.path()))).await.is_err());
+        attempt(builder().tls_policy(any_name(ca_file.path()))).await.unwrap();
 
         // Untrusted CA: hostname verification off doesn't help; only an insecure connection accepts it.
         let (_, other_ca) = tls_fixture_for(&["other.example"]);
-        assert!(
-            attempt(builder().tls_trust_certs_file(other_ca.path()).tls_hostname_verification(false)).await.is_err()
-        );
-        attempt(builder().tls_trust_certs_file(other_ca.path()).allow_insecure_connection(true)).await.unwrap();
+        assert!(attempt(builder().tls_policy(any_name(other_ca.path()))).await.is_err());
+        attempt(builder().tls_policy(TlsPolicy { allow_insecure_connection: true, ..trusting(other_ca.path()) }))
+            .await
+            .unwrap();
     });
 }
 
@@ -593,4 +593,14 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Trusts only the CA in the file `ca`.
+fn trusting(ca: &std::path::Path) -> TlsPolicy {
+    TlsPolicy { trust_certs_file_path: Some(ca.into()), ..Default::default() }
+}
+
+/// Trusts the CA in the file `ca`, for any host name.
+fn any_name(ca: &std::path::Path) -> TlsPolicy {
+    TlsPolicy { enable_hostname_verification: false, ..trusting(ca) }
 }

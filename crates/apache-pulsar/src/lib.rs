@@ -43,7 +43,7 @@ use apache_pulsar_core::{memory, net, pool};
 pub use auth::{Authentication, TlsAuthentication, Token};
 pub use checkpoint::Checkpoint;
 pub use client::PulsarClient;
-pub use config::{Blocking, ClientBuilder, Local, ThreadSafe};
+pub use config::{Blocking, ClientBuilder, Local, ThreadSafe, TlsPolicy};
 pub use consumer::{
     CheckpointConsumer, CheckpointConsumerBuilder, Message, QueueConsumer, QueueConsumerBuilder, StreamConsumer,
     StreamConsumerBuilder, SubscriptionInitialPosition,

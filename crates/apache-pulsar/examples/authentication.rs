@@ -28,7 +28,9 @@
 use std::error::Error;
 use std::time::Duration;
 
-use apache_pulsar::{ErrorKind, PulsarClient, Schema, SubscriptionInitialPosition, TlsAuthentication, Token};
+use apache_pulsar::{
+    ErrorKind, PulsarClient, Schema, SubscriptionInitialPosition, TlsAuthentication, TlsPolicy, Token,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -38,7 +40,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut builder = PulsarClient::builder().service_url(url);
     if let Ok(ca) = std::env::var("PULSAR_TLS_TRUST_CERTS") {
         // The CA that signed the broker's certificate, which must name the broker's host.
-        builder = builder.tls_trust_certs_file(ca);
+        builder = builder.tls_policy(TlsPolicy { trust_certs_file_path: Some(ca.into()), ..Default::default() });
     }
     if let (Ok(cert), Ok(key)) = (std::env::var("PULSAR_TLS_CERT"), std::env::var("PULSAR_TLS_KEY")) {
         // Mutual TLS: the client's certificate is the credential, and its common name the role.

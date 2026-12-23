@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use apache_pulsar::{
     Checkpoint, ClientBuilder, CompressionPolicy, CompressionType, ErrorKind, Local, Message, ProducerAccessMode,
-    Schema, SubscriptionInitialPosition, TlsAuthentication, Token, local,
+    Schema, SubscriptionInitialPosition, TlsAuthentication, TlsPolicy, Token, local,
 };
 use apache_pulsar_protocol::hash::KeyHash;
 use env::Env;
@@ -161,10 +161,14 @@ fn plaintext_proxy(env: &Env) {
     run(async { produce_once(token_client(env::PROXY_URL, Some(env.token.clone()))).await.unwrap() });
 }
 
+fn trusting(env: &Env) -> TlsPolicy {
+    TlsPolicy { trust_certs_file_path: Some(env.ca()), ..Default::default() }
+}
+
 fn tls_with_token(env: &Env) {
     for url in [env::BROKER_TLS_URL, env::PROXY_TLS_URL] {
         run(async {
-            let builder = token_client(url, Some(env.token.clone())).tls_trust_certs_file(env.ca());
+            let builder = token_client(url, Some(env.token.clone())).tls_policy(trusting(env));
             produce_once(builder).await.unwrap_or_else(|e| panic!("{url}: {e}"));
         });
     }
@@ -175,9 +179,12 @@ fn tls_with_client_certificate(env: &Env) {
         run(async {
             let builder = local::PulsarClient::builder()
                 .service_url(url)
-                .tls_trust_certs_file(env.ca())
+                .tls_policy(trusting(env))
                 .authentication(TlsAuthentication::from_pem_files(env.client_cert(), env.client_key()).unwrap());
             produce_once(builder).await.unwrap_or_else(|e| panic!("{url}: {e}"));
+            let policy = TlsPolicy::pem(env.ca(), env.client_cert(), env.client_key());
+            let builder = token_client(url, Some(env.token.clone())).tls_policy(policy);
+            produce_once(builder).await.unwrap_or_else(|e| panic!("{url}, with a token: {e}"));
         });
     }
 }
