@@ -20,8 +20,8 @@
 //! producer sends them to; and message ids pass between the two as bytes (docs/9-classic-api.md §9). And the broker
 //! treats the Rust consumer as the simulated broker of `apache-pulsar-testkit`, which the crate's own tests run
 //! against, does: Failover's pick, `Key_Shared`'s keys, the redeliveries, the batch acks and the seeks. The modules
-//! port Java's and Go's consumer tests by area (tests/PORTING-classic.md §4b, §5a, §5b and step 4's part 1). CI runs
-//! them against a broker of each supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
+//! port Java's and Go's consumer tests by area (tests/PORTING-classic.md §4b, §5a, §5b and step 4's parts 1 and 2). CI
+//! runs them against a broker of each supported release line (docs/9-classic-api.md §8), with `PULSAR_IMAGE`.
 //!
 //! `cargo test` skips this target; run it with `cargo test -p apache-pulsar-classic --test integration`. The broker
 //! starts before the first test, serves them all, and is removed when the run ends. On a failure, the last lines of
@@ -35,6 +35,7 @@ mod last_message_ids;
 mod partitioned;
 mod redelivery;
 mod seek;
+mod several_topics;
 mod subscriptions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +86,7 @@ fn main() {
         compaction::TESTS,
         partitioned::TESTS,
         last_message_ids::TESTS,
+        several_topics::TESTS,
     ];
     let tests = TESTS.iter().chain(modules.into_iter().flatten()).map(|&(name, test)| {
         let env = env.clone();
@@ -180,7 +182,12 @@ async fn send_batch(client: &PulsarClient, topic: &str, values: &[String]) -> Ve
 
 /// The partition a message was read from, from its topic's name: -1 for a topic that isn't partitioned.
 fn read_from(message: &Read) -> i32 {
-    message.topic.rsplit_once("-partition-").map_or(-1, |(_, partition)| partition.parse().unwrap())
+    partition_named(&message.topic)
+}
+
+/// The index of the partition that `topic` names: -1 for a topic that isn't partitioned.
+fn partition_named(topic: &str) -> i32 {
+    topic.rsplit_once("-partition-").map_or(-1, |(_, partition)| partition.parse().unwrap())
 }
 
 /// A message the Rust producer sent.
@@ -505,36 +512,45 @@ fn consumer_count(env: &Env, topic: &str) -> usize {
     env.stats(topic)["subscriptions"][SUBSCRIPTION]["consumers"].as_array().map_or(0, Vec::len)
 }
 
-/// What a consumer's listener heard: whether it became the active consumer, and of which partition, each time.
+/// What a consumer's listener heard: whether it became the active consumer, and of which topic, each time.
 #[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<(bool, i32)>>>);
+struct Events(Arc<Mutex<Vec<(bool, String)>>>);
 
 impl Events {
-    fn last(&self) -> Option<(bool, i32)> {
-        self.0.lock().unwrap().last().copied()
+    fn hear(&self, active: bool, topic: &str, partition: i32) {
+        assert_eq!(partition, partition_named(topic), "the news is of {topic}");
+        self.0.lock().unwrap().push((active, topic.to_string()));
     }
 
-    fn take(&self) -> Vec<(bool, i32)> {
+    /// The last news, with the partition's index.
+    fn last(&self) -> Option<(bool, i32)> {
+        self.0.lock().unwrap().last().map(|(active, topic)| (*active, partition_named(topic)))
+    }
+
+    fn take(&self) -> Vec<(bool, String)> {
         std::mem::take(&mut self.0.lock().unwrap())
     }
 
-    /// The partitions where the consumer is active, as the last news of each said.
+    /// The topics where the consumer is active, as the last news of each said.
+    fn active_topics(&self) -> BTreeSet<String> {
+        let latest: BTreeMap<String, bool> =
+            self.0.lock().unwrap().iter().map(|(active, topic)| (topic.clone(), *active)).collect();
+        latest.into_iter().filter_map(|(topic, active)| active.then_some(topic)).collect()
+    }
+
+    /// As [`Events::active_topics`], the indexes of the partitions of one topic.
     fn active_on(&self) -> BTreeSet<i32> {
-        let mut latest = BTreeMap::new();
-        for &(active, partition) in self.0.lock().unwrap().iter() {
-            latest.insert(partition, active);
-        }
-        latest.into_iter().filter_map(|(partition, active)| active.then_some(partition)).collect()
+        self.active_topics().iter().map(|topic| partition_named(topic)).collect()
     }
 }
 
 impl ConsumerEventListener for Events {
-    fn became_active(&mut self, partition: i32) {
-        self.0.lock().unwrap().push((true, partition));
+    fn became_active(&mut self, topic: &str, partition: i32) {
+        self.hear(true, topic, partition);
     }
 
-    fn became_inactive(&mut self, partition: i32) {
-        self.0.lock().unwrap().push((false, partition));
+    fn became_inactive(&mut self, topic: &str, partition: i32) {
+        self.hear(false, topic, partition);
     }
 }
 

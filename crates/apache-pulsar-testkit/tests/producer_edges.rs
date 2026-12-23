@@ -34,6 +34,7 @@ use apache_pulsar_protocol::proto::{
 use bytes::Bytes;
 
 const TOPIC: &str = "topic://t/n/x";
+const TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A layout: `(id, start, end, active)` per segment.
 fn layout(epoch: u64, segments: &[(u64, u32, u32, bool)]) -> Rc<Layout> {
@@ -89,6 +90,13 @@ impl Test {
     fn new(mode: ProducerAccessMode, layout: Rc<Layout>) -> Self {
         let now = Instant::now();
         Self { producer: Producer::new(options(mode), layout, now), now }
+    }
+
+    /// With a send timeout of [`TIMEOUT`].
+    fn timed(mode: ProducerAccessMode, layout: Rc<Layout>) -> Self {
+        let now = Instant::now();
+        let options = ProducerOptions { send_timeout: Some(TIMEOUT), ..options(mode) };
+        Self { producer: Producer::new(options, layout, now), now }
     }
 
     fn actions(&mut self) -> Vec<Action> {
@@ -320,18 +328,20 @@ fn an_exclusive_create_refused_for_authorization_fails() {
     assert_eq!(t.actions(), [Action::Created(Err(refused)), Action::Closed]);
 }
 
+/// Java: `tenAttemptsRemainTheLimitAcrossSuccessiveLayouts`: ten tries in all, the first included.
 #[test]
-fn a_message_is_parked_at_most_ten_times() {
+fn a_message_is_tried_at_most_ten_times() {
     let mut t = Test::new(ProducerAccessMode::Shared, one_segment());
     let send = t.send(keyless());
     let mut segment = 0;
-    for epoch in 2..=12 {
+    for epoch in 2..=11 {
         let generation = Test::connects(&t.actions()).last().copied().unwrap().1;
         let gone = RegisterError::Server { error: ServerError::TopicTerminatedError, message: "sealed".into() };
         t.producer.on_register_failed(segment, generation, gone, t.now);
-        if epoch == 12 {
+        if epoch == 11 {
             break;
         }
+        assert!(Test::done(&t.actions()).is_empty(), "tried {} times", epoch - 1);
         // Each time, a layout seals it and the message moves to the successor, which is gone too.
         segment += 1;
         let segments: Vec<_> =
@@ -426,9 +436,7 @@ fn a_flush_covers_messages_waiting_for_a_registration() {
 /// before it gets into a batch.
 #[test]
 fn a_message_waiting_for_a_reconnect_times_out() {
-    let options =
-        ProducerOptions { send_timeout: Some(Duration::from_millis(100)), ..options(ProducerAccessMode::Shared) };
-    let mut t = Test { producer: Producer::new(options, one_segment(), Instant::now()), now: Instant::now() };
+    let mut t = Test::timed(ProducerAccessMode::Shared, one_segment());
     t.send(keyless());
     let generation = Test::connects(&t.actions())[0].1;
     t.register(0, generation, 7);
@@ -436,8 +444,192 @@ fn a_message_waiting_for_a_reconnect_times_out() {
     t.producer.on_disconnected(0, generation, t.now);
     t.actions();
     let late = t.send(keyless());
-    t.advance(Duration::from_millis(100));
+    t.advance(TIMEOUT);
     assert_eq!(Test::done(&t.actions()), [(late, Err(SendError::Timeout))]);
+}
+
+/// A timeout tells the failure the client was retrying.
+#[test]
+fn a_timeout_tells_why_the_registration_failed() {
+    let mut t = Test::timed(ProducerAccessMode::Shared, one_segment());
+    let send = t.send(keyless());
+    let generation = Test::connects(&t.actions())[0].1;
+    t.producer.on_register_failed(0, generation, RegisterError::Unavailable("no broker".into()), t.now);
+    t.advance(TIMEOUT);
+    assert_eq!(t.actions(), [Action::Done { send, result: Err(SendError::TimedOutRetrying("no broker".into())) }]);
+}
+
+/// Java: `timeoutClearsTheQueuedPayloadWithoutCancellingSharedProducerCreation` and
+/// `repeatedTimeoutsRemoveWaitersWhileSharedProducerCreationNeverCompletes`. A wait-for-exclusive producer waits for a
+/// new segment that another producer holds: the messages routed there time out, and the registration goes on. Once it
+/// is done, only what has not timed out is written.
+#[test]
+fn messages_waiting_for_a_registration_time_out() {
+    let mut t = Test::timed(ProducerAccessMode::WaitForExclusive, one_segment());
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    t.actions();
+    t.producer.on_layout(layout(2, &[(0, 0, 0xffff, false), (1, 0, 0xffff, true)]), t.now);
+    let generation = Test::connects(&t.actions())[0].1;
+    for _ in 0..100 {
+        let late = t.send(keyless());
+        t.advance(TIMEOUT - Duration::from_millis(1));
+        assert!(t.actions().is_empty());
+        t.advance(Duration::from_millis(1));
+        assert_eq!(t.actions(), [Action::Done { send: late, result: Err(SendError::Timeout) }]);
+        assert_eq!((t.producer.outstanding(), t.producer.poll_timeout()), (0, None));
+    }
+    let stored = t.send(keyless());
+    t.register(1, generation, 8);
+    assert_eq!(Test::sent(&t.actions()), [(1, 0)]);
+    t.receipt(1, generation, 0, Some(1));
+    assert!(matches!(&Test::done(&t.actions())[..], [(send, Ok(_))] if *send == stored));
+}
+
+/// Sends whose deadlines come one right after another time out together, once per millisecond at most: handling each
+/// alone would hold the event loop. None times out before its deadline, or more than a millisecond after it.
+#[test]
+fn sends_close_together_time_out_together() {
+    const GAP: Duration = Duration::from_micros(10);
+    let mut t = Test::timed(ProducerAccessMode::Shared, one_segment());
+    let mut deadlines = Vec::new();
+    for _ in 0..1000 {
+        deadlines.push((t.send(keyless()), t.now + TIMEOUT));
+        t.now += GAP;
+    }
+    t.actions();
+    let (mut done, mut times) = (Vec::new(), 0);
+    while let Some(at) = t.producer.poll_timeout() {
+        assert!(at > t.now, "the event loop never gets to anything else");
+        t.now = at;
+        t.producer.handle_timeout(at);
+        done.extend(Test::done(&t.actions()).into_iter().map(|(send, result)| (send, result, at)));
+        times += 1;
+    }
+    assert_eq!((done.len(), times), (1000, 11));
+    for ((send, deadline), (timed_out, result, at)) in deadlines.into_iter().zip(done) {
+        assert_eq!((timed_out, result), (send, Err(SendError::Timeout)));
+        assert!(deadline <= at && at <= deadline + Duration::from_millis(1));
+    }
+}
+
+/// Java: `aShortDeadlineWinsBeforeTheRetryBudgetIsExhausted`. The messages waiting for the layout that replaces a gone
+/// segment, parked or held, time out before its checks run out; a later message gets ten checks of its own.
+#[test]
+fn messages_waiting_for_a_layout_time_out() {
+    let mut t = Test::timed(ProducerAccessMode::Shared, one_segment());
+    let parked = t.send(keyed("k"));
+    let generation = Test::connects(&t.actions())[0].1;
+    let gone = RegisterError::Server { error: ServerError::TopicTerminatedError, message: "sealed".into() };
+    t.producer.on_register_failed(0, generation, gone, t.now);
+    t.advance(Duration::from_millis(400));
+    let held = t.send(keyed("k"));
+    // Without a key, it isn't held: it is parked, and the segment goes on retiring until it times out too.
+    t.advance(Duration::from_millis(100));
+    let keyless = t.send(keyless());
+    t.advance(TIMEOUT - Duration::from_millis(500));
+    let gone = |reason: &str| Err(SendError::TimedOutRetrying(format!("broker error TopicTerminatedError: {reason}")));
+    assert_eq!(Test::done(&t.actions()), [(parked, gone("sealed"))]);
+    t.advance(Duration::from_millis(400));
+    assert_eq!(Test::done(&t.actions()), [(held, Err(SendError::Timeout))]);
+    t.advance(Duration::from_millis(100));
+    assert_eq!(Test::done(&t.actions()), [(keyless, gone("segment 0 is gone"))]);
+    assert_eq!((t.producer.outstanding(), t.producer.poll_timeout()), (0, None));
+    // The next message's first check, not the one the others got to.
+    let sent = t.now;
+    t.send(keyed("k"));
+    assert_eq!(t.producer.poll_timeout(), Some(sent + Duration::from_millis(100)));
+}
+
+/// Java: `reRoutingKeepsTheOriginalLogicalDeadline`. A message that moves to a segment's successor keeps its deadline,
+/// behind a newer one there or not, and its late receipt changes nothing.
+#[test]
+fn a_message_routed_again_keeps_its_deadline() {
+    let mut t = Test::timed(ProducerAccessMode::Shared, layout(1, &[(0, 0, 0x7fff, true), (1, 0x8000, 0xffff, true)]));
+    let moved = t.send(keyed(&key_in(0, 0x7fff)));
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    t.actions();
+    t.advance(TIMEOUT / 2);
+    // Written, with no receipt: it moves once the close is answered. A newer message is on the successor by then.
+    t.producer.on_layout(layout(2, &[(0, 0, 0x7fff, false), (1, 0x8000, 0xffff, false), (2, 0, 0xffff, true)]), t.now);
+    let newer = t.send(keyed(&key_in(0x8000, 0xffff)));
+    t.producer.on_producer_closed(0, generation, t.now);
+    let connects = Test::connects(&t.actions());
+    let &(segment, generation) = connects.last().unwrap();
+    assert_eq!(segment, 2);
+    t.register(2, generation, 8);
+    assert_eq!(Test::sent(&t.actions()), [(2, 0), (2, 1)]);
+    t.advance(TIMEOUT / 2);
+    let gone = SendError::TimedOutRetrying("broker error TopicTerminatedError: segment 0 is gone".into());
+    assert_eq!(Test::done(&t.actions()), [(moved, Err(gone))]);
+    t.receipt(2, generation, 0, Some(1));
+    t.receipt(2, generation, 1, Some(2));
+    assert!(matches!(&Test::done(&t.actions())[..], [(send, Ok(_))] if *send == newer));
+}
+
+/// A message routed again waits for the successor's registration behind a newer one, and times out before it: only the
+/// newer one is written.
+#[test]
+fn a_message_waiting_behind_a_newer_one_times_out() {
+    let mut t = Test::timed(ProducerAccessMode::Shared, one_segment());
+    let moved = t.send(keyed("k"));
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    t.advance(TIMEOUT / 2);
+    t.producer.on_layout(layout(2, &[(0, 0, 0xffff, false), (1, 0, 0xffff, true)]), t.now);
+    // Without a key, it isn't held.
+    let newer = t.send(keyless());
+    t.producer.on_producer_closed(0, generation, t.now);
+    let generation = Test::connects(&t.actions())[0].1;
+    t.advance(TIMEOUT / 2);
+    assert!(matches!(&Test::done(&t.actions())[..], [(send, Err(SendError::TimedOutRetrying(_)))] if *send == moved));
+    t.register(1, generation, 8);
+    assert_eq!(Test::sent(&t.actions()), [(1, 0)]);
+    t.receipt(1, generation, 0, Some(1));
+    assert!(matches!(&Test::done(&t.actions())[..], [(send, Ok(_))] if *send == newer));
+}
+
+/// An entry with a message that timed out and one that has not moves to a segment's successor without the first.
+#[test]
+fn an_entry_moves_without_its_message_that_timed_out() {
+    let batching = Batching { max_messages: 2, max_bytes: 0, max_delay: Duration::from_secs(60) };
+    let options = ProducerOptions {
+        batching: Some(batching),
+        send_timeout: Some(TIMEOUT),
+        ..options(ProducerAccessMode::Shared)
+    };
+    let now = Instant::now();
+    let mut t = Test { producer: Producer::new(options, one_segment(), now), now };
+    let late = t.send(keyless());
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(0, generation, 7);
+    t.advance(TIMEOUT / 2);
+    let moved = t.send(keyless());
+    assert_eq!(Test::sent(&t.actions()), [(0, 1)]);
+    t.advance(TIMEOUT / 2);
+    assert_eq!(Test::done(&t.actions()), [(late, Err(SendError::Timeout))]);
+    // Sealed before it stored the entry.
+    t.producer.on_layout(layout(2, &[(0, 0, 0xffff, false), (1, 0, 0xffff, true)]), t.now);
+    t.producer.on_producer_closed(0, generation, t.now);
+    let generation = Test::connects(&t.actions())[0].1;
+    t.register(1, generation, 8);
+    t.producer.flush();
+    assert_eq!(Test::sent(&t.actions()), [(1, 0)]);
+    t.receipt(1, generation, 0, Some(1));
+    assert!(matches!(&Test::done(&t.actions())[..], [(send, Ok(_))] if *send == moved));
+}
+
+/// Without a send timeout, a message waits for its registration as long as it takes.
+#[test]
+fn a_message_without_a_timeout_waits() {
+    let mut t = Test::new(ProducerAccessMode::Shared, one_segment());
+    let send = t.send(keyless());
+    t.actions();
+    assert_eq!(t.producer.poll_timeout(), None);
+    t.advance(Duration::from_secs(3600));
+    assert!(t.actions().is_empty());
+    assert_eq!(t.producer.oldest_outstanding(), Some(send));
 }
 
 #[test]

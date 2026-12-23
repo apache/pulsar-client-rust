@@ -25,8 +25,8 @@
 //! updates and the passing of time. It hands the application its messages as receives ask for them, in the order they
 //! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
 //! its close. It tells the application how each seek and unsubscribe went, and the last message ids it asked for, and
-//! passes the news of Failover's active consumer to its [`Listener`]. It looks up the partition count that a classic
-//! consumer on a partitioned topic asks for. Everything is polled from one future.
+//! passes the news of Failover's active consumer to its [`Listener`]. It looks up the partition counts that a classic
+//! consumer asks for, of its partitioned topics. Everything is polled from one future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
@@ -34,6 +34,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -46,6 +47,7 @@ use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
 use buffa::{EnumValue, MessageView};
 use futures_channel::{mpsc, oneshot};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
 
 use crate::conn::Push;
@@ -83,21 +85,19 @@ pub(crate) type Work<M> = Box<dyn FnOnce(&mut M, Instant) + Send>;
 /// What starts an operation on the consumer `M` whose end comes later, as an action, or refuses it.
 pub(crate) type Start<M, E, T = ()> = Box<dyn FnOnce(&mut M, Instant) -> std::result::Result<T, E> + Send>;
 
-/// The last message ids, by partition, or why there are none.
-pub(crate) type LastMessageIds = std::result::Result<Vec<EntryId>, LastMessageIdsError>;
+/// The last message ids, each with its topic, or why there are none.
+pub(crate) type LastMessageIds = std::result::Result<Vec<(Arc<str>, EntryId)>, LastMessageIdsError>;
 
 /// What hears the news of Failover's active consumer, for a consumer that passes it on
-/// ([`Action::ActiveConsumerChange`]): the segment, and whether its consumer is the active one.
-pub type Listener = Box<dyn FnMut(u64, bool)>;
+/// ([`Action::ActiveConsumerChange`]): the topic, its partition index, or -1 for a topic that isn't partitioned, and
+/// whether the consumer is the active one there.
+pub type Listener = Box<dyn FnMut(&str, i32, bool)>;
 
 /// The answer to a receive: its messages, and what to undo on the consumer if they come back
 /// ([`Machine::undeliver`]).
 pub(crate) struct Delivery {
     pub(crate) messages: Vec<Delivered>,
     undo: Vec<(i64, u64, EntryId)>,
-    /// How many seeks had moved the subscription when the receive was answered: messages that come back from before
-    /// a seek go.
-    seeks: u64,
 }
 
 /// What a consumer's updates come from: the layout watch of a consumer that follows the topic's layouts.
@@ -118,6 +118,8 @@ pub trait Controller<M> {
 }
 
 type Sleep = Pin<Box<dyn Future<Output = ()>>>;
+/// A topic's partition count being looked up: `None` if that fails.
+type Lookup = Pin<Box<dyn Future<Output = (String, Option<u32>)>>>;
 
 /// A receive waiting for its messages.
 struct Waiter {
@@ -149,13 +151,11 @@ pub(crate) struct Task<M: Machine> {
     unsubscribing: VecDeque<oneshot::Sender<std::result::Result<(), UnsubscribeError>>>,
     /// The calls for the last message ids under way, by the number the consumer gave each.
     last_ids: HashMap<u64, oneshot::Sender<LastMessageIds>>,
-    /// How many seeks moved the subscription.
-    seeks: u64,
     close_replies: Vec<oneshot::Sender<Result<()>>>,
     closed: bool,
     timer: Option<(Instant, Sleep)>,
-    /// The partition count lookup under way.
-    lookup: Option<Pin<Box<dyn Future<Output = Option<u32>>>>>,
+    /// The lookups of partition counts under way.
+    lookups: FuturesUnordered<Lookup>,
 }
 
 impl<M: Machine> Task<M> {
@@ -183,11 +183,10 @@ impl<M: Machine> Task<M> {
             seeking: VecDeque::new(),
             unsubscribing: VecDeque::new(),
             last_ids: HashMap::new(),
-            seeks: 0,
             close_replies: Vec::new(),
             closed: false,
             timer: None,
-            lookup: None,
+            lookups: FuturesUnordered::new(),
         }
     }
 
@@ -222,7 +221,7 @@ impl<M: Machine> Task<M> {
             // After serving, which may start a fetch.
             progressed |= self.writers.poll(cx);
             progressed |= self.poll_timer(cx);
-            progressed |= self.poll_lookup(cx);
+            progressed |= self.poll_lookups(cx);
             // An action may start a future (a subscribe, a close) that must be polled before going to sleep.
             progressed |= self.drain_actions();
             if self.closed && !self.links.is_closing() {
@@ -383,22 +382,25 @@ impl<M: Machine> Task<M> {
         true
     }
 
-    /// Looks up the partition count the consumer asks for, one lookup at a time, and passes it on.
-    fn poll_lookup(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.lookup.is_none()
-            && let Some(topic) = self.consumer.poll_partition_lookup()
-        {
+    /// Looks up the partition counts the consumer asks for, all at once, and passes each on as it comes.
+    fn poll_lookups(&mut self, cx: &mut Context<'_>) -> bool {
+        while let Some(topic) = self.consumer.poll_partition_lookup() {
             let client = self.client.clone();
-            self.lookup = Some(Box::pin(async move {
-                let partitions = client.partitions(&topic).await;
-                partitions.inspect_err(|error| tracing::warn!(%topic, %error, "looking up the partitions failed")).ok()
+            self.lookups.push(Box::pin(async move {
+                let partitions = client.partitions(&topic, false).await;
+                let partitions = partitions.inspect_err(|error| tracing::warn!(%error, "looking up partitions failed"));
+                (topic, partitions.ok())
             }));
         }
-        let Some(lookup) = &mut self.lookup else { return false };
-        let Poll::Ready(partitions) = lookup.as_mut().poll(cx) else { return false };
-        self.lookup = None;
-        self.consumer.on_partition_count(partitions, Instant::now());
-        true
+        let mut progressed = false;
+        // Most consumers never have any, and polling none would cost them each pass.
+        while !self.lookups.is_empty()
+            && let Poll::Ready(Some((topic, partitions))) = self.lookups.poll_next_unpin(cx)
+        {
+            progressed = true;
+            self.consumer.on_partition_count(&topic, partitions, Instant::now());
+        }
+        progressed
     }
 
     /// Polls the sleep until `deadline`, starting a new one when the deadline changed.
@@ -449,7 +451,7 @@ impl<M: Machine> Task<M> {
     /// next ones.
     fn answer(&mut self, waiter: Waiter) {
         let undo = self.deliver(&waiter.got);
-        if let Err(delivery) = waiter.reply.send(Delivery { messages: waiter.got, undo, seeks: self.seeks }) {
+        if let Err(delivery) = waiter.reply.send(Delivery { messages: waiter.got, undo }) {
             self.take_back(delivery);
         }
     }
@@ -469,15 +471,14 @@ impl<M: Machine> Task<M> {
         undo
     }
 
-    /// Takes back messages that didn't reach the application, for the next receives. A Checkpoint consumer's
-    /// checkpoint names what it named before them again. Messages from before a seek go: the subscription moved.
+    /// Takes back messages that didn't reach the application, for the next receives, but for those that a seek
+    /// overtook. A Checkpoint consumer's checkpoint names what it named before them again.
     fn take_back(&mut self, delivery: Delivery) {
-        if delivery.seeks != self.seeks {
-            return;
-        }
         self.consumer.undeliver(&delivery.undo);
         for (message, _) in delivery.messages.into_iter().rev() {
-            self.returned.push_front(message);
+            if !self.consumer.is_outdated(&message) {
+                self.returned.push_front(message);
+            }
         }
     }
 
@@ -496,7 +497,9 @@ impl<M: Machine> Task<M> {
                 Action::Sought(result) => self.sought(result),
                 Action::Unsubscribed(result) => self.unsubscribed(result),
                 Action::LastMessageIds { call, ids } => self.last_message_ids(call, ids),
-                Action::ActiveConsumerChange { segment, active } => self.active_consumer_changed(segment, active),
+                Action::ActiveConsumerChange { topic, partition, active } => {
+                    self.active_consumer_changed(&topic, partition, active);
+                }
                 Action::Closed => {
                     self.closed = true;
                     // Before the answers: what the application asks after them must fail.
@@ -532,15 +535,12 @@ impl<M: Machine> Task<M> {
         }
     }
 
-    /// Tells whoever waits for the seek how it went. Once the subscription moved, the messages the receives hold, and
-    /// those that came back, are from before the seek: they go, and so do those that come back later from before it.
+    /// Tells whoever waits for the seek how it went. The messages it overtook go, of those that came back and those
+    /// that the receives hold: all but those of the topics that it didn't move.
     fn sought(&mut self, result: std::result::Result<(), SeekError>) {
-        if result.is_ok() {
-            self.seeks += 1;
-            self.returned.clear();
-            for waiter in &mut self.waiters {
-                waiter.got.clear();
-            }
+        self.returned.retain(|message| !self.consumer.is_outdated(message));
+        for waiter in &mut self.waiters {
+            waiter.got.retain(|(message, _)| !self.consumer.is_outdated(message));
         }
         let reply = self.seeking.pop_front().expect("a seek waits for its answer");
         let _ = reply.send(result);
@@ -559,15 +559,14 @@ impl<M: Machine> Task<M> {
     }
 
     /// Passes the news of Failover's active consumer to the listener, if there is one.
-    fn active_consumer_changed(&mut self, segment: u64, active: bool) {
+    fn active_consumer_changed(&mut self, topic: &str, partition: i32, active: bool) {
         if let Some(listener) = &mut self.listener {
-            listener(segment, active);
+            listener(topic, partition, active);
         }
     }
 
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.consumer.subscribe_command(segment, 0) else { return };
-        self.writers.connect(segment, &topic);
         self.links.subscribe(&self.client, segment, generation, topic, command);
     }
 

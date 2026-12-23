@@ -80,6 +80,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ack_timeout::AckTimeout;
@@ -302,10 +303,10 @@ pub enum SeekError {
 /// message is of, or has none such.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotOwned {
-    /// The id names no topic, and the consumer's is partitioned.
-    #[error("the message id names no topic, as it must for a consumer on a partitioned topic")]
+    /// The id names no topic, and the consumer is on several, or on one that is partitioned.
+    #[error("the message id names no topic, as it must for a consumer on several topics, or on a partitioned one")]
     Unnamed,
-    /// The id names this topic, which is neither the consumer's nor one of its partitions.
+    /// The id names this topic, which is neither one of the consumer's nor a partition of one.
     #[error("the message id names {0}, which the consumer gets no messages from")]
     Topic(String),
 }
@@ -389,7 +390,7 @@ fn entry_key(id: &EntryId) -> EntryKey {
 pub struct SegmentConsumer {
     options: ConsumerOptions,
     segment_id: i64,
-    topic: String,
+    topic: Arc<str>,
     /// Whether the topic keeps its messages, and gives each entry an id.
     persistent: bool,
     link: Link,
@@ -456,7 +457,7 @@ impl SegmentConsumer {
             ack_timeout: AckTimeout::new(ack_timeout, options.ack_timeout_tick, now),
             options,
             segment_id,
-            topic,
+            topic: topic.into(),
             persistent,
             link: Link::Connecting { generation: 1 },
             generation: 1,
@@ -532,7 +533,7 @@ impl SegmentConsumer {
                 .collect()
         };
         let subscribe = CommandSubscribe {
-            topic: self.topic.clone(),
+            topic: self.topic.to_string(),
             subscription: self.options.subscription.clone(),
             subType: self.options.sub_type,
             consumer_id,
@@ -663,7 +664,7 @@ impl SegmentConsumer {
         if current != generation {
             return;
         }
-        match entry::decode(self.segment_id, message, section) {
+        match entry::decode(self.segment_id, &self.topic, message, section) {
             Ok(decoded) => {
                 self.taken += decoded.skipped;
                 if message.consumer_epoch.is_some_and(|epoch| epoch < self.epoch) {

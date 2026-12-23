@@ -37,7 +37,7 @@ workspace = true
 apache-pulsar-core.workspace = true
 apache-pulsar-protocol.workspace = true
 futures-executor = "0.3"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 apache-pulsar-testkit = { path = "../apache-pulsar-testkit" }

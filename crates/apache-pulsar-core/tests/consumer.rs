@@ -51,10 +51,21 @@ const TOPIC: &str = "persistent://acme/sales/orders";
 /// A topic of two partitions.
 const PARTITIONED: &str = "persistent://acme/sales/partitioned";
 
+/// Another topic that isn't partitioned.
+const OTHER: &str = "persistent://acme/sales/returns";
+const BOTH: [(&str, u32); 2] = [(TOPIC, 0), (OTHER, 0)];
+
 /// A world with [`TOPIC`], which isn't partitioned.
 fn world() -> World {
     let mut world = World::default();
     world.create_legacy_topic(TOPIC, 0);
+    world
+}
+
+/// A world with [`TOPIC`] and [`OTHER`].
+fn two_topics() -> World {
+    let mut world = world();
+    world.create_legacy_topic(OTHER, 0);
     world
 }
 
@@ -94,14 +105,30 @@ async fn subscribe(
     options: ConsumerOptions,
     listener: Option<Listener>,
 ) -> Result<Handle<ClassicConsumer>> {
-    let consumer = ClassicConsumer::new(options, TOPIC.into(), Instant::now());
+    subscribe_on(client, &[(TOPIC, 0)], options, listener).await
+}
+
+/// A classic consumer on `topics`, each with its partition count, as [`subscribe`]'s.
+async fn subscribe_on(
+    client: &LocalClient,
+    topics: &[(&str, u32)],
+    options: ConsumerOptions,
+    listener: Option<Listener>,
+) -> Result<Handle<ClassicConsumer>> {
+    let topics = topics.iter().map(|(topic, partitions)| (topic.to_string(), *partitions)).collect();
+    let partitioning = Partitioning { total_queue_size: 50_000, update_interval: None };
+    let consumer = ClassicConsumer::new(options, topics, partitioning, Instant::now());
     Handle::start(client, consumer, Box::pin(futures_util::stream::pending()), None, listener, false).await
 }
 
 /// Stores `value` on [`TOPIC`], published at `time`, as another client would.
 fn publish(server: &WorldServer, value: &str, time: u64) {
+    publish_to(server, TOPIC, value, time);
+}
+
+fn publish_to(server: &WorldServer, topic: &str, value: &str, time: u64) {
     let metadata = MessageMetadata { producer_name: "other".into(), publish_time: time, ..Default::default() };
-    server.with(|w| w.publish_raw(TOPIC, 0, metadata, Bytes::copy_from_slice(value.as_bytes())));
+    server.with(|w| w.publish_raw(topic, 0, metadata, Bytes::copy_from_slice(value.as_bytes())));
 }
 
 fn values(messages: &[Delivered]) -> Vec<String> {
@@ -120,6 +147,27 @@ async fn seek(consumer: &Handle<ClassicConsumer>, to: SeekTo) -> std::result::Re
     compio::time::timeout(Duration::from_secs(10), seek).await.expect("the seek timed out")
 }
 
+/// Moves `consumer`'s subscription on [`TOPIC`] back to the first message [`receive_one_of_each`] published there.
+async fn seek_topic(consumer: &Handle<ClassicConsumer>) {
+    consumer.seek(|consumer, now| consumer.seek(Some(TOPIC), SeekTo::PublishTime(1), now)).await.unwrap();
+}
+
+/// The first receive of `consumer`, on [`BOTH`], of `count` messages, for two seconds at most. It has two in: `a` of
+/// [`TOPIC`], and `x` of [`OTHER`].
+async fn receive_one_of_each(
+    server: &WorldServer,
+    consumer: &Handle<ClassicConsumer>,
+    count: usize,
+) -> Pin<Box<impl Future<Output = Result<Vec<Delivered>>>>> {
+    let mut receive = Box::pin(consumer.receive(count, Some(Instant::now() + Duration::from_secs(2))));
+    begin(&mut receive).await;
+    publish_to(server, TOPIC, "a", 1);
+    publish_to(server, OTHER, "x", 1);
+    // Each topic's first permits, then one for each message handed out.
+    wait_until("the receive has both", || server.received(Type::FLOW) == 4).await;
+    receive
+}
+
 /// Unsubscribes `consumer`. The unsubscribe ends within 10 seconds.
 async fn unsubscribe(consumer: &Handle<ClassicConsumer>) -> std::result::Result<(), UnsubscribeError> {
     let unsubscribe = consumer.unsubscribe(|consumer, _| consumer.unsubscribe());
@@ -135,11 +183,11 @@ async fn begin<F: Future + Unpin>(future: &mut F) {
     .await;
 }
 
-/// Passes the news of Failover's active consumer, all on segment 0, to `heard`.
+/// Passes the news of Failover's active consumer, all on [`TOPIC`], to `heard`.
 fn listener(heard: &Rc<RefCell<Vec<bool>>>) -> Option<Listener> {
     let heard = heard.clone();
-    Some(Box::new(move |segment, active| {
-        assert_eq!(segment, 0);
+    Some(Box::new(move |topic, partition, active| {
+        assert_eq!((topic, partition), (TOPIC, -1));
         heard.borrow_mut().push(active);
     }))
 }
@@ -353,6 +401,43 @@ fn a_seek_drops_what_a_receive_answered_before_it_gives_back() {
     });
 }
 
+/// Master's Java `MultiTopicsConsumerImplTest.testSelectiveSeekKeepsMessagesOfSkippedPartition`, for topics: a seek of
+/// one topic drops only its messages of those that a receive waiting for more holds. The receive keeps the other
+/// topic's, and gets what follows the seek.
+#[test]
+fn a_seek_of_a_topic_keeps_what_a_waiting_receive_holds_of_the_others() {
+    run(async {
+        let server = WorldServer::start(two_topics()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe_on(&client, &BOTH, options(SubType::Exclusive), None).await.unwrap();
+        let batch = receive_one_of_each(&server, &consumer, 3).await;
+        seek_topic(&consumer).await;
+        assert_eq!(values(&batch.await.unwrap()), ["x", "a"]);
+    });
+}
+
+/// As [`a_seek_of_a_topic_keeps_what_a_waiting_receive_holds_of_the_others`], of the messages that a receive dropped
+/// once answered gives back, before the seek or after it.
+#[test]
+fn a_seek_of_a_topic_keeps_what_a_dropped_receive_gives_back_of_the_others() {
+    run(async {
+        for before in [true, false] {
+            let server = WorldServer::start(two_topics()).await;
+            let client = client(&server, Duration::from_secs(5));
+            let consumer = subscribe_on(&client, &BOTH, options(SubType::Exclusive), None).await.unwrap();
+            let answered = receive_one_of_each(&server, &consumer, 2).await;
+            if before {
+                drop(answered);
+                seek_topic(&consumer).await;
+            } else {
+                seek_topic(&consumer).await;
+                drop(answered);
+            }
+            assert_eq!(receive(&consumer, 2).await, ["x", "a"], "given back before the seek: {before}");
+        }
+    });
+}
+
 /// An unsubscribe removes the subscription and closes the consumer, but the broker refuses it unless the consumer is
 /// the subscription's last one: the consumer then goes on as it was. It is refused while the consumer subscribes again.
 #[test]
@@ -389,9 +474,9 @@ fn an_unsubscribe_removes_the_subscription_once_the_consumer_is_its_last_one() {
     });
 }
 
-/// A call for the last message ids goes to the machine, and its answer back: here, the id of each partition, once the
-/// broker has given them. A call that the machine refuses fails at once, as one does once a partition is deleted, which
-/// closes the partition's consumer.
+/// A call for the last message ids goes to the machine, and its answer back: here, the id of each partition, with its
+/// name, once the broker has given them. A call that the machine refuses fails at once, as one does once a partition is
+/// deleted, which closes the partition's consumer.
 #[test]
 fn a_call_for_the_last_message_ids_gets_the_machines_answer() {
     run(async {
@@ -399,16 +484,14 @@ fn a_call_for_the_last_message_ids_gets_the_machines_answer() {
         world.create_legacy_topic(PARTITIONED, 2);
         let server = WorldServer::start(world).await;
         let client = client(&server, Duration::from_secs(5));
-        let partitioning = Partitioning { partitions: 2, total_queue_size: 50_000, update_interval: None };
-        let consumer =
-            ClassicConsumer::partitioned(options(SubType::Exclusive), PARTITIONED.into(), partitioning, Instant::now());
-        let updates = Box::pin(futures_util::stream::pending());
-        let consumer = Handle::start(&client, consumer, updates, None, None, false).await.unwrap();
+        let options = options(SubType::Exclusive);
+        let consumer = subscribe_on(&client, &[(PARTITIONED, 2)], options, None).await.unwrap();
         let last_ids =
             || consumer.last_message_ids(|consumer: &mut ClassicConsumer, now| consumer.last_message_ids(now));
         let ids = last_ids().await.unwrap();
-        let positions = ids.iter().map(|id| (id.ledger_id, id.entry_id, id.partition));
-        assert_eq!(positions.collect::<Vec<_>>(), [(-1, -1, 0), (-1, -1, 1)]);
+        let positions = ids.iter().map(|(topic, id)| (&**topic, id.ledger_id, id.entry_id, id.partition));
+        let partitions = [0, 1].map(|index| format!("{PARTITIONED}-partition-{index}"));
+        assert_eq!(positions.collect::<Vec<_>>(), [(&*partitions[0], -1, -1, 0), (&*partitions[1], -1, -1, 1)]);
 
         server.with(|w| w.delete_segment(PARTITIONED, 1));
         // Until the partition's consumer hears of it, the broker refuses the calls, as it no longer knows the consumer.

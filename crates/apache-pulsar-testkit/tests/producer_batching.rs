@@ -318,9 +318,10 @@ fn a_split_routes_the_open_batches_again_in_order() {
     assert!(h.producer.sends_parked_or_held() > 0);
 }
 
-/// An entry is stored whole or not at all: its messages time out together, on its first message's deadline.
+/// The messages of an entry time out on their own, each at its deadline, though the entry is stored whole: one that
+/// has not timed out when the receipt comes is stored.
 #[test]
-fn an_entry_times_out_whole() {
+fn the_messages_of_an_entry_time_out_on_their_own() {
     let options = ProducerOptions { send_timeout: Some(Duration::from_millis(100)), ..batching(100, 0, 10) };
     let mut h = Harness::new(world(1), TOPIC, options);
     h.world.hold_receipts = true;
@@ -333,7 +334,34 @@ fn an_entry_times_out_whole() {
     assert_eq!(h.result(first), None);
     h.advance(Duration::from_millis(1));
     assert_eq!(h.result(first), Some(&Err(SendError::Timeout)));
-    assert_eq!(h.result(second), Some(&Err(SendError::Timeout)));
+    assert_eq!(h.result(second), None);
+    h.world.hold_receipts = false;
+    h.world.release_receipts();
+    h.pump();
+    assert!(h.result(second).unwrap().is_ok());
+    assert_eq!(h.result(first), Some(&Err(SendError::Timeout)));
+}
+
+/// A message that times out in an open batch, whose delay is longer than its timeout, is never written; the batch
+/// goes on with the others.
+#[test]
+fn a_message_that_times_out_in_an_open_batch_is_not_written() {
+    let options = ProducerOptions { send_timeout: Some(Duration::from_millis(100)), ..batching(3, 0, 10_000) };
+    let mut h = Harness::new(world(1), TOPIC, options);
+    // Alone in it, then with a newer one.
+    let alone = h.send(Some("k"), "alone");
+    h.advance(Duration::from_millis(100));
+    assert_eq!(h.result(alone), Some(&Err(SendError::Timeout)));
+    let late = h.send(Some("k"), "late");
+    h.advance(Duration::from_millis(50));
+    h.send(Some("k"), "m0");
+    h.advance(Duration::from_millis(50));
+    assert_eq!(h.result(late), Some(&Err(SendError::Timeout)));
+    h.send(Some("k"), "m1");
+    assert!(h.world.stored(TOPIC).is_empty(), "a late message still counts in the batch");
+    h.send(Some("k"), "m2");
+    assert_eq!(entry_sizes(&h), [3]);
+    assert_eq!(values(&h), numbered("m", 3));
 }
 
 /// Key affinity with batched producers and shared segments (docs/6-scalable-topics.md §5): every entry holds one

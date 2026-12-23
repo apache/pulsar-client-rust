@@ -20,7 +20,7 @@
 
 use std::io::Write;
 
-use apache_pulsar_protocol::entry::{DecodeError, Decoded, decode};
+use apache_pulsar_protocol::entry::{self, DecodeError, Decoded};
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::{EntryId, MessageId};
 use apache_pulsar_protocol::proto::command_ack::ValidationError;
@@ -51,6 +51,12 @@ fn section(metadata: &MessageMetadata, payload: impl Into<Bytes>) -> PayloadSect
         metadata: metadata.encode_to_vec().into(),
         payload: payload.into(),
     }
+}
+
+const TOPIC: &str = "persistent://acme/sales/orders";
+
+fn decode(segment_id: i64, message: &CommandMessage, section: &PayloadSection) -> Result<Decoded, DecodeError> {
+    entry::decode(segment_id, &TOPIC.into(), message, section)
 }
 
 /// A batch's payload: each message's metadata, length-prefixed, then its value.
@@ -100,7 +106,8 @@ fn a_single_message() {
     assert_eq!((message.key.as_deref(), message.ordering_key.as_deref()), (Some("k"), Some(&[1u8, 2][..])));
     assert_eq!((message.sequence_id, message.event_time, message.redelivery_count), (7, Some(5), 2));
     assert_eq!((message.properties.clone(), message.null_value), (vec![kv("a", "1")], false));
-    assert_eq!((message.entry.producer_name.as_str(), message.entry.publish_time), ("p", 1_000));
+    let metadata = &message.entry.metadata;
+    assert_eq!((&*message.entry.topic, metadata.producer_name.as_str(), metadata.publish_time), (TOPIC, "p", 1_000));
 }
 
 #[test]
@@ -125,7 +132,7 @@ fn a_batch_is_split_into_its_messages() {
     );
     assert_eq!(zero.properties, vec![kv("n", "0")]);
     assert_eq!((one.key.as_deref(), one.sequence_id, one.null_value), (None, 41, true));
-    assert_eq!(one.entry.producer_name, "p");
+    assert_eq!((&*one.entry.topic, one.entry.metadata.producer_name.as_str()), (TOPIC, "p"));
 }
 
 /// The broker marks the indexes already acknowledged in `ack_set` (a cleared bit), and compaction marks the

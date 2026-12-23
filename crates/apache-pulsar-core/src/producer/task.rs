@@ -300,7 +300,7 @@ where
         {
             let client = self.client.clone();
             self.lookup = Some(Box::pin(async move {
-                let partitions = client.partitions(&topic).await;
+                let partitions = client.partitions(&topic, false).await;
                 partitions.inspect_err(|error| tracing::warn!(%topic, %error, "looking up the partitions failed")).ok()
             }));
         }
@@ -381,7 +381,7 @@ where
 pub fn send_error(error: SendError) -> Error {
     let kind = match &error {
         SendError::AlreadyClosed => ErrorKind::AlreadyClosed,
-        SendError::Timeout | SendError::Unavailable(_) => ErrorKind::Timeout,
+        SendError::Timeout | SendError::TimedOutRetrying(_) | SendError::Unavailable(_) => ErrorKind::Timeout,
         SendError::Server { error, .. } => server_error_kind(EnumValue::Known(*error)),
         SendError::TooLarge { .. } => ErrorKind::MessageTooLarge,
         SendError::Routing(_) => ErrorKind::Other,
@@ -403,6 +403,7 @@ mod tests {
         let cases = [
             (SendError::AlreadyClosed, ErrorKind::AlreadyClosed),
             (SendError::Timeout, ErrorKind::Timeout),
+            (SendError::TimedOutRetrying("no broker".into()), ErrorKind::Timeout),
             (SendError::Unavailable("no broker".into()), ErrorKind::Timeout),
             (terminated, ErrorKind::TopicTerminated),
             (SendError::TooLarge { size: 6, limit: 5 }, ErrorKind::MessageTooLarge),

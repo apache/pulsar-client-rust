@@ -71,7 +71,9 @@ pub struct ProducerOptions {
     /// its segments' producers `<name>-seg-<id>`.
     pub name: Option<String>,
     pub access_mode: ProducerAccessMode,
-    /// How long a message may wait for its receipt once it is on a segment's producer; `None` for no limit.
+    /// How long a message may wait to be stored; `None` for no limit. The scalable producer times its messages itself,
+    /// from the send. A [`SegmentProducer`] given a timeout, a classic producer's, times a message from when it gets
+    /// it, or from its first registration if that comes later, as Java v4's does.
     pub send_timeout: Option<Duration>,
     /// The sequence id before the first message's: the first is this plus one.
     pub initial_sequence_id: Option<i64>,
@@ -148,6 +150,9 @@ pub enum SendError {
     AlreadyClosed,
     #[error("the message was not stored within the send timeout")]
     Timeout,
+    /// It timed out after a failure the client retried: the last one.
+    #[error("the message was not stored within the send timeout: {0}")]
+    TimedOutRetrying(String),
     #[error("{0}")]
     Routing(#[from] LayoutError),
     #[error("the message is {size} bytes, more than the broker's limit of {limit}")]
@@ -303,6 +308,24 @@ impl Batches {
         self.bytes += size;
     }
 
+    /// Drops the messages of the sends up to `last`.
+    fn expire(&mut self, last: SendId) {
+        for batch in self.buckets.values_mut() {
+            batch.retain(|b| {
+                let keep = b.queued.send > last;
+                if !keep {
+                    self.messages -= 1;
+                    self.bytes -= b.queued.message.payload.len();
+                }
+                keep
+            });
+        }
+        self.buckets.retain(|_, batch| !batch.is_empty());
+        if self.is_empty() {
+            self.close_at = None;
+        }
+    }
+
     fn messages(self) -> impl Iterator<Item = Queued> {
         self.buckets.into_values().flatten().map(|b| b.queued)
     }
@@ -345,6 +368,8 @@ pub struct SegmentProducer {
     /// The highest sequence id given to a message.
     last_pushed: i64,
     registered_once: bool,
+    /// Why its last registration failed, until one succeeds.
+    registration_failure: Option<String>,
     /// When the first registration stops retrying.
     first_deadline: Instant,
     backoff: Backoff,
@@ -384,6 +409,7 @@ impl SegmentProducer {
             last_published,
             last_pushed: last_published,
             registered_once: false,
+            registration_failure: None,
             first_deadline,
             backoff: Backoff::new(RECONNECT_BACKOFF.0, RECONNECT_BACKOFF.1),
             jitter: Jitter::new(now.elapsed().as_nanos() as u64),
@@ -417,6 +443,11 @@ impl SegmentProducer {
     /// The highest sequence id the broker confirmed, or the initial one.
     pub fn last_sequence_id(&self) -> i64 {
         self.last_published
+    }
+
+    /// Why its last registration failed, unless one succeeded since.
+    pub fn registration_failure(&self) -> Option<&str> {
+        self.registration_failure.as_deref()
     }
 
     /// Whether it holds no message: none in an entry, an open batch, or waiting for a registration.
@@ -508,6 +539,7 @@ impl SegmentProducer {
         self.topic_epoch = success.topic_epoch;
         self.max_message_size = max_message_size;
         self.registered_once = true;
+        self.registration_failure = None;
         self.backoff.reset();
         // A fresh producer takes the broker's last sequence id, as Java's does, unless one was configured.
         if self.next_sequence == 0 && self.options.initial_sequence_id.is_none() {
@@ -531,6 +563,10 @@ impl SegmentProducer {
         if self.link != (Link::Connecting { generation }) {
             return Outcome::Nothing;
         }
+        self.registration_failure = Some(match &error {
+            RegisterError::Server { error, message } => format!("{error:?}: {message}"),
+            RegisterError::Unavailable(reason) => reason.clone(),
+        });
         let error = match error {
             RegisterError::Server { error: ServerError::TopicTerminatedError, message } => {
                 return self.terminate(SendError::Server { error: ServerError::TopicTerminatedError, message });
@@ -717,6 +753,20 @@ impl SegmentProducer {
             }
             Link::Gone | Link::Closing { .. } | Link::Closed => Vec::new(),
         }
+    }
+
+    /// Lets go of the messages of the sends up to `last`, which the layer above timed out. An entry goes once all of
+    /// its messages are timed out, and it is the oldest: until then it can still be stored, whole.
+    pub fn expire(&mut self, last: SendId) {
+        // The oldest are at the front, and going there moves no other message, however many wait behind.
+        let late = |queued: &Queued| queued.send <= last;
+        while self.entries.pop_front_if(|entry| entry.messages.iter().all(late)).is_some() {}
+        while self.waiting.pop_front_if(|w| late(&w.queued)).is_some() {}
+        // But for a message routed again, which can wait behind newer ones.
+        if self.waiting.iter().any(|w| late(&w.queued)) {
+            self.waiting.retain(|w| !late(&w.queued));
+        }
+        self.batches.expire(last);
     }
 
     /// Takes every message it holds, in call order.

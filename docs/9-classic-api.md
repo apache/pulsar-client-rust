@@ -112,7 +112,8 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   for it; `create` fails if any of them fails, and closes the others. Each partition counts its sequence ids, and a
   terminated, fenced or deleted partition ends alone. The producer checks the count again every minute (Java's
   `autoUpdatePartitionsInterval`), at a deadline of its task's own polling rather than on another timer, and adds
-  producers for new partitions; messages go to them once all have registered. A count that shrank changes nothing.
+  producers for new partitions; messages go to them once all have registered. A count that shrank changes nothing. As in
+  Java, only `create` lets the broker create the topic: a check of a topic deleted since doesn't bring it back.
 - **Routing** as in Java: round robin by default, where a keyed message goes to its key's partition and the others
   rotate, message by message, or with batching a partition at a time, for 10 batching delays of the wall clock; a
   single partition, picked at random; or the application's router, which routes keyed messages too.
@@ -156,7 +157,8 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 
 - **Subscription types:** Exclusive (Java's default), Shared, Failover and `Key_Shared`.
 - **Failover:** the broker picks the active consumer and tells each one with `CommandActiveConsumerChange`. The
-  consumer passes it to an optional listener, as Java's `ConsumerEventListener` does.
+  consumer passes it to an optional listener, as Java's `ConsumerEventListener` does, with the topic's name, a
+  partition's with its suffix, and the partition's index. Java's listener gets that topic's own consumer, for its name.
 - **`Key_Shared`:** auto-split hash ranges, Java's default, or sticky ranges the application gives, checked as Java's
   `KeySharedPolicy` checks them. The engine subscribes `Key_Shared` by key for the classic consumer, and with
   entry-bucket dispatch for the V5 Stream consumer ([5](5-segment-engine.md) §3).
@@ -188,8 +190,9 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   consumer still. `apache-pulsar`'s segment consumers differ: a refusal closes one, and the scalable layer subscribes
   another ([5](5-segment-engine.md) §1).
 - **Partitioned topics:** one single-topic consumer per partition, all on the consumer's loop, as Java's
-  `MultiTopicsConsumerImpl` runs a `ConsumerImpl` per partition. `subscribe` subscribes on every partition at once, and
-  fails as the first partition's fails, closing the others; no partition asks for messages before all have subscribed.
+  `MultiTopicsConsumerImpl` runs a `ConsumerImpl` per partition. `subscribe` subscribes on every partition at once. If
+  one fails, it fails as the first that did, once all have answered and the others are closed, their subscriptions left
+  as they are, as in Java; the error names the partition too. No partition asks for messages before all have subscribed.
   Each holds `min(queue, total / partitions)` messages, Java's share of a total of 50,000 by default
   (`maxTotalReceiverQueueSizeAcrossPartitions`), and receives take the partitions' messages in turn. Acks, negative
   acks and seeks to a message go to the partition that its id names (§5). As in Java, an id that names no topic is
@@ -199,7 +202,9 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   partition isn't subscribed, and if the broker refuses it on some partitions, the consumer goes on with those, where
   Java's unsubscribes the partitions it can and turns `Failed`, failing its acks and any other unsubscribe. Partitions
   added later are subscribed, on the same one-minute check as the producer's, each with its share of the new count,
-  where Java gives them the whole queue. Each partition keeps its own ack timeout, which on Exclusive and Failover
+  where Java gives them the whole queue. A check that finds the topic without partitions, as when it was deleted and
+  created again as one that isn't partitioned, closes their consumers, as in Java, and with them the consumer, where
+  Java's waits for partitions to come back. Each partition keeps its own ack timeout, which on Exclusive and Failover
   brings back that partition's messages only, where Java's brings back every partition's. A seek of one partition keeps
   the others' messages, as master's Java does.
 - **A topic that isn't partitioned:** the ids that its consumer hands out name it too, where Java's name none, and the
@@ -210,12 +215,35 @@ Java's v4 client is the reference wherever this document says nothing else, as J
 
 ### 6.3 Several topics
 
-A consumer on a list of topics, or on the topics of one namespace that match a pattern. The ids it hands out name
-their topic (§5), so that acks and seeks go to it. As in Java, the pattern's
-topics come from `CommandGetTopicsOfNamespace`, then from the topic-list watch (`CommandWatchTopicList`) where the
-broker advertises `supports_topic_watchers`, which the connection reads already. A check every minute by default
-reconciles the list, through the watch when it is connected and with `CommandGetTopicsOfNamespace` otherwise. The V5
-API's namespace subscription, a later capability, needs the same commands.
+A consumer on a list of topics, or on the topics of one namespace that match a pattern: Java's
+`MultiTopicsConsumerImpl`, and `PatternMultiTopicsConsumerImpl` over it.
+
+**A list.** The builder's `topic` adds a topic to the list, as Java's does, and `topics` adds several. They can be of
+several namespaces, partitioned or not, persistent or not, and partitions by their names. The same name twice counts
+once. A topic under two names is refused, as in Java, and so is a topic beside one of its own partitions, where what
+Java's does depends on which of the two lookups is answered first. A list of one topic is a consumer of that topic.
+
+- **One single-topic consumer per topic, or per partition of one that is partitioned,** all on the consumer's loop.
+  Together they are one consumer as a partitioned topic's are (§6.2): the subscribe takes all of them, and its error
+  names the topic; the first permits wait for all; receives take the messages of each in turn; acks, negative acks and
+  seeks to a message go to the topic that the id names, and an id that names none is refused; seeks by time,
+  redeliveries and unsubscribes go to all. `subscribe` looks up how many partitions each topic has before it subscribes
+  on any. The consumer's own topic is Java's generated name, `MultiTopicsConsumer-` and five letters or digits.
+- **A consumer's ids work on another.** Java's consumer of one topic that isn't partitioned hands out ids that name no
+  topic, which a consumer of several refuses. Here those ids name it (§6.2), so it takes them.
+- **Each topic by itself.** One that isn't partitioned has the whole receiver queue, and the partitions of one that is
+  share a total of their own, as in Java. So does each have its ack timeout, and its schemas: a schema version is the
+  topic's, or for a partition, the partitioned topic's.
+- **The last message ids** come in the order that the topics were given, each topic's partitions by index, those added
+  since last. Java's come in no particular order.
+- **The check for partitions** looks up every partitioned topic at once, but no other. A topic found without partitions
+  leaves the others to go on, and is subscribed again if it has some later.
+
+**A pattern.** As in Java, its topics come from `CommandGetTopicsOfNamespace`, then from the topic-list watch
+(`CommandWatchTopicList`) where the broker advertises `supports_topic_watchers`, which the connection reads already. A
+check every minute by default reconciles the list, through the watch when it is connected and with
+`CommandGetTopicsOfNamespace` otherwise. The V5 API's namespace subscription, a later capability, needs the same
+commands.
 
 ### 6.4 Reader
 
@@ -234,8 +262,8 @@ code is cut that way:
   partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
   `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for. The
   Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs, which also looks up the
-  partition counts a classic consumer asks for. So is `ClassicConsumer`, which runs one on a topic that isn't
-  partitioned, as Java's v4 `ConsumerImpl` does, and one per partition on a partitioned topic, as
+  partition counts a classic consumer asks for. So is `ClassicConsumer`, which runs one on each of its topics that
+  isn't partitioned, as Java's v4 `ConsumerImpl` does, and one per partition on each that is, as
   `MultiTopicsConsumerImpl` does.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer

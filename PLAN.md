@@ -374,7 +374,7 @@ latest and a stored id, inclusive or not.
 In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
 namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
 and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
-`tests/PORTING-classic.md`, and ports them. The first is in. The ids a consumer hands out name the topic of their
+`tests/PORTING-classic.md`, and ports them. Two are in. The first: the ids a consumer hands out name the topic of their
 message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes; `with_topic`
 names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go to the
 partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned topic,
@@ -385,6 +385,17 @@ that isn't subscribed. The total receiver queue of a partitioned topic can be se
 5.0.1 seek into batches and read the rest of a topic from a seek, inclusive or not; they take the last message ids of
 topics partitioned or not, of compacted topics, and of a non-persistent one, which the broker refuses; and they seek a
 partition by an id that names it.
+
+The second: a consumer takes a list of topics, partitioned or not, in the three APIs. The classic consumer's machine
+runs one single-topic consumer on each topic or partition, whose segments are numbers of their own rather than
+partition indexes, and takes each ack and seek to the topic that the id names. The subscribe now answers once every
+topic and partition has, and its error names the one that failed. A topic found without partitions at a later check has
+its consumers closed. The task looks up the partitioned topics all at once, keeps through a seek what it holds of the
+topics that stay where they are, and passes Failover's news on with the topic, which the application's listener now
+gets. Schemas are fetched by topic and version. The checks against 4.0.14 and 5.0.1 read topics of two namespaces,
+partitioned or not, persistent or not, under one consumer, each in order; they cover its acks, ack timeout, seeks and
+last message ids, partitions added to two topics, a topic that refuses the consumer, a topic left without partitions,
+and Failover's spread of a hundred topics over ten consumers.
 
 ### 5. Java's v4 tests
 

@@ -181,8 +181,9 @@ impl<T: 'static, Api> ProducerBuilder<T, Api> {
         self
     }
 
-    /// How long a message may wait to be stored once it is on its way to a broker; [`Duration::ZERO`] for no
-    /// limit. 30 s by default. A message that times out fails alone: the producer stays usable.
+    /// How long a message may wait to be stored, from its send, once it has room under the client's memory limit;
+    /// [`Duration::ZERO`] for no limit. 30 s by default. Moving to another segment doesn't start it again. A message
+    /// that times out fails alone: the producer stays usable.
     pub fn send_timeout(mut self, timeout: Duration) -> Self {
         self.settings.send_timeout = (!timeout.is_zero()).then_some(bounded(timeout));
         self
@@ -523,8 +524,8 @@ impl<T: 'static, Api> MessageBuilder<'_, T, Api> {
     ///   the message's segment refused the producer, which a Shared producer registers with its first message there.
     ///   The next message routed there tries again.
     /// - [`ProducerFenced`](ErrorKind::ProducerFenced): a newer exclusive producer took the topic.
-    /// - [`TopicTerminated`](ErrorKind::TopicTerminated): the message moved from a sealed segment to its successors ten
-    ///   times without being stored.
+    /// - [`TopicTerminated`](ErrorKind::TopicTerminated): the message was tried ten times, on a segment that was sealed
+    ///   each time, or no layout came to replace its sealed segment.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the producer is closed, or closed before a broker had the
     ///   message.
     pub async fn send(self) -> Result<MessageId> {

@@ -659,6 +659,6 @@ fn a_subscribe_lost_with_its_connection_is_sent_again() {
 fn a_queue_consumer_asks_for_no_partition_count() {
     let mut h = QueueHarness::new(world(1), TOPIC, options());
     assert_eq!(h.queue.poll_partition_lookup(), None);
-    h.queue.on_partition_count(Some(3), h.clock.now());
+    h.queue.on_partition_count(TOPIC, Some(3), h.clock.now());
     assert_eq!(h.queue.poll_action(), None);
 }

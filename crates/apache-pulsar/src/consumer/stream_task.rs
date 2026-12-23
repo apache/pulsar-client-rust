@@ -435,7 +435,6 @@ impl Task {
 
     fn connect(&mut self, segment: u64, generation: u64, topic: String) {
         let Some(command) = self.stream.subscribe_command(segment, 0) else { return };
-        self.writers.connect(segment, &topic);
         self.links.subscribe(self.client.core(), segment, generation, topic, command);
     }
 }

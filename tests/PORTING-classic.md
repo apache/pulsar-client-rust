@@ -560,10 +560,10 @@ runs a `ConsumerImpl` per partition. The engine's tests are in [p-classic] and [
     `a_seek_of_a_partition_leaves_the_ack_timeouts_of_the_others`.
   - Master's `MultiTopicsConsumerImplTest`, its partition rows. `testSelectiveSeekRefillsOnlySoughtPartition`, and
     `testSelectiveSeekGivesBackPermitsOfDroppedMessageOnce` without its listener:
-    `a_seek_to_a_message_moves_its_partition`. `testSelectiveSeekKeepsMessagesOfSkippedPartition` (partly covered), in
-    the same test: the other partitions keep the messages they have in, but for one a receive had taken and not handed
-    over yet as the seek completed, which goes. `testConsumerCleanupOnSubscribeFailure`, for a partition's subscribe:
-    `the_first_partition_refused_fails_the_subscribe_and_closes_the_others`.
+    `a_seek_to_a_message_moves_its_partition`. `testSelectiveSeekKeepsMessagesOfSkippedPartition`, in the same test:
+    the other partitions keep the messages they have in, and since step 4's part 2 those that a receive had taken too.
+    `testConsumerCleanupOnSubscribeFailure`, for a partition's subscribe:
+    `a_partition_refused_fails_the_subscribe_once_all_have_answered`.
     `testDontCheckForPartitionsUpdatesOnNonPartitionedTopics`: `subscribes_on_segment_0`. Its other rows are about
     consumers of several topics (step 4's), listeners, batch receive and pause (out of scope or not built), or Java's
     own bookkeeping (Java-only).
@@ -638,7 +638,7 @@ on a partitioned topic too.
   - Go `TestConsumerShared`, with a share for each consumer: `shared_consumers_share_the_messages_of_every_partition`.
     `TestConsumerAddTopicPartitions`, with the partition each message comes from:
     `a_consumer_reads_the_partitions_a_producer_routes_to_once_added`.
-- Step 4's: a seek by a received id on a consumer of several topics. Its part 1 has Java
+- Step 4's: a seek by a received id on a consumer of several topics, in its part 2. Its part 1 has Java
   `SubscriptionSeekTest.testSeekWithNonOwnerTopicMessage`, and Go `TestConsumerGetLastMessageIDs` and
   `TestPartitionConsumerGetLastMessageIDs`.
 
@@ -713,6 +713,99 @@ Where the classic consumer differs from Java:
   alone in its batch too. Java's leaves out an index of 0. Where no message is left, both leave out the index of 0 that
   a 5.0 broker gives a compacted topic's position.
 
+## Step 4, part 2: a list of topics
+
+Done. The classic consumer takes several topics, partitioned or not, and runs a consumer on each of them, or on each
+partition, as Java's `MultiTopicsConsumerImpl` does. The engine's tests are in [p-classic], core's in [core-consumer],
+the API's in [c-consumer], and the checks against 4.0.14 and 5.0.1 in `several_topics.rs` of [c-integration].
+
+- The list, in the API's `subscribe_refuses_invalid_settings`, unless another test is named.
+  - Java `ConsumerBuilderImplTest`'s `testConsumerBuilderImplWhenTopicNamesVarargsHasBlankTopic`,
+    `testConsumerBuilderImplWhenTopicNamesIsEmpty` and `testConsumerBuilderImplWhenTopicNamesHasBlankTopic`,
+    `TopicsConsumerImplTest.testTopicsNameSubscribeWithBuilderFail`,
+    `MultiTopicsConsumerImplTest.testValidTopicNames` and `MultiTopicsConsumerTest.testSameTopics` (covered): no topic,
+    a blank or an invalid one, or one under two names.
+  - Java `TopicsConsumerImplTest.testResubscribeSameTopic` (partly covered): a topic beside one of its own partitions
+    is refused. Java's adds topics to a running consumer.
+  - Java `TopicsConsumerImplTest.testGetConsumersAndGetTopics` (partly covered: `topic` adds to `topics`, and the
+    consumer's own topic is Java's generated name; Java's also counts its inner consumers): engine
+    `subscribes_on_every_topic_and_asks_for_messages_once_all_did`, API
+    `a_consumer_on_several_topics_gets_every_topics_messages`.
+- The messages, all covered.
+  - Java `TopicsConsumerImplTest`'s `testDifferentTopicsNameSubscribe`, `multiTopicsInDifferentNameSpace`,
+    `testSyncProducerAndConsumer` and `testAsyncConsumer`, 4.0.14's
+    `TopicFromMessageTest.testMultiTopicConsumerNoBatchShortName` and `testMultiTopicConsumerBatchShortName`, and Go
+    `TestMultiTopicConsumerReceive`: API `a_consumer_on_several_topics_gets_every_topics_messages`, real
+    `a_consumer_reads_topics_of_every_kind`.
+  - Java `MultiTopicsConsumerTest.testShouldMaintainOrderForIndividualTopicInMultiTopicsConsumer`: engine
+    `receives_take_the_topics_messages_in_turn`, real `each_of_several_topics_keeps_its_order`.
+  - Master's `ConsumerQueuePermitCompatibilityTest.testMultiTopicInitialPermitsReconnectAndSeek`: engine
+    `subscribes_on_every_topic_and_asks_for_messages_once_all_did`, API `a_seek_without_a_topic_moves_every_topic`, real
+    `seeks_and_last_message_ids_cover_several_topics`.
+  - Java `SchemaTest.testMultiTopicSetSchemaProvider` and `testMultiTopicSetSchemaProviderWithKeyValue`, with generic
+    records: API and real `each_topics_messages_read_with_its_own_schemas`.
+- A topic that can't be subscribed, all covered.
+  - Java `TopicsConsumerImplTest.testExclusiveSubscribe` and `MultiTopicsConsumerTest.testSubscriptionNotFound`: API
+    `a_topic_that_refuses_the_consumer_fails_the_subscribe`, real
+    `a_topic_that_refuses_the_consumer_fails_the_subscribe_on_several`.
+  - Java `MultiTopicsConsumerImplTest.testConsumerCleanupOnSubscribeFailure`, whose lookup of the partitions fails:
+    API `a_topic_whose_partitions_arent_known_fails_the_subscribe`.
+  - Java `TopicsConsumerImplTest.testSubscriptionMustCompleteWhenOperationTimeoutOnMultipleTopics`: API
+    `a_subscribe_on_several_topics_ends_by_the_operation_timeout`.
+- Acks, the ack timeout and the unsubscribe.
+  - Java `ConsumerAckListTest.testAckMessageInAnotherTopic` (covered), `MultiTopicsConsumerTest`
+    `testAcknowledgeWrongMessageId` (partly covered: a producer's ids are refused, but those of a consumer of one topic
+    name it here, and are taken), `MultiTopicsConsumerImplTest`
+    `testBatchAcknowledgeRemovesOnlyAckedMessageIdsFromTracker` (partly covered: the list is split by topic; the tracker
+    is Java's own), and Go `TestMultiTopicAckIDList` (partly covered: its row with a pattern comes with part 3, and the
+    error for each id is Go's). Engine `acks_go_to_the_topic_their_id_names`, API
+    `acks_go_to_their_messages_topics`, real `a_list_of_acks_goes_to_its_messages_topics`.
+  - Java `TopicsConsumerImplTest.testConsumerUnackedRedelivery` (covered): API
+    `on_several_topics_the_ack_timeout_has_what_isnt_acknowledged_come_again`, real
+    `the_ack_timeout_brings_back_what_is_left_on_each_of_several_topics`.
+  - Go `TestMultiTopicConsumerUnsubscribe` (covered): API
+    `an_unsubscribe_on_several_topics_removes_the_subscription_on_each`, real `a_consumer_reads_topics_of_every_kind`.
+- Seeks and the last message ids. The real ones are all in `seeks_and_last_message_ids_cover_several_topics`.
+  - Master's `MultiTopicsConsumerImplTest.testSelectiveSeekKeepsMessagesOfSkippedPartition`, for topics (covered, but
+    for its row by a function): engine `a_seek_outdates_the_messages_of_the_topics_it_moves`, core
+    `a_seek_of_a_topic_keeps_what_a_waiting_receive_holds_of_the_others` and
+    `a_seek_of_a_topic_keeps_what_a_dropped_receive_gives_back_of_the_others`.
+  - Java `TopicsConsumerImplTest.testSeekToNewerPosition` (partly covered: by time, neither by a function nor with a
+    listener): API `a_seek_without_a_topic_moves_every_topic`, and real.
+  - Java `SubscriptionSeekTest.testSeekByFunctionAndMultiTopic` (partly covered: a seek on each topic and partition in
+    place of a function): API `a_seek_moves_the_topic_that_its_id_names`, and real.
+  - Java `TopicsConsumerImplTest.testGetLastMessageId` and Go `TestMultiTopicGetLastMessageIDs` (covered): engine
+    `the_last_message_ids_come_from_every_topic`, API `every_topic_has_its_last_message_id`, and real.
+- The partitions of each topic, all covered.
+  - Java `TopicsConsumerImplTest.testTopicAutoUpdatePartitions`, and `MultiTopicsConsumerImplTest`
+    `testDontCheckForPartitionsUpdatesOnNonPartitionedTopics` for a list: engine
+    `looks_the_partitioned_topics_up_all_at_once`, API and real
+    `the_consumer_follows_the_partitions_added_to_each_topic`.
+  - Java `MultiTopicsConsumerImplTest.testOnTopicsExtendedRemovedTopicCleansUnackedMessages`,
+    `UnAckedTopicMessageRedeliveryTrackerTest`'s `testRemoveTopicMessages` and
+    `testRemoveTopicMessagesDoesNotMatchPrefixTopic`, and `TopicMessageIdImplTest.testHasSameBasePartitionedTopic`, by
+    what they are for: a topic found without partitions takes its messages along, and no other topic's. Engine
+    `a_topic_left_without_partitions_has_its_consumers_closed`.
+- Failover's active consumer (covered). Java `TopicsConsumerImplTest.testTopicsDistribution`: real
+  `failover_spreads_the_topics_over_its_consumers`. Its listener, which learns the topic: engine
+  `passes_on_the_news_of_each_topics_active_consumer`, API
+  `a_consumer_on_several_topics_hears_which_it_is_active_on`.
+
+Where the classic consumer differs from Java:
+
+- `subscribe` looks up how many partitions each topic has before it subscribes on any: one that can't tell fails it with
+  no subscription made. Java subscribes on each topic as soon as its own lookup is answered.
+- The topics, and their last message ids, are in the order given. Java's builder sorts the names, and its last message
+  ids come in no particular order.
+- A topic beside one of its own partitions is always refused. In Java the outcome depends on which of the two lookups
+  is answered first.
+- The ids of a consumer of one topic name it, so a consumer of several takes them. Java's, of a topic that isn't
+  partitioned, name none, and are refused.
+- Each topic keeps its own ack timeout, as each partition does (5a).
+- A seek of one topic keeps the other topics' messages, as master's Java does. 4.0.14's and 5.0.1's drop them.
+- A consumer left without any topic to receive from, as its partitioned topics are found without partitions, closes.
+  Java's stays, and waits for partitions to come back.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -724,6 +817,13 @@ New tests, in the part named:
 - Subscription properties as the broker keeps them (4b): `a_subscription_keeps_the_properties_it_was_created_with`.
 - Each partition's queue, `min(queue, 50000 / partitions)` (5a), and of the total set in its place (step 4's part
   1): `each_partition_holds_its_share_of_the_receiver_queue`.
+- A topic given twice under one name, as Java's set of names takes it (step 4's part 2):
+  `a_topic_given_twice_counts_once`.
+- A topic found without partitions, as an application sees it (step 4's part 2): engine
+  `what_waits_on_a_topic_left_without_partitions_fails` and
+  `a_consumer_whose_only_topic_is_left_without_partitions_closes`, API
+  `a_topic_left_without_partitions_leaves_the_others_and_can_come_back`, real
+  `a_topic_left_without_partitions_leaves_the_others`.
 
 ## Not ported
 
@@ -737,7 +837,13 @@ New tests, in the part named:
 - **Java-only.** Protocol v11 variants, Java's scheduling (`AcknowledgmentsGroupingFlushesTest`), autoscaling
   (`ConsumerImplTest.testMaxReceiverQueueSize`, `testUpdateAutoScaleReceiverQueueHintRaceWithConcurrentDrain`), a null
   schema (`testCreateConsumerWhenSchemaIsNull`), the pool's count of a connection's users
-  (`testConnectionOpenedAfterConsumerCloseReleasesConnection`), memory, buffer-release, lock and race tests.
+  (`testConnectionOpenedAfterConsumerCloseReleasesConnection`), memory, buffer-release, lock and race tests. Of
+  consumers of several topics: what subscribes a running one on a topic, or unsubscribes it
+  (`TopicsConsumerImplTest.testTopicNameValid`, `testSubscribeUnsubscribeSingleTopic`, `MultiTopicsConsumerImplTest`
+  `testParallelSubscribeAsync`, `testUnsubscribeAsyncInvalidTopicNameReturnsFailedFuture`), its receive loops
+  (`MultiTopicsConsumerTest.testMultiTopicsConsumerCloses`, `testSeekKeepsOneReceiveLoopPerConsumer`) and its
+  bookkeeping (`testSeekLeavesConsumerReplacedDuringSeekToItsReplacement`,
+  `testOldEpochMessageFromSubConsumerGivesBackPermitOnce`).
 - **Out of scope.** What [9](../docs/9-classic-api.md) §2 leaves for later: broker-confirmed acks (Go
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
   and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
@@ -749,13 +855,16 @@ New tests, in the part named:
   `NonDurableSubscriptionTest.testNonDurableSubscription`, `ConsumerBuilderImplTest.testConsumerMode`, Go
   `TestConsumerNonDurable`. The end of a topic: `TopicTerminationTest`'s `testSimpleTerminationConsumer`,
   `testSubscribeOnTerminatedTopic` and `testSubscribeOnTerminatedTopicWithNoMessages`. And a consumer without a
-  receiver queue, of size 0, which the builder refuses: `ZeroQueueSizeTest` (9).
-- **Step 4's.** Per-topic settings (`ConsumerImplTest.testTopicPriorityLevel`), consumers on several topics or a
-  pattern, and readers.
+  receiver queue, of size 0, which the builder refuses: `ZeroQueueSizeTest` (9). What question 6 leaves out. Settings
+  for each topic: `ConsumerImplTest.testTopicPriorityLevel`, `ConsumerBuilderImplTest.testTopicConsumerBuilder` and
+  `TopicConsumerBuilderImplTest` (2). A seek by a function: `SubscriptionSeekTest`'s `testSeekTimeByFunction` and
+  `testExceptionBySeekFunction`, and the rows of others by a function.
+- **Step 4's.** Consumers on a pattern, and readers.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference.
 - **Settings a stock broker lacks.** Unacked-message limits, `Key_Shared` disabled, entries per ledger
-  (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), and master's balanced
-  Failover assignment (`testConsistentHashing*`).
+  (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), consistent hashing for
+  Failover's partitions (`TopicsConsumerImplTest.testPartitionedTopicDistribution`), and master's balanced Failover
+  assignment (`testConsistentHashing*`).
 
 ## Questions
 
@@ -772,6 +881,9 @@ New tests, in the part named:
    ignores the partial acks, and part 2a acknowledges each batch whole once all its messages are.
 5. **`maxTotalReceiverQueueSizeAcrossPartitions` on the builder?** Decided: yes, in step 4's part 1, for each topic,
    as in Java.
+6. **What Java's consumer of several topics sets for each topic.** Decided: its seek by a function of the topic isn't
+   built, since a seek on each topic or partition, by an id that names it, does the same, and neither are settings for
+   each topic (`topicConfiguration`), its priority level among them.
 
 Behaviour inside step 3 that the ports pin down, with no question: redelivered messages already acknowledged are
 dropped; subscribe errors are retried as Java retries them; a consumer without a name gets one; the negative-ack delay
