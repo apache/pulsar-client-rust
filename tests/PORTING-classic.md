@@ -757,8 +757,8 @@ the API's in [c-consumer], and the checks against 4.0.14 and 5.0.1 in `several_t
     `testAcknowledgeWrongMessageId` (partly covered: a producer's ids are refused, but those of a consumer of one topic
     name it here, and are taken), `MultiTopicsConsumerImplTest`
     `testBatchAcknowledgeRemovesOnlyAckedMessageIdsFromTracker` (partly covered: the list is split by topic; the tracker
-    is Java's own), and Go `TestMultiTopicAckIDList` (partly covered: its row with a pattern comes with part 3, and the
-    error for each id is Go's). Engine `acks_go_to_the_topic_their_id_names`, API
+    is Java's own), and Go `TestMultiTopicAckIDList` (partly covered: its row with a pattern is part 3's, and the error
+    for each id is Go's). Engine `acks_go_to_the_topic_their_id_names`, API
     `acks_go_to_their_messages_topics`, real `a_list_of_acks_goes_to_its_messages_topics`.
   - Java `TopicsConsumerImplTest.testConsumerUnackedRedelivery` (covered): API
     `on_several_topics_the_ack_timeout_has_what_isnt_acknowledged_come_again`, real
@@ -806,6 +806,110 @@ Where the classic consumer differs from Java:
 - A consumer left without any topic to receive from, as its partitioned topics are found without partitions, closes.
   Java's stays, and waits for partitions to come back.
 
+## Step 4, part 3: a pattern, by listing the namespace's topics
+
+Done. The classic consumer takes the topics of a namespace that match a pattern, as Java's
+`PatternMultiTopicsConsumerImpl` does, from the lists that it asks a broker for. The watch, which tells it of the
+changes in between, is part 4's. The engine's tests are in [p-classic], core's in [core-consumer], the API's in
+[c-consumer], the pattern's own unit tests in [`pattern.rs`][c-pattern], and the checks against 4.0.14 and 5.0.1 in
+`pattern.rs` of [c-integration].
+
+- The pattern, in its unit tests, unless a layer is named.
+  - Java `TopicsPatternTest.testNamespace` (covered): `a_pattern_starts_with_its_namespace`.
+  - Java `TopicListTest.testFilterTopics`, `TopicsPatternFactoryTest`'s `testCreateWithJdkPattern`,
+    `testCreateWithJdkPatternContainingTopicDomainScheme`, `testCreateWithStringContainingTopicDomainScheme`,
+    `testCreateWithAllTopicsPattern` and `testMatchAll`, and Go `TestFilterTopics` (covered, with Java's rule: Go's
+    pattern can match a part of the name): `a_topic_matches_by_its_whole_name`.
+  - Java `TopicListTest.testRemoveTopicDomainScheme` (partly covered: a name between `\Q` and `\E` is refused):
+    `a_patterns_domain_counts_for_nothing`, `refuses_a_pattern_that_it_cant_look_for`.
+  - Java `PatternTopicsConsumerImplTest.testPatternQuote` (partly covered: a name escaped with backslashes, not by
+    `Pattern.quote`): `a_topic_matches_by_its_whole_name`, real `a_patterns_acks_go_to_their_messages_topics`.
+  - Java `TopicsPatternFactoryTest.testRE2JParsingFailure` (partly covered: the pattern that RE2/J refuses is refused
+    here too, but Java's client, whose patterns are the JDK's, takes it): `refuses_a_pattern_that_it_cant_look_for`.
+  - Java `PatternTopicsConsumerImplTest.testPatternTopicsSubscribeWithBuilderFail` (partly covered: a second pattern
+    replaces the first one, where Java's builder refuses it): API `subscribe_refuses_invalid_settings`.
+- The lists of topics.
+  - Java `BinaryProtoLookupServiceTest`'s `testGetTopicsRetriesAfterConnectionClosedMidRequest`,
+    `testGetTopicsFailsWithTimeoutWhenNoTimeIsLeftToRetry` and `testGetTopicsDoesNotRetryNonRetriableError`, which
+    4.0.14 lacks (covered): core `asks_for_the_topics_again_when_the_connection_closes`, `a_list_of_topics_times_out`,
+    `a_refused_list_of_topics_fails_at_once`.
+  - Java `PatternTopicsConsumerImplAuthTest.testBinaryProtoToGetTopicsOfNamespace` (partly covered: the simulated
+    broker refuses the list whoever asks): API `a_subscribe_on_a_pattern_fails_when_the_broker_refuses_the_list`.
+  - Java `LookupServiceTest.testGetTopicsOfGetTopicsResult` (partly covered: not over HTTP): API
+    `a_consumer_on_a_pattern_gets_the_messages_of_the_topics_that_match`.
+  - Java `TopicListTest.testCalculateHash` (covered): unit, in [`topic_list.rs`][p-topic-list],
+    `the_hash_tells_lists_of_topics_apart_whatever_their_order`.
+  - Java `PatternMultiTopicsConsumerImplTest`'s `testChangedUnfilteredResponse`, `testChangedFilteredResponse`,
+    `testUnchangedResponse` and `testPatternSubscribeWithoutWatcher` (covered): engine
+    `takes_the_topics_of_each_list_that_match`.
+  - Java `PatternConsumerUpdateQueueTest`'s `testErrorTask` (covered), `testRecheckTask` and `testDelayedRecheckTask`
+    (partly covered: one list at a time, in place of Java's queue): engine `asks_for_the_topics_once_at_a_time`, core
+    `a_consumer_on_a_pattern_asks_for_its_topics_every_period`.
+  - Master's `PatternConsumerUpdateQueueTest.testFailedAddWithQueuedRecheckAfterClose` (covered) and
+    `PatternMultiTopicsConsumerImplTest.testLateFailedChildCallbackAfterCloseDoesNotScheduleCleanup` (partly covered:
+    a closed consumer does nothing more; the executor is Java's own): engine `a_closed_consumer_takes_no_topics`, core
+    `a_consumer_on_a_pattern_asks_for_its_topics_every_period`.
+  - Java `ConsumerBuilderImplTest.testLoadConfNotModified`, its period (covered): API
+    `a_consumer_on_a_pattern_looks_for_its_topics_every_minute_by_default`.
+- The topics that match.
+  - Java `PatternTopicsConsumerImplTest`'s `testBinaryProtoToGetTopicsOfNamespacePersistent`,
+    `testBinaryProtoToGetTopicsOfNamespaceNonPersistent`, `testBinaryProtoToGetTopicsOfNamespaceAll` and
+    `testBinaryProtoSubscribeAllTopicOfNamespace` (covered): engine `subscribes_on_the_topics_that_match`, API
+    `a_consumer_on_a_pattern_gets_the_messages_of_the_topics_that_match`, real
+    `a_pattern_takes_the_topics_of_its_mode`.
+  - Java `MultiTopicsConsumerTest.testMultipleIOThreads` (partly covered: a pattern of 200 topics and partitions; the
+    threads are Java's) and `SchemaTest.testGetSchemaWithPatternTopic` (covered): API
+    `the_other_apis_consume_from_a_pattern`, real `a_pattern_takes_two_hundred_topics_at_once`.
+  - Go `TestMultiTopicAckIDList`'s row with a pattern and `TestRegexTopicGetLastMessageIDs` (covered), and
+    `TestRegexConsumer` (partly covered: no forced unsubscribe): API
+    `a_consumer_on_a_pattern_acknowledges_on_the_topics_that_its_ids_name`, real
+    `a_patterns_acks_go_to_their_messages_topics`.
+  - Java `PulsarClientImplTest.testConsumerIsClosed` (covered): engine `with_no_topic_there_is_nothing_to_wait_for`, API
+    `a_consumer_on_a_pattern_looks_for_its_topics_every_minute_by_default`.
+- The topics that come.
+  - Java `PatternTopicsConsumerImplTest`'s `testAutoSubscribePatternConsumer`, `testSubscribePatterBrokerDisable` and
+    `testPreciseRegexpSubscribeDisabledTopicWatcher`, `PatternMultiTopicsConsumerTest.testSimple`,
+    `NonPersistentTopicE2ETest.testPatternTopic`, and Go `TestRegexConsumerDiscover` (covered): API
+    `a_consumer_on_a_pattern_follows_the_topics_that_come_and_go`, real `a_pattern_finds_the_topics_that_come_later`.
+  - Master's `PatternMultiTopicsConsumerImplTest`: `testFailedChildIsRemovedAndFullRecheckCreatesReadyReplacement`,
+    `testPartitionSubscribeFailureDoesNotRollBackHealthySiblingCount`,
+    `testFailedPartitionExpansionPreservesHealthyAndReconnectingChildren` and
+    `testAllFailedPartitionsRemoveEmptyBaseEntry` (covered), and
+    `testPartialPartitionLookupReconcilesCountAcrossRechecks` (partly covered: the next list has what was missing; the
+    count is Java's own): engine `a_topic_found_later_that_refuses_the_consumer_is_tried_again`. Its
+    `testPartitionLookupFailureRollsBackCountBeforeRecheckRetries` (partly covered, for the same reason): engine
+    `asks_for_the_topics_once_at_a_time`.
+- The topics that go, all covered.
+  - Java `PatternTopicsConsumerImplTest`'s `testAutoUnsubscribePatternConsumer` and `testTopicDeletion`, and
+    `PatternMultiTopicsConsumerImplTest.testOnTopicsRemovedCleansUnackedMessagesForRemovedPartitionedTopic`: engine
+    `closes_the_consumers_of_the_topics_that_are_gone`, API
+    `a_consumer_on_a_pattern_follows_the_topics_that_come_and_go`, real
+    `a_deleted_topic_leaves_the_pattern_and_stays_deleted`.
+  - Java `TopicGCTest`'s `testRecreateConsumerAfterOnePartGc` and `testAppendCreateConsumerAfterOnePartGc`: API
+    `a_partition_that_is_gone_keeps_no_consumer_from_the_others`, real
+    `a_pattern_keeps_the_partitions_beside_one_that_is_gone`.
+- A topic that refuses the consumer (covered). Java `PatternMultiTopicsConsumerTest.testFailedSubscribe` and
+  `PatternConsumerUpdateQueueTest.testFailedSubscribe`: engine `a_refusal_fails_the_first_subscribe_on_a_pattern`, API
+  and real `a_topic_that_refuses_the_consumer_fails_the_subscribe_on_a_pattern`.
+
+Where the classic consumer differs from Java:
+
+- The pattern's syntax is that of `regex-lite`. It refuses look-around, backreferences, `\p{…}`, `\Q…\E` and
+  operations on character classes. A `+` after another quantifier repeats it, where Java's makes it possessive.
+- A `^` before the tenant, and backslashes in the tenant and the namespace, are taken. Java refuses such a pattern.
+- The broker gets the pattern without its domain, so that a longer one fits in the 50 characters that it takes by
+  default. Java's goes as it is given. A domain before each alternative goes too, where Java's client cuts the pattern
+  off at the second.
+- A list that fails with the broker's `MetadataError` fails the subscribe at once. Java's from 5.0.1 asks again, until
+  the operation timeout.
+- A topic that was deleted since the list came is left out of the first subscribe. Java's fails.
+- No subscribe creates a topic. Java's lets the broker create a partition found later.
+- Of a partitioned topic that isn't persistent, the consumer takes the partitions that the broker lists. Java's takes
+  all those that the topic counts, until a list comes without them.
+- A topic found later that refuses the consumer is tried again with the next list. Java's asks for one after 10 seconds.
+- Reading compacted needs the mode of the persistent topics. Java takes it with any, and the subscribe fails if a topic
+  that matches isn't persistent.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -816,7 +920,8 @@ New tests, in the part named:
 - Seek on `Key_Shared` (4b): `a_seek_delivers_each_key_in_order_again`.
 - Subscription properties as the broker keeps them (4b): `a_subscription_keeps_the_properties_it_was_created_with`.
 - Each partition's queue, `min(queue, 50000 / partitions)` (5a), and of the total set in its place (step 4's part
-  1): `each_partition_holds_its_share_of_the_receiver_queue`.
+  1): `each_partition_holds_its_share_of_the_receiver_queue`. Of the partitions that a pattern finds (its part 3):
+  engine `subscribes_on_the_topics_that_match`, API `the_partitions_share_the_total_receiver_queue`.
 - A topic given twice under one name, as Java's set of names takes it (step 4's part 2):
   `a_topic_given_twice_counts_once`.
 - A topic found without partitions, as an application sees it (step 4's part 2): engine
@@ -824,6 +929,17 @@ New tests, in the part named:
   `a_consumer_whose_only_topic_is_left_without_partitions_closes`, API
   `a_topic_left_without_partitions_leaves_the_others_and_can_come_back`, real
   `a_topic_left_without_partitions_leaves_the_others`.
+- With a pattern (step 4's part 3):
+  - a topic deleted since the list came: engine `a_topic_gone_since_the_list_fails_nothing`, API
+    `a_topic_that_refuses_the_consumer_fails_the_subscribe_on_a_pattern`;
+  - a topic deleted, then created again: engine `a_deleted_topic_is_found_again_once_it_is_back`, real
+    `a_deleted_topic_leaves_the_pattern_and_stays_deleted`;
+  - when the topics found later ask for messages: engine
+    `the_topics_found_later_ask_for_messages_each_once_its_partitions_have_subscribed`;
+  - an unsubscribe as topics come and go, or that one refuses: engine
+    `an_unsubscribe_leaves_the_topics_that_it_was_removed_from`, `an_unsubscribe_ends_though_a_topic_goes_meanwhile`;
+  - a pattern that is the escaped name of a topic, its namespace too: unit
+    `a_pattern_can_be_the_escaped_name_of_a_topic`.
 
 ## Not ported
 
@@ -859,7 +975,7 @@ New tests, in the part named:
   for each topic: `ConsumerImplTest.testTopicPriorityLevel`, `ConsumerBuilderImplTest.testTopicConsumerBuilder` and
   `TopicConsumerBuilderImplTest` (2). A seek by a function: `SubscriptionSeekTest`'s `testSeekTimeByFunction` and
   `testExceptionBySeekFunction`, and the rows of others by a function.
-- **Step 4's.** Consumers on a pattern, and readers.
+- **Step 4's.** The topic-list watch, and readers.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference.
 - **Settings a stock broker lacks.** Unacked-message limits, `Key_Shared` disabled, entries per ledger
   (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), consistent hashing for
@@ -892,9 +1008,11 @@ is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`, 
 [c-consumer]: ../crates/apache-pulsar-classic/src/consumer_tests.rs
 [c-integration]: ../crates/apache-pulsar-classic/tests/integration/main.rs
 [c-message-id]: ../crates/apache-pulsar-classic/src/message_id.rs
+[c-pattern]: ../crates/apache-pulsar-classic/src/pattern.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
+[p-topic-list]: ../crates/apache-pulsar-protocol/src/topic_list.rs
 [tk-consumer]: ../crates/apache-pulsar-testkit/tests/consumer.rs
 [tk-seek]: ../crates/apache-pulsar-testkit/tests/seek.rs
 [tk-types]: ../crates/apache-pulsar-testkit/tests/subscription_types.rs

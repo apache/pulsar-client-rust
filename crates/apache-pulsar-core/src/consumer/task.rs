@@ -26,7 +26,8 @@
 //! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
 //! its close. It tells the application how each seek and unsubscribe went, and the last message ids it asked for, and
 //! passes the news of Failover's active consumer to its [`Listener`]. It looks up the partition counts that a classic
-//! consumer asks for, of its partitioned topics. Everything is polled from one future.
+//! consumer asks for, of its partitioned topics, or the topics that match its pattern. Everything is polled from one
+//! future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
@@ -45,6 +46,7 @@ use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
+use apache_pulsar_protocol::topic_list::{ListTopics, TopicList};
 use buffa::{EnumValue, MessageView};
 use futures_channel::{mpsc, oneshot};
 use futures_util::stream::FuturesUnordered;
@@ -120,6 +122,8 @@ pub trait Controller<M> {
 type Sleep = Pin<Box<dyn Future<Output = ()>>>;
 /// A topic's partition count being looked up: `None` if that fails.
 type Lookup = Pin<Box<dyn Future<Output = (String, Option<u32>)>>>;
+/// The topics that match a pattern being asked for: `None` if that fails.
+type Listing = Pin<Box<dyn Future<Output = Option<TopicList>>>>;
 
 /// A receive waiting for its messages.
 struct Waiter {
@@ -156,6 +160,7 @@ pub(crate) struct Task<M: Machine> {
     timer: Option<(Instant, Sleep)>,
     /// The lookups of partition counts under way.
     lookups: FuturesUnordered<Lookup>,
+    listing: Option<Listing>,
 }
 
 impl<M: Machine> Task<M> {
@@ -187,6 +192,7 @@ impl<M: Machine> Task<M> {
             closed: false,
             timer: None,
             lookups: FuturesUnordered::new(),
+            listing: None,
         }
     }
 
@@ -401,7 +407,24 @@ impl<M: Machine> Task<M> {
             progressed = true;
             self.consumer.on_partition_count(&topic, partitions, Instant::now());
         }
+        if let Some(listing) = &mut self.listing
+            && let Poll::Ready(topics) = listing.as_mut().poll(cx)
+        {
+            progressed = true;
+            self.listing = None;
+            self.consumer.on_topics(topics, Instant::now());
+        }
         progressed
+    }
+
+    /// Asks a broker for the topics that match the consumer's pattern.
+    fn list_topics(&mut self, listing: ListTopics) {
+        let client = self.client.clone();
+        self.listing = Some(Box::pin(async move {
+            let topics = client.topics(&listing).await;
+            let namespace = &listing.namespace;
+            topics.inspect_err(|error| tracing::warn!(%namespace, %error, "listing the topics failed")).ok()
+        }));
     }
 
     /// Polls the sleep until `deadline`, starting a new one when the deadline changed.
@@ -494,7 +517,11 @@ impl<M: Machine> Task<M> {
                 Action::Send { segment, command } => self.links.send(segment, *command),
                 Action::CloseConsumer { segment, generation } => self.close_consumer(segment, generation),
                 Action::Ask { segment, generation, ask } => self.links.ask(segment, generation, ask),
+                Action::ListTopics(listing) => self.list_topics(listing),
                 Action::Subscribed(result) => self.subscribed(result),
+                Action::Refused(error) => {
+                    tracing::warn!(error = %subscribe_error(error), "a topic found later refused the consumer");
+                }
                 Action::Sought(result) => self.sought(result),
                 Action::Unsubscribed(result) => self.unsubscribed(result),
                 Action::LastMessageIds { call, ids } => self.last_message_ids(call, ids),

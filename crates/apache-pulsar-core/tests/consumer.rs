@@ -19,8 +19,8 @@
 //!
 //! The classic consumer's decisions are tested deterministically in the protocol crate, and the task's runs of the V5
 //! consumers in `apache-pulsar`'s tests; these tests check what the task does for the classic consumer: its receives,
-//! as Java's v4 consumer answers them, its seeks and unsubscribes, the news of Failover's active consumer, and the
-//! links' subscribe, as Go's tests check its own.
+//! as Java's v4 consumer answers them, its seeks and unsubscribes, the news of Failover's active consumer, the links'
+//! subscribe, as Go's tests check its own, and the lists of the topics that match a pattern.
 
 use std::cell::RefCell;
 use std::pin::Pin;
@@ -35,14 +35,16 @@ use apache_pulsar_core::consumer::writers::Delivered;
 use apache_pulsar_core::error::{ErrorKind, Result};
 use apache_pulsar_core::links::consumer::Links;
 use apache_pulsar_core::local::LocalClient;
-use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning};
+use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning, Pattern};
 use apache_pulsar_protocol::consumer::{ConsumerOptions, LastMessageIdsError, SeekError, SeekTo, UnsubscribeError};
 use apache_pulsar_protocol::consumer_machine::{Answer, Ask};
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::command_subscribe::SubType;
+use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
+use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{MessageMetadata, ServerError};
+use apache_pulsar_protocol::topic_list::ListTopics;
 use apache_pulsar_testkit::scalable::World;
 use apache_pulsar_testkit::server::WorldServer;
 use bytes::Bytes;
@@ -601,5 +603,109 @@ fn an_ask_without_a_link_is_answered_at_once() {
         let answer = std::future::poll_fn(|cx| links.poll_answer(cx)).await;
         let unavailable = matches!(answer, Some((0, 1, Answer::Unsubscribed(Err(RegisterError::Unavailable(_))))));
         assert!(unavailable, "{answer:?}");
+    });
+}
+
+// The topics that match a pattern.
+
+/// What asks for the persistent topics of `acme/sales`.
+fn listing() -> ListTopics {
+    ListTopics {
+        namespace: "acme/sales".into(),
+        mode: Mode::PERSISTENT,
+        pattern: "acme/sales/.*".into(),
+        hash: None,
+        properties: vec![("team".into(), "billing".into())],
+    }
+}
+
+/// Java `BinaryProtoLookupServiceTest.testGetTopicsRetriesAfterConnectionClosedMidRequest`: a list of topics is asked
+/// for again when its connection closes before the answer.
+#[test]
+fn asks_for_the_topics_again_when_the_connection_closes() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        server.with(|w| w.silent_topic_lists = true);
+        let client = client(&server, Duration::from_secs(10));
+        let close = async {
+            wait_until("it asks", || server.received(Type::GET_TOPICS_OF_NAMESPACE) == 1).await;
+            server.with(|w| {
+                w.silent_topic_lists = false;
+                w.open_connections().into_iter().for_each(|conn| w.kill(conn));
+            });
+        };
+        let listing = listing();
+        let (topics, ()) = futures_util::future::join(client.topics(&listing), close).await;
+        assert_eq!(topics.unwrap().topics, [TOPIC]);
+        server.with(|w| {
+            let asked = w.received(Type::GET_TOPICS_OF_NAMESPACE);
+            assert_eq!(asked.len(), 2);
+            let ask = &asked[1].getTopicsOfNamespace;
+            let pattern = ask.topics_pattern.as_deref();
+            assert_eq!((&*ask.namespace, ask.mode(), pattern), ("acme/sales", Mode::PERSISTENT, Some("acme/sales/.*")));
+            assert_eq!((&*ask.properties[0].key, &*ask.properties[0].value), ("team", "billing"));
+        });
+    });
+}
+
+/// Java `BinaryProtoLookupServiceTest.testGetTopicsFailsWithTimeoutWhenNoTimeIsLeftToRetry`: the operation timeout
+/// ends it, and a request that ran out of time leaves none for another.
+#[test]
+fn a_list_of_topics_times_out() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        server.with(|w| w.silent_topic_lists = true);
+        let client = client(&server, Duration::from_millis(300));
+        let error = client.topics(&listing()).await.unwrap_err();
+        assert_eq!((error.kind(), server.received(Type::GET_TOPICS_OF_NAMESPACE)), (ErrorKind::Timeout, 1));
+        assert!(error.to_string().contains("the topics of acme/sales"), "{error}");
+    });
+}
+
+/// Java `BinaryProtoLookupServiceTest.testGetTopicsDoesNotRetryNonRetriableError`: a list of topics that the broker
+/// refuses fails at once, unless the broker is only busy.
+#[test]
+fn a_refused_list_of_topics_fails_at_once() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        server.with(|w| w.fail_topic_lists.extend([ServerError::AuthorizationError, ServerError::TooManyRequests]));
+        let client = client(&server, Duration::from_secs(10));
+        let error = client.topics(&listing()).await.unwrap_err();
+        assert_eq!((error.kind(), server.received(Type::GET_TOPICS_OF_NAMESPACE)), (ErrorKind::Authorization, 1));
+        assert_eq!(client.topics(&listing()).await.unwrap().topics, [TOPIC]);
+        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), 3);
+    });
+}
+
+/// Java `PatternConsumerUpdateQueueTest.testErrorTask` and `testFailedAddWithQueuedRecheckAfterClose`, only on master,
+/// the task's part: every period, it asks a broker for the topics that match the consumer's pattern, though it got none
+/// the last time, and the consumer subscribes on those that came, though one refused it the last time. Its close
+/// doesn't wait for a list.
+#[test]
+fn a_consumer_on_a_pattern_asks_for_its_topics_every_period() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let options = ConsumerOptions { initial_position: InitialPosition::Earliest, ..options(SubType::Shared) };
+        let pattern = Pattern { listing: listing(), matches: Box::new(|_| true), period: Duration::from_millis(20) };
+        let topics = client.topics(&pattern.listing).await.unwrap();
+        let consumer = ClassicConsumer::with_pattern(options, pattern, topics, 50_000, Instant::now());
+        let updates = Box::pin(futures_util::stream::pending());
+        let consumer = Handle::start(&client, consumer, updates, None, None, false).await.unwrap();
+        server.with(|w| {
+            w.fail_topic_lists.push_back(ServerError::MetadataError);
+            w.fail_subscribes_to.insert(OTHER.into(), [ServerError::AuthorizationError].into());
+            w.create_legacy_topic(OTHER, 0);
+        });
+        publish_to(&server, OTHER, "x", 1);
+        publish(&server, "a", 1);
+        let mut received = receive(&consumer, 2).await;
+        received.sort_unstable();
+        assert_eq!(received, ["a", "x"]);
+        assert!(server.with(|w| w.fail_topic_lists.is_empty() && w.fail_subscribes_to[OTHER].is_empty()));
+        server.with(|w| w.silent_topic_lists = true);
+        let asked = server.received(Type::GET_TOPICS_OF_NAMESPACE);
+        wait_until("it asks again", || server.received(Type::GET_TOPICS_OF_NAMESPACE) > asked).await;
+        compio::time::timeout(Duration::from_secs(1), consumer.close()).await.expect("the close waits").unwrap();
     });
 }

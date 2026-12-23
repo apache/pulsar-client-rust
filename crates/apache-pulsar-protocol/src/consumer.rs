@@ -158,6 +158,9 @@ pub struct ConsumerOptions {
     /// to it before the consumer that had the key acknowledged that key's earlier messages, as Java v4's
     /// `KeySharedPolicy.setAllowOutOfOrderDelivery` lets it.
     pub allow_out_of_order_delivery: bool,
+    /// Whether the broker may create the topic for the consumer, as its namespace's policies say. Without it, a topic
+    /// that doesn't exist refuses the consumer, as those that Java v4's consumer finds by their names.
+    pub create_topic: bool,
     /// Whether it subscribes again as Java v4's consumer does, for the classic consumer: once it subscribed, it keeps
     /// trying whatever the broker refuses it with, such as `ConsumerBusy` while the broker still holds its former
     /// connection, unless the topic is gone. Without it, an error not worth retrying closes the consumer, and the layer
@@ -242,6 +245,7 @@ impl Default for ConsumerOptions {
             start_inclusive: false,
             key_shared: KeyShared::AutoSplit,
             allow_out_of_order_delivery: false,
+            create_topic: true,
             classic_reconnects: false,
         }
     }
@@ -548,6 +552,7 @@ impl SegmentConsumer {
             // A reader's subscription lasts as long as its consumer, and starts after its position.
             durable: self.position.map(|_| false),
             start_message_id: self.position.map(|position| position.to_proto()).into(),
+            force_topic_creation: (!self.options.create_topic).then_some(false),
             consumer_epoch: Some(self.epoch),
             ..Default::default()
         };

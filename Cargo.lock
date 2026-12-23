@@ -186,6 +186,7 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "libtest-mimic",
+ "regex-lite",
  "serde_json",
  "testcontainers",
 ]

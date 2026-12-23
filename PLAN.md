@@ -374,13 +374,13 @@ latest and a stored id, inclusive or not.
 In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
 namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
 and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
-`tests/PORTING-classic.md`, and ports them. Two are in. The first: the ids a consumer hands out name the topic of their
-message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes; `with_topic`
-names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go to the
-partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned topic,
-as in Java. A consumer whose start is inclusive receives first the message it seeks to. `last_message_ids` gives the id
-of the last message of each partition, or of the topic, as Java's `getLastMessageIds` does, and waits for a partition
-that isn't subscribed. The total receiver queue of a partitioned topic can be set, as Java's
+`tests/PORTING-classic.md`, and ports them. Three are in. The first: the ids a consumer hands out name the topic of
+their message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes;
+`with_topic` names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go
+to the partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned
+topic, as in Java. A consumer whose start is inclusive receives first the message it seeks to. `last_message_ids` gives
+the id of the last message of each partition, or of the topic, as Java's `getLastMessageIds` does, and waits for a
+partition that isn't subscribed. The total receiver queue of a partitioned topic can be set, as Java's
 `maxTotalReceiverQueueSizeAcrossPartitions`, and each partition holds its share of it. The checks against 4.0.14 and
 5.0.1 seek into batches and read the rest of a topic from a seek, inclusive or not; they take the last message ids of
 topics partitioned or not, of compacted topics, and of a non-persistent one, which the broker refuses; and they seek a
@@ -396,6 +396,15 @@ gets. Schemas are fetched by topic and version. The checks against 4.0.14 and 5.
 partitioned or not, persistent or not, under one consumer, each in order; they cover its acks, ack timeout, seeks and
 last message ids, partitions added to two topics, a topic that refuses the consumer, a topic left without partitions,
 and Failover's spread of a hundred topics over ten consumers.
+
+The third: a consumer takes the topics of a namespace that match a pattern, in the three APIs: the persistent ones, the
+others, or all, as Java's `RegexSubscriptionMode` says. The builder compiles the pattern with `regex-lite`. The classic
+consumer's machine asks its task for a broker's list of the topics every period, a minute by default, subscribes on
+those that came, and closes its consumers of those that went. No subscribe creates a topic. One that refuses the
+consumer fails the first subscribe, and later is tried again with the next list. The simulated broker lists its topics,
+filtered by the pattern or not. The checks against 4.0.14 and 5.0.1 take each kind of topics, with patterns that the
+broker evaluates and longer ones; topics that are created, given partitions, deleted and created again while the
+consumer runs; a topic that refuses the consumer; a partition that is gone; and 200 topics at once.
 
 ### 5. Java's v4 tests
 

@@ -541,30 +541,32 @@ fn the_ack_timeout_brings_back_what_a_shared_consumer_left_on_every_partition(en
             let client = client().await;
             let subscribe = async |name: &str| {
                 let shared = consumer(&client, &topic).subscription_type(Shared).consumer_name(name);
-                let shared = shared.receiver_queue_size(queue).ack_timeout(Duration::from_secs(1));
+                let shared = shared.receiver_queue_size(queue).ack_timeout(Duration::from_secs(2));
                 shared.ack_timeout_tick_time(Duration::from_millis(100)).subscribe().await.unwrap()
             };
             let consumers = [subscribe("Consumer-1").await, subscribe("Consumer-2").await];
             send_each(&producer(&client, &topic).await, &numbered(0..count)).await;
             let (mut acknowledged, mut coming) = (BTreeSet::new(), count);
-            // Which consumers acknowledge what they get, round after round.
+            // Which consumers acknowledge what they get, as soon as they get it, in each round.
             for (round, acks) in [[false, true], [true, false], [true, true]].into_iter().enumerate() {
-                let mut left = 0;
-                for (at, message) in receive_from(&consumers, coming).await {
-                    if acks[at] {
-                        consumers[at].acknowledge(message.id()).await.unwrap();
-                        assert!(acknowledged.insert(message.value().unwrap()), "{message:?} came again");
-                    } else {
-                        left += 1;
+                let mut received = 0;
+                while received < coming {
+                    for (at, message) in receive_from(&consumers, 1).await {
+                        received += 1;
+                        if acks[at] {
+                            consumers[at].acknowledge(message.id()).await.unwrap();
+                            assert!(acknowledged.insert(message.value().unwrap()), "{message:?} came again");
+                        }
                     }
                 }
+                // Counted from the acks: a message left can come twice in a round longer than the ack timeout.
+                coming = count - acknowledged.len();
                 // The first consumer gets its share, so that the check means something.
-                assert!(round > 0 || left > 0, "queues of {queue}: the first consumer got nothing");
-                coming = left;
+                assert!(round > 0 || coming > 0, "queues of {queue}: the first consumer got nothing");
             }
-            assert_eq!((acknowledged, coming), (numbered(0..count).into_iter().collect(), 0), "queues of {queue}");
+            assert_eq!(acknowledged, numbered(0..count).into_iter().collect(), "queues of {queue}");
             for consumer in &consumers {
-                assert_quiet(consumer, Duration::from_millis(1500)).await;
+                assert_quiet(consumer, Duration::from_millis(2500)).await;
             }
             for partition in partitions(&topic, 3) {
                 wait_for_backlog(env, &partition, 0);

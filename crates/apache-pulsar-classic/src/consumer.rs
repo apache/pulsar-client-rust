@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The consumer, on one topic or several, partitioned or not, with the builder of Java's v4 client
-//! (docs/9-classic-api.md §6.2, §6.3). Each consumer's task runs a `ClassicConsumer` of the protocol crate, on a loop,
-//! through the consumer handle of `apache-pulsar-core`.
+//! The consumer, on one topic or several, partitioned or not, given by name or found by a pattern, with the builder of
+//! Java's v4 client (docs/9-classic-api.md §6.2, §6.3). Each consumer's task runs a `ClassicConsumer` of the protocol
+//! crate, on a loop, through the consumer handle of `apache-pulsar-core`.
 
 use std::collections::HashSet;
 use std::marker::PhantomData;
@@ -30,18 +30,21 @@ use apache_pulsar_core::config::bounded;
 use apache_pulsar_core::consumer::handle::Handle;
 use apache_pulsar_core::consumer::task::{Listener, subscribe_error};
 use apache_pulsar_core::consumer::writers::{self, Delivered, Writer};
-use apache_pulsar_core::local::{LocalClient, partitioned_topic};
+use apache_pulsar_core::local::LocalClient;
 use apache_pulsar_core::schema::SchemaInfo;
-use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning};
+use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning, Pattern};
 use apache_pulsar_protocol::consumer::{
     ConsumerOptions, KeyShared, LastMessageIdsError, NotOwned, SeekError, SeekTo, StickyRanges, UnsubscribeError,
 };
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::producer::RegisterError;
+use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
+use apache_pulsar_protocol::topic_list::{ListTopics, partition_of};
 use futures_util::future::try_join_all;
 
 use crate::config::{Blocking, Local, ThreadSafe};
+use crate::pattern::TopicsPattern;
 use crate::producer::{ApiClient, invalid, millis, normalize_topic};
 use crate::{Error, ErrorKind, MessageId, PulsarClient, Result, Schema, local};
 
@@ -69,6 +72,19 @@ pub enum SubscriptionInitialPosition {
     Latest,
     /// At the oldest message the topic has.
     Earliest,
+}
+
+/// Which topics a consumer on a pattern takes ([`ConsumerBuilder::topics_pattern`]): Java's `RegexSubscriptionMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RegexSubscriptionMode {
+    /// The persistent ones. The default.
+    #[default]
+    PersistentOnly,
+    /// The non-persistent ones. A broker knows only those that it serves, and that a producer or a subscription is on.
+    /// With several brokers, the consumer asks one, then maybe another: topics can come and go with its answers.
+    NonPersistentOnly,
+    /// Both, as each says.
+    AllTopics,
 }
 
 /// How a [`SubscriptionType::KeyShared`] consumer takes its share of the keys: Java's `KeySharedPolicy`. Every consumer
@@ -129,6 +145,9 @@ pub struct ConsumerBuilder<T, Api = ThreadSafe> {
 #[derive(Debug, Clone)]
 struct Settings {
     topics: Vec<String>,
+    pattern: Option<String>,
+    pattern_period: Duration,
+    pattern_mode: RegexSubscriptionMode,
     subscription: Option<String>,
     subscription_type: SubscriptionType,
     initial_position: SubscriptionInitialPosition,
@@ -157,6 +176,9 @@ impl Default for Settings {
         let options = ConsumerOptions::default();
         Self {
             topics: Vec::new(),
+            pattern: None,
+            pattern_period: Duration::from_secs(60),
+            pattern_mode: RegexSubscriptionMode::PersistentOnly,
             subscription: None,
             subscription_type: SubscriptionType::Exclusive,
             initial_position: SubscriptionInitialPosition::Latest,
@@ -196,9 +218,9 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
     /// forms `tenant/namespace/name`, and `name` in `public/default`, name persistent topics. On a partitioned topic,
     /// the consumer subscribes on every partition.
     ///
-    /// At least one is required. Each call adds one, as in Java: the consumer subscribes on them all, and receives the
-    /// messages of its topics, and of their partitions, in turn. The same name again counts once. `subscribe` refuses a
-    /// topic given under two names, or along with one of its own partitions.
+    /// At least one is required, or a [pattern](Self::topics_pattern). Each call adds one, as in Java: the consumer
+    /// subscribes on them all, and receives the messages of its topics, and of their partitions, in turn. The same name
+    /// again counts once. `subscribe` refuses a topic given under two names, or along with one of its own partitions.
     pub fn topic(mut self, topic: impl Into<String>) -> Self {
         self.settings.topics.push(topic.into());
         self
@@ -207,6 +229,46 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
     /// Topics to consume, each as [`topic`](Self::topic) adds it.
     pub fn topics(mut self, topics: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.settings.topics.extend(topics.into_iter().map(Into::into));
+        self
+    }
+
+    /// Consumes the topics of a namespace whose names match a regular expression, instead of topics given by name:
+    /// those that exist as the consumer subscribes, then those that come later, which it looks for every
+    /// [`pattern_auto_discovery_period`](Self::pattern_auto_discovery_period). It creates none. With no topic, the
+    /// consumer waits for one.
+    ///
+    /// A topic's whole name must match, `tenant/namespace/name`, and the pattern starts with the namespace, as is:
+    /// `acme/sales/orders-.*` has the topics of `acme/sales` that start with `orders-`, and `acme/sales/.*` all of
+    /// them. `persistent://` or `non-persistent://` can come before, and changes nothing: see
+    /// [`subscription_topics_mode`](Self::subscription_topics_mode). A partitioned topic matches by its own name, and
+    /// the consumer takes the partitions that exist. Without a namespace, the topics are those of `public/default`,
+    /// whose whole names must still match, as in Java: `.*` has them all, but `orders-.*` none.
+    ///
+    /// The syntax is that of the `regex-lite` crate: Java's most common one, less look-around, backreferences,
+    /// `\p{…}`, `\Q…\E` and operations on character classes, which `subscribe` refuses. A `+` after another quantifier
+    /// repeats it, where Java's makes it possessive.
+    ///
+    /// The consumer leaves a topic that is deleted, or that the broker no longer lists. As in Java, it doesn't remove
+    /// the subscription there. A new subscription starts where
+    /// [`subscription_initial_position`](Self::subscription_initial_position) says: from the latest message, it leaves
+    /// out what a topic got before the consumer found it. A topic found later that refuses the consumer is logged, and
+    /// tried again the next time.
+    pub fn topics_pattern(mut self, pattern: impl Into<String>) -> Self {
+        self.settings.pattern = Some(pattern.into());
+        self
+    }
+
+    /// How often the consumer looks for the topics that match its [pattern](Self::topics_pattern): every 60 s by
+    /// default, and every second at most.
+    pub fn pattern_auto_discovery_period(mut self, period: Duration) -> Self {
+        self.settings.pattern_period = period;
+        self
+    }
+
+    /// Which topics can match the [pattern](Self::topics_pattern): [`RegexSubscriptionMode::PersistentOnly`] by
+    /// default.
+    pub fn subscription_topics_mode(mut self, mode: RegexSubscriptionMode) -> Self {
+        self.settings.pattern_mode = mode;
         self
     }
 
@@ -319,7 +381,7 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
 
     /// Whether the consumer reads the topic as compaction left it: the last message of each key, up to where
     /// compaction got, then every message. Off by default. Only for an Exclusive or Failover subscription of persistent
-    /// topics.
+    /// topics: with a pattern, of [those only](RegexSubscriptionMode::PersistentOnly).
     pub fn read_compacted(mut self, read_compacted: bool) -> Self {
         self.settings.read_compacted = read_compacted;
         self
@@ -342,7 +404,7 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
 
     /// Whether the consumer looks up the partition count of each partitioned topic every
     /// [`auto_update_partitions_interval`](Self::auto_update_partitions_interval), and subscribes on the partitions
-    /// added since. On by default.
+    /// added since. On by default. With a pattern, it finds them as it does topics, whatever this says.
     pub fn auto_update_partitions(mut self, update: bool) -> Self {
         self.settings.auto_update_partitions = update;
         self
@@ -354,7 +416,7 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
         self
     }
 
-    fn options(&self, operation_timeout: Duration) -> Result<(Vec<String>, ConsumerOptions)> {
+    fn options(&self, operation_timeout: Duration) -> Result<(Topics, ConsumerOptions)> {
         self.schema.check_consumer()?;
         consumer_options(&self.settings, self.schema.info(), self.listener.is_some(), operation_timeout)
     }
@@ -366,12 +428,38 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
     }
 }
 
+/// What a consumer is on.
+enum Topics {
+    /// These, by their full names.
+    Named(Vec<String>),
+    /// Those that a pattern finds.
+    Matching(Pattern),
+}
+
+/// The pattern that finds the consumer's topics.
+fn topics_pattern(pattern: &str, settings: &Settings) -> Result<Pattern> {
+    let pattern = TopicsPattern::new(pattern)?;
+    let listing = ListTopics {
+        namespace: pattern.namespace.clone(),
+        mode: match settings.pattern_mode {
+            RegexSubscriptionMode::PersistentOnly => Mode::PERSISTENT,
+            RegexSubscriptionMode::NonPersistentOnly => Mode::NON_PERSISTENT,
+            RegexSubscriptionMode::AllTopics => Mode::ALL,
+        },
+        pattern: pattern.text.clone(),
+        hash: None,
+        properties: settings.properties.clone(),
+    };
+    let period = bounded(settings.pattern_period).max(Duration::from_secs(1));
+    Ok(Pattern { listing, matches: Box::new(move |topic| pattern.matches(topic)), period })
+}
+
 /// The topics' full names, in the order given. The same name twice counts once, as in the set that Java's builder
 /// keeps. Fails if two name the same topic, as Java's consumer does, or a topic and one of its partitions, whose
 /// messages the consumer would get twice.
 fn topic_names(given: &[String]) -> Result<Vec<String>> {
     if given.is_empty() {
-        return Err(invalid("a topic is required".into()));
+        return Err(invalid("a topic is required, or a pattern".into()));
     }
     let mut once = HashSet::new();
     let given = given.iter().map(|name| name.trim()).filter(|name| once.insert(*name));
@@ -380,7 +468,7 @@ fn topic_names(given: &[String]) -> Result<Vec<String>> {
     if let Some(topic) = topics.iter().find(|topic| !names.insert(topic.as_str())) {
         return Err(invalid(format!("the topics have {topic} twice, under two names")));
     }
-    let both = topics.iter().find(|topic| partitioned_topic(topic).is_some_and(|topic| names.contains(topic)));
+    let both = topics.iter().find(|topic| partition_of(topic).is_some_and(|(topic, _)| names.contains(topic)));
     if let Some(partition) = both {
         return Err(invalid(format!("the topics have {partition}, and the topic it is a partition of")));
     }
@@ -394,8 +482,12 @@ fn consumer_options(
     schema: &SchemaInfo,
     listener: bool,
     operation_timeout: Duration,
-) -> Result<(Vec<String>, ConsumerOptions)> {
-    let topics = topic_names(&settings.topics)?;
+) -> Result<(Topics, ConsumerOptions)> {
+    let topics = match &settings.pattern {
+        None => Topics::Named(topic_names(&settings.topics)?),
+        Some(pattern) if settings.topics.is_empty() => Topics::Matching(topics_pattern(pattern, settings)?),
+        Some(_) => return Err(invalid("a consumer takes topics by name or a pattern, not both".into())),
+    };
     let blank = |text: &str| text.trim().is_empty();
     let Some(subscription) = settings.subscription.clone().filter(|name| !blank(name)) else {
         return Err(invalid("a subscription name is required".into()));
@@ -405,7 +497,10 @@ fn consumer_options(
         return Err(invalid("a Key_Shared policy needs a Key_Shared subscription".into()));
     }
     let single_consumer = matches!(kind, SubscriptionType::Exclusive | SubscriptionType::Failover);
-    let persistent = topics.iter().all(|topic| topic.starts_with("persistent://"));
+    let persistent = match &topics {
+        Topics::Named(topics) => topics.iter().all(|topic| topic.starts_with("persistent://")),
+        Topics::Matching(_) => settings.pattern_mode == RegexSubscriptionMode::PersistentOnly,
+    };
     if settings.read_compacted && !(single_consumer && persistent) {
         return Err(invalid(
             "reading compacted takes an Exclusive or Failover subscription of persistent topics".into(),
@@ -499,17 +594,20 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     /// Subscribes, on the client's least loaded event loop, and completes once the brokers have taken the consumer: on
     /// every topic, and on every partition of a partitioned one. If one fails, the subscribe does, as the first that
     /// failed, once they have all answered and the consumers of the others are closed. Their subscriptions stay, as in
-    /// Java. The error names the topic, or the partition.
+    /// Java. The error names the topic, or the partition. With a pattern, the topics are those that match now, but for
+    /// one deleted meanwhile: there may be none.
     ///
     /// # Errors
     ///
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): a setting is invalid, as each setting says: a topic
     ///   is missing, malformed, given under two names or along with one of its own partitions, or a scalable one
-    ///   (`topic://`); the subscription name is missing; or the schema is a key/value schema with a part of
-    ///   [`Schema::auto_consume`], which reads key/value messages whole.
+    ///   (`topic://`); the pattern doesn't parse, names no namespace, or comes with topics; the subscription name is
+    ///   missing; or the schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value
+    ///   messages whole.
     /// - [`NotFound`](ErrorKind::NotFound): a topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](ErrorKind::Authentication), [`Authorization`](ErrorKind::Authorization) and
-    ///   [`IncompatibleSchema`](ErrorKind::IncompatibleSchema): the broker refused the consumer.
+    ///   [`IncompatibleSchema`](ErrorKind::IncompatibleSchema): the broker refused the consumer, or, with a pattern, to
+    ///   list the namespace's topics.
     /// - [`ConsumerBusy`](ErrorKind::ConsumerBusy): the subscription doesn't take the consumer: another consumer holds
     ///   an Exclusive subscription, a consumer of another type holds it, or sticky `Key_Shared` ranges overlap another
     ///   consumer's.
@@ -572,19 +670,30 @@ impl<T: 'static> ConsumerBuilder<T, Local> {
     }
 }
 
-/// Subscribes a consumer on `client`'s loop: looks up how many partitions each topic has, starts the consumer's task,
-/// and waits for the brokers to take the consumer, on every topic and partition. Returns its handle, and its names.
+/// Subscribes a consumer on `client`'s loop: looks up how many partitions each topic has, or the topics that match the
+/// pattern, starts the consumer's task, and waits for the brokers to take the consumer, on every topic and partition.
+/// Returns its handle, and its names.
 async fn subscribe_on(
     client: &LocalClient,
-    topics: Vec<String>,
+    topics: Topics,
     options: ConsumerOptions,
     partitioning: Partitioning,
     listener: Option<Box<dyn ConsumerEventListener>>,
 ) -> Result<(Handle<ClassicConsumer>, Names)> {
-    let partitions = try_join_all(topics.iter().map(|topic| client.partitions(topic, true))).await?;
-    let topics: Vec<_> = topics.into_iter().zip(partitions).collect();
-    let (names, schemas) = (Names::new(&topics, &options), writers::wanted(&options));
-    let consumer = ClassicConsumer::new(options, topics, partitioning, Instant::now());
+    let schemas = writers::wanted(&options);
+    let (names, consumer) = match topics {
+        Topics::Named(topics) => {
+            let partitions = try_join_all(topics.iter().map(|topic| client.partitions(topic, true))).await?;
+            let topics: Vec<_> = topics.into_iter().zip(partitions).collect();
+            let names = Names::new(&topics, &options);
+            (names, ClassicConsumer::new(options, topics, partitioning, Instant::now()))
+        }
+        Topics::Matching(pattern) => {
+            let topics = client.topics(&pattern.listing).await?;
+            let (names, total) = (Names::new(&[], &options), partitioning.total_queue_size);
+            (names, ClassicConsumer::with_pattern(options, pattern, topics, total, Instant::now()))
+        }
+    };
     let listener = listener.map(|mut listener| -> Listener {
         Box::new(move |topic, partition, active| {
             if active {
@@ -606,13 +715,13 @@ struct Names {
     subscription: String,
     consumer_name: String,
     subscription_type: SubType,
-    /// Whether it is on several topics, or on a partitioned one: then a message's id must name its topic.
+    /// Whether it is on several topics, on a partitioned one, or on a pattern: then a message's id must name its topic.
     several: bool,
 }
 
 impl Names {
-    /// Those of a consumer on `topics`, each with its partition count. On several, its own topic is a generated name,
-    /// as Java's is.
+    /// Those of a consumer on `topics`, each with its partition count; none for a pattern, which can find any number.
+    /// On several, its own topic is a generated name, as Java's is.
     fn new(topics: &[(String, u32)], options: &ConsumerOptions) -> Self {
         let (topic, several) = match topics {
             [(topic, partitions)] => (topic.clone(), *partitions > 0),
@@ -668,8 +777,9 @@ impl<T: 'static, Api> Consumer<T, Api> {
         Self { shared: Arc::new(Shared { handle, names, _slot: slot }), schema, _api: PhantomData }
     }
 
-    /// The topic: `persistent://tenant/namespace/name`, partitioned or not. On several topics, a generated name, as in
-    /// Java: `MultiTopicsConsumer-` and five random letters and digits. [`Message::topic`] tells each message's.
+    /// The topic: `persistent://tenant/namespace/name`, partitioned or not. On several topics, or a pattern, a
+    /// generated name, as in Java: `MultiTopicsConsumer-` and five random letters and digits. [`Message::topic`] tells
+    /// each message's.
     pub fn topic(&self) -> &str {
         &self.shared.names.topic
     }
@@ -705,13 +815,14 @@ impl<T: 'static, Api> Consumer<T, Api> {
     /// broker doesn't confirm it.
     ///
     /// The id tells which topic the message is of ([`MessageId::topic`]), as those that the consumer hands out do. On
-    /// several topics, or a partitioned one, one from a producer, or restored from its bytes, must name it first
-    /// ([`MessageId::with_topic`]).
+    /// several topics, a partitioned one or a pattern, one from a producer, or restored from its bytes, must name it
+    /// first ([`MessageId::with_topic`]).
     ///
     /// # Errors
     ///
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the id names a topic that the consumer gets no
-    ///   messages from, or names none, on several topics or a partitioned one.
+    ///   messages from, or no longer does, as one of its pattern that was deleted; or it names none, on several topics,
+    ///   a partitioned one or a pattern.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the consumer is closed.
     pub async fn acknowledge(&self, id: &MessageId) -> Result<()> {
         let MessageId(id, topic) = id.clone();
@@ -747,8 +858,8 @@ impl<T: 'static, Api> Consumer<T, Api> {
     ///
     /// # Errors
     ///
-    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): on several topics or a partitioned one, the id
-    ///   names no topic.
+    /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): on several topics, a partitioned one or a pattern,
+    ///   the id names no topic.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the consumer is closed.
     pub fn negative_acknowledge(&self, id: &MessageId) -> Result<()> {
         let MessageId(id, topic) = id.clone();
@@ -810,9 +921,9 @@ impl<T: 'static, Api> Consumer<T, Api> {
     }
 
     /// The id of the last message of each topic, or of each partition of a partitioned one, as Java's
-    /// `getLastMessageIds` gives them: in the order the topics were given, and a topic's partitions by index, but for
-    /// the partitions added since, which come last. Each names its topic ([`MessageId::topic`]). Where no message is
-    /// left, its ledger and its entry are -1, as [`MessageId::earliest`]'s.
+    /// `getLastMessageIds` gives them: in the order the topics were given, or by name with a pattern, and a topic's
+    /// partitions by index, but for the topics and partitions added since, which come last. Each names its topic
+    /// ([`MessageId::topic`]). Where no message is left, its ledger and its entry are -1, as [`MessageId::earliest`]'s.
     ///
     /// Where the consumer isn't subscribed, as its connection went, it asks once it is again.
     ///

@@ -35,6 +35,7 @@ use crate::frame::PayloadSection;
 use crate::message_id::EntryId;
 use crate::producer::RegisterError;
 use crate::proto::{BaseCommand, CommandMessage};
+use crate::topic_list::{ListTopics, TopicList};
 
 /// What the driver of a [`Machine`] must do.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,8 +57,13 @@ pub enum Action {
     /// driver's. Report the answer with [`Machine::on_answer`], after all that came before it on the connection. If
     /// that subscription is gone, as its connection just went, report at once that there is no answer.
     Ask { segment: u64, generation: u64, ask: Ask },
+    /// Ask a broker for these topics, then pass them to [`Machine::on_topics`]. The consumer waits for them before it
+    /// asks again.
+    ListTopics(ListTopics),
     /// How the subscribe went. Not sent if the consumer is closed before.
     Subscribed(Result<(), RegisterError>),
+    /// A topic or a partition found since the subscribe refused the consumer, for the log. The error names it.
+    Refused(RegisterError),
     /// How a seek went, for the application.
     Sought(Result<(), SeekError>),
     /// How an unsubscribe went, for the application.
@@ -175,4 +181,7 @@ pub trait Machine {
 
     /// The partition count of `topic`, that [`Machine::poll_partition_lookup`] asked for; `None` if the lookup failed.
     fn on_partition_count(&mut self, _topic: &str, _partitions: Option<u32>, _now: Instant) {}
+
+    /// The topics that [`Action::ListTopics`] asked for; `None` if the broker didn't give them.
+    fn on_topics(&mut self, _topics: Option<TopicList>, _now: Instant) {}
 }
