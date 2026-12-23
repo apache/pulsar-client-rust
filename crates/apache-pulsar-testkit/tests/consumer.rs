@@ -103,7 +103,7 @@ fn receives_acknowledges_and_resumes_after_what_it_acked() {
     let messages = h.take(0);
     let values: Vec<&[u8]> = messages.iter().map(|m| &m.payload[..]).collect();
     assert_eq!(values, [b"a", b"b", b"c"]);
-    assert_eq!((messages[0].id.segment_id, messages[0].entry.producer_name.as_str()), (0, "other"));
+    assert_eq!((messages[0].id.segment_id, messages[0].entry.metadata.producer_name.as_str()), (0, "other"));
     for message in &messages[..2] {
         h.ack(0, &message.id);
     }

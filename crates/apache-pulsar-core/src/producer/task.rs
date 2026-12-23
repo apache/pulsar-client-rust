@@ -300,7 +300,7 @@ where
         {
             let client = self.client.clone();
             self.lookup = Some(Box::pin(async move {
-                let partitions = client.partitions(&topic).await;
+                let partitions = client.partitions(&topic, false).await;
                 partitions.inspect_err(|error| tracing::warn!(%topic, %error, "looking up the partitions failed")).ok()
             }));
         }

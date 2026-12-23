@@ -107,7 +107,7 @@ fn a_topic_has_one_schema_and_its_messages_carry_the_version() {
         raw.send(vec![0, 0, 0, 8]).await.unwrap();
         assert_eq!(schema_types(&server), [Type::Int32]);
         let messages = server.world.borrow().messages(TOPIC);
-        let versions: Vec<Option<Vec<u8>>> = messages.iter().map(|m| m.entry.schema_version.clone()).collect();
+        let versions: Vec<Option<Vec<u8>>> = messages.iter().map(|m| m.entry.metadata.schema_version.clone()).collect();
         let first = Some(0u64.to_be_bytes().to_vec());
         assert_eq!(versions.iter().filter(|version| **version == first).count(), 12, "{versions:?}");
         assert_eq!(versions.iter().filter(|version| version.is_none()).count(), 1, "{versions:?}");

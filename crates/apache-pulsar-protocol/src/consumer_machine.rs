@@ -26,6 +26,7 @@
 //! [`CheckpointConsumer`]: crate::checkpoint_consumer::CheckpointConsumer
 //! [`ClassicConsumer`]: crate::classic_consumer::ClassicConsumer
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::consumer::{LastMessageIdsError, SeekError, UnsubscribeError};
@@ -61,12 +62,13 @@ pub enum Action {
     Sought(Result<(), SeekError>),
     /// How an unsubscribe went, for the application.
     Unsubscribed(Result<(), UnsubscribeError>),
-    /// The last message ids that the application asked for with the call numbered `call`, by partition, or why it gets
-    /// none.
-    LastMessageIds { call: u64, ids: Result<Vec<EntryId>, LastMessageIdsError> },
-    /// The broker says whether the segment's consumer is the active one of its Failover subscription: news for the
-    /// application, each time it comes, the same news again too.
-    ActiveConsumerChange { segment: u64, active: bool },
+    /// The last message ids that the application asked for with the call numbered `call`, each with its topic, or why
+    /// it gets none.
+    LastMessageIds { call: u64, ids: Result<Vec<(Arc<str>, EntryId)>, LastMessageIdsError> },
+    /// The broker says whether the consumer is the active one of its Failover subscription on `topic`, the partition of
+    /// index `partition`, or -1 for a topic that isn't partitioned: news for the application, each time it comes, the
+    /// same news again too.
+    ActiveConsumerChange { topic: String, partition: i32, active: bool },
     /// The consumer is closed: [`Machine::close`] is complete, or the subscribe failed and closed it.
     Closed,
 }
@@ -150,6 +152,12 @@ pub trait Machine {
     /// first one. The driver gives them to the next receives.
     fn undeliver(&mut self, _undo: &[(i64, u64, EntryId)]) {}
 
+    /// Whether a seek overtook the message, which no receive returns then: a classic consumer's, once a seek moved its
+    /// segment's subscription. The driver asks for the messages it holds, or gets back, after a seek.
+    fn is_outdated(&self, _message: &ReceivedMessage) -> bool {
+        false
+    }
+
     /// When [`Machine::handle_timeout`] must be called next.
     fn poll_timeout(&self) -> Option<Instant>;
 
@@ -159,12 +167,12 @@ pub trait Machine {
     fn poll_action(&mut self) -> Option<Action>;
 
     /// A topic whose partition count the driver must look up, then pass to [`Machine::on_partition_count`]: a
-    /// classic consumer on a partitioned topic asks every interval, to subscribe on partitions added since. The V5
-    /// consumers never ask.
+    /// classic consumer asks for each of its partitioned topics every interval, to subscribe on partitions added since.
+    /// The driver looks them up at the same time. The V5 consumers never ask.
     fn poll_partition_lookup(&mut self) -> Option<String> {
         None
     }
 
-    /// The partition count that [`Machine::poll_partition_lookup`] asked for; `None` if the lookup failed.
-    fn on_partition_count(&mut self, _partitions: Option<u32>, _now: Instant) {}
+    /// The partition count of `topic`, that [`Machine::poll_partition_lookup`] asked for; `None` if the lookup failed.
+    fn on_partition_count(&mut self, _topic: &str, _partitions: Option<u32>, _now: Instant) {}
 }

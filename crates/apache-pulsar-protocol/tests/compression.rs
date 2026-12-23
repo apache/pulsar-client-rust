@@ -38,7 +38,7 @@ fn read(codec: CompressionType, compressed: Bytes, size: usize) -> Bytes {
         payload: compressed,
     };
     let message = CommandMessage { message_id: MessageIdData::default().into(), ..Default::default() };
-    decode(0, &message, &section).unwrap().messages.remove(0).payload
+    decode(0, &"".into(), &message, &section).unwrap().messages.remove(0).payload
 }
 
 #[test]

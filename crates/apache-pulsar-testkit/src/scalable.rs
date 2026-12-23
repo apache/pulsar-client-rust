@@ -98,7 +98,8 @@ pub struct Stored {
 }
 
 impl Stored {
-    /// Every message of the entry, as a consumer reads them: decompressed, and split out of its batch.
+    /// Every message of the entry, as a consumer reads them, but for their topic: decompressed, and split out of its
+    /// batch.
     pub fn messages(&self) -> Vec<ReceivedMessage> {
         let section = PayloadSection {
             broker_entry_metadata: None,
@@ -108,7 +109,8 @@ impl Stored {
         };
         let id = MessageIdData { ledgerId: self.ledger_id, entryId: self.entry_id, ..Default::default() };
         let message = CommandMessage { message_id: id.into(), ..Default::default() };
-        entry::decode(self.segment as i64, &message, &section).expect("an entry a consumer can't read").messages
+        let decoded = entry::decode(self.segment as i64, &"".into(), &message, &section);
+        decoded.expect("an entry a consumer can't read").messages
     }
 }
 

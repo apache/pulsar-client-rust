@@ -277,7 +277,7 @@ fn classic_entries_are_java_v4s() {
                     payload: payload.clone(),
                 };
                 let message = CommandMessage { message_id: MessageIdData::default().into(), ..Default::default() };
-                Some((metadata, decode(0, &message, &section).unwrap().messages))
+                Some((metadata, decode(0, &"".into(), &message, &section).unwrap().messages))
             }
             _ => None,
         })

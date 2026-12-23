@@ -71,8 +71,8 @@ fn partition_counts_come_from_the_service() {
         })
         .await;
         let client = local::PulsarClient::builder().service_url(server.service_url("pulsar")).build().await.unwrap();
-        assert_eq!(client.core().partitions(TOPIC).await.unwrap(), 4);
-        assert_eq!(client.core().partitions("persistent://public/default/other").await.unwrap(), 0);
+        assert_eq!(client.core().partitions(TOPIC, true).await.unwrap(), 4);
+        assert_eq!(client.core().partitions("persistent://public/default/other", true).await.unwrap(), 0);
         let asked = server.received(Type::PARTITIONED_METADATA)[0].partitionMetadata.as_option().unwrap().clone();
         assert_eq!(asked.topic, TOPIC);
         client.close().await.unwrap();

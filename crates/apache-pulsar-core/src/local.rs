@@ -148,14 +148,16 @@ impl LocalClient {
         .await
     }
 
-    /// How many partitions `topic` has, from a broker of the service URL: 0 for a topic that isn't partitioned.
-    /// Retries connection failures as a lookup does.
-    pub async fn partitions(&self, topic: &str) -> Result<u32> {
+    /// How many partitions `topic` has, from a broker of the service URL: 0 for a topic that isn't partitioned. For a
+    /// topic that doesn't exist, the broker creates it if `create`, as its namespace's policies say: Java's client asks
+    /// so for a new producer or consumer, and not to look the count up again. Retries connection failures as a lookup
+    /// does. A refusal names the topic, and so does a timeout.
+    pub async fn partitions(&self, topic: &str, create: bool) -> Result<u32> {
         self.on_service(&format!("the partitions of {topic}"), |host| async move {
             let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
-            let topic = topic.to_string();
-            let frame = connection.request(move |request_id| partitions_command(topic, request_id)).await?;
-            partitions_response(&frame)
+            let asked = topic.to_string();
+            let frame = connection.request(move |request_id| partitions_command(asked, create, request_id)).await?;
+            partitions_response(topic, &frame)
         })
         .await
     }
@@ -303,10 +305,23 @@ fn schema_response(frame: &Frame) -> Result<Option<proto::Schema>> {
     }
 }
 
-/// Asks for the partitioned metadata of `topic`, letting the broker create it as its namespace's policies say, as
-/// Java's producers and consumers do.
-fn partitions_command(topic: String, request_id: u64) -> BaseCommand {
-    let ask = CommandPartitionedTopicMetadata { topic, request_id, ..Default::default() };
+/// The partitioned topic that `topic` is a partition of, by its name, as Java's `TopicName` tells: `x` for
+/// `x-partition-3`, `None` for `x` or `x-partition-03`.
+pub fn partitioned_topic(topic: &str) -> Option<&str> {
+    let (partitioned, index) = topic.rsplit_once("-partition-")?;
+    let is_index =
+        index == "0" || index.starts_with(|first| matches!(first, '1'..='9')) && index.parse::<u32>().is_ok();
+    is_index.then_some(partitioned)
+}
+
+/// Asks for the partitioned metadata of `topic`, letting the broker create the topic or not.
+fn partitions_command(topic: String, create: bool, request_id: u64) -> BaseCommand {
+    let ask = CommandPartitionedTopicMetadata {
+        topic,
+        request_id,
+        metadata_auto_creation_enabled: Some(create),
+        ..Default::default()
+    };
     BaseCommand {
         r#type: CommandType::PARTITIONED_METADATA.into(),
         partitionMetadata: ask.into(),
@@ -314,16 +329,18 @@ fn partitions_command(topic: String, request_id: u64) -> BaseCommand {
     }
 }
 
-/// The partition count in a `CommandPartitionedTopicMetadataResponse`, as Java reads it: 0 for a topic that isn't
-/// partitioned. A failed answer fails with its error.
-fn partitions_response(frame: &Frame) -> Result<u32> {
+/// The partition count of `topic` in a `CommandPartitionedTopicMetadataResponse`, as Java reads it: 0 for a topic that
+/// isn't partitioned. A failed answer fails with its error, which names the topic: the broker may give no reason, as
+/// for a topic that doesn't exist.
+fn partitions_response(topic: &str, frame: &Frame) -> Result<u32> {
     let command = frame.command_view().ok().and_then(|view| view.to_owned_message().ok()).unwrap_or_default();
     let Some(response) = command.partitionMetadataResponse.as_option() else {
         return Err(Error::new(ErrorKind::Other, "the broker's answer has no partitioned metadata"));
     };
     match (response.response, response.error) {
         (Some(LookupType::Failed), Some(error)) => {
-            let message = response.message.clone().unwrap_or_default();
+            let reason = response.message.as_deref().filter(|reason| !reason.is_empty());
+            let message = reason.map_or(topic.to_string(), |reason| format!("{topic}: {reason}"));
             Err(RequestError::Server { error: EnumValue::Known(error), message }.into())
         }
         (Some(LookupType::Failed), None) => {
@@ -374,6 +391,24 @@ mod tests {
         assert_eq!(schema_response(&success).unwrap_err().kind(), ErrorKind::Other);
     }
 
+    /// As Java's `TopicNameTest` has `TopicName.getPartitionIndex` read an index.
+    #[test]
+    fn a_partitions_name_tells_its_partitioned_topic() {
+        for (topic, partitioned) in [
+            ("persistent://acme/sales/orders-partition-0", Some("persistent://acme/sales/orders")),
+            ("persistent://acme/sales/orders-partition-10", Some("persistent://acme/sales/orders")),
+            ("orders-partition-1-partition-2", Some("orders-partition-1")),
+            ("persistent://acme/sales/orders", None),
+            ("orders-partition-", None),
+            ("orders-partition-01", None),
+            ("orders-partition--1", None),
+            ("orders-partition-+1", None),
+            ("orders-partition-1a", None),
+        ] {
+            assert_eq!(partitioned_topic(topic), partitioned, "{topic}");
+        }
+    }
+
     /// The broker's answers to `CommandPartitionedTopicMetadata`, as Java reads them.
     #[test]
     fn partitions_responses() {
@@ -386,23 +421,28 @@ mod tests {
             response: Some(LookupType::Success),
             ..Default::default()
         };
-        assert_eq!(partitions_response(&answer(partitioned)).unwrap(), 4);
+        let read = |frame: &Frame| partitions_response("persistent://acme/sales/orders", frame);
+        assert_eq!(read(&answer(partitioned)).unwrap(), 4);
         // Without a count, as for a topic that isn't partitioned.
-        assert_eq!(partitions_response(&answer(CommandPartitionedTopicMetadataResponse::default())).unwrap(), 0);
-        let failed = CommandPartitionedTopicMetadataResponse {
+        assert_eq!(read(&answer(CommandPartitionedTopicMetadataResponse::default())).unwrap(), 0);
+        let refused = |error, message: &str| CommandPartitionedTopicMetadataResponse {
             response: Some(LookupType::Failed),
-            error: Some(ServerError::AuthorizationError),
-            message: Some("not allowed".into()),
+            error: Some(error),
+            message: Some(message.into()),
             ..Default::default()
         };
-        let error = partitions_response(&answer(failed)).unwrap_err();
+        let error = read(&answer(refused(ServerError::AuthorizationError, "not allowed"))).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Authorization);
-        assert!(error.to_string().contains("not allowed"), "{error}");
+        assert!(error.to_string().ends_with("persistent://acme/sales/orders: not allowed"), "{error}");
+        // As the brokers answer for a topic that doesn't exist.
+        let error = read(&answer(refused(ServerError::TopicNotFound, ""))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().ends_with("persistent://acme/sales/orders"), "{error}");
         let empty =
             CommandPartitionedTopicMetadataResponse { response: Some(LookupType::Failed), ..Default::default() };
-        assert_eq!(partitions_response(&answer(empty)).unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(read(&answer(empty)).unwrap_err().kind(), ErrorKind::Other);
         let success = frame(BaseCommand { r#type: CommandType::SUCCESS.into(), ..Default::default() });
-        assert_eq!(partitions_response(&success).unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(read(&success).unwrap_err().kind(), ErrorKind::Other);
     }
 
     /// One value of each type per client, made when first asked for, and shared by the client's clones.
