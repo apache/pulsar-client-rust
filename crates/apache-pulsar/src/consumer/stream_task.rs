@@ -148,7 +148,6 @@ impl Task {
         poll_fn(|cx| self.poll(cx)).await;
         // Requests that came in as the consumer closed fail as they drop: their senders see no answer coming. An ack,
         // which has no answer, is lost: the broker delivers its messages again.
-        self.requests.close();
         while self.requests.try_recv().is_ok() {}
         self.links.close_unfinished().await;
     }
@@ -399,6 +398,8 @@ impl Task {
                 }
                 Action::Closed => {
                     self.closed = true;
+                    // Before the answers: what the application asks after them must fail.
+                    self.requests.close();
                     for reply in self.close_replies.drain(..) {
                         let _ = reply.send(Ok(()));
                     }
