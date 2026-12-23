@@ -57,8 +57,8 @@ impl MessageId {
     }
 
     /// The same id, of a message of `topic`, as Java's `TopicMessageId.create` and `MessageId.fromByteArrayWithTopic`
-    /// make it. A consumer on a partitioned topic takes only ids that name a topic: an id from a producer, or restored
-    /// from its bytes, needs this first.
+    /// make it. A consumer on several topics, or on a partitioned one, takes only ids that name a topic: an id from a
+    /// producer, or restored from its bytes, needs this first.
     ///
     /// `topic` is a partition's name, or the partitioned topic's, which the partition in the id completes. With a
     /// partition's name, [`MessageId::earliest`] and [`MessageId::latest`] are positions on that partition alone. Fails

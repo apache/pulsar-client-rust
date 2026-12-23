@@ -519,7 +519,7 @@ impl<T> Message<T> {
 
     /// When the producer published the message.
     pub fn publish_time(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_millis(self.message.entry.publish_time)
+        UNIX_EPOCH + Duration::from_millis(self.message.entry.metadata.publish_time)
     }
 
     /// The event time the producer set, if any.
@@ -533,7 +533,7 @@ impl<T> Message<T> {
 
     /// The name of the producer that published the message.
     pub fn producer_name(&self) -> Option<&str> {
-        Some(self.message.entry.producer_name.as_str()).filter(|name| !name.is_empty())
+        Some(self.message.entry.metadata.producer_name.as_str()).filter(|name| !name.is_empty())
     }
 
     /// The topic the message came from, as the broker resolved it: the scalable topic, not its segment.
@@ -553,6 +553,6 @@ impl<T> Message<T> {
 
     /// The cluster the message was replicated from, for a replicated message.
     pub fn replicated_from(&self) -> Option<&str> {
-        self.message.entry.replicated_from.as_deref()
+        self.message.entry.metadata.replicated_from.as_deref()
     }
 }

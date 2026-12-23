@@ -53,27 +53,36 @@ pub struct ReceivedMessage {
     pub sequence_id: u64,
     /// The producer sent no value at all, rather than an empty one.
     pub null_value: bool,
-    /// The entry's metadata, which the messages of a batch share: the producer's name, the publish time, the schema
-    /// version.
-    pub entry: Arc<MessageMetadata>,
+    /// Its entry, which the messages of a batch share.
+    pub entry: Arc<Entry>,
     /// For a Checkpoint consumer, its attachment to the segment the message came from, which a segment that leaves a
-    /// group member's assignment and comes back renews: a message of an earlier one moves no checkpoint. Zero
-    /// otherwise.
+    /// group member's assignment and comes back renews: a message of an earlier one moves no checkpoint. For the
+    /// classic consumer, how many seeks had moved the segment's subscription as the message was taken. Zero otherwise.
     pub attachment: u64,
 }
 
+/// What the messages of an entry share.
+#[derive(Debug)]
+pub struct Entry {
+    /// The topic of the segment it came from.
+    pub topic: Arc<str>,
+    /// The producer's name, the publish time, the schema version.
+    pub metadata: MessageMetadata,
+}
+
 impl ReceivedMessage {
-    fn single(id: MessageId, payload: Bytes, redelivery_count: u32, entry: Arc<MessageMetadata>) -> Self {
+    fn single(id: MessageId, payload: Bytes, redelivery_count: u32, entry: Arc<Entry>) -> Self {
+        let metadata = &entry.metadata;
         Self {
             id,
             payload,
             redelivery_count,
-            key: entry.partition_key.clone(),
-            ordering_key: entry.ordering_key.clone(),
-            properties: entry.properties.clone(),
-            event_time: entry.event_time,
-            sequence_id: entry.sequence_id,
-            null_value: entry.null_value == Some(true),
+            key: metadata.partition_key.clone(),
+            ordering_key: metadata.ordering_key.clone(),
+            properties: metadata.properties.clone(),
+            event_time: metadata.event_time,
+            sequence_id: metadata.sequence_id,
+            null_value: metadata.null_value == Some(true),
             entry,
             attachment: 0,
         }
@@ -84,11 +93,11 @@ impl ReceivedMessage {
         payload: Bytes,
         redelivery_count: u32,
         single: SingleMessageMetadata,
-        entry: &Arc<MessageMetadata>,
+        entry: &Arc<Entry>,
     ) -> Self {
         Self {
             // A producer sets each message's sequence id; otherwise they follow the entry's.
-            sequence_id: single.sequence_id.unwrap_or(entry.sequence_id + id.entry.batch_index as u64),
+            sequence_id: single.sequence_id.unwrap_or(entry.metadata.sequence_id + id.entry.batch_index as u64),
             id,
             payload,
             redelivery_count,
@@ -144,8 +153,13 @@ impl DecodeError {
     }
 }
 
-/// Reads an entry that the broker pushed to the consumer of segment `segment_id`.
-pub fn decode(segment_id: i64, message: &CommandMessage, section: &PayloadSection) -> Result<Decoded, DecodeError> {
+/// Reads an entry that the broker pushed to the consumer of segment `segment_id`, whose topic is `topic`.
+pub fn decode(
+    segment_id: i64,
+    topic: &Arc<str>,
+    message: &CommandMessage,
+    section: &PayloadSection,
+) -> Result<Decoded, DecodeError> {
     if section.checksum_valid == Some(false) {
         return Err(DecodeError::Checksum);
     }
@@ -170,9 +184,9 @@ pub fn decode(segment_id: i64, message: &CommandMessage, section: &PayloadSectio
         MessageId::new(segment_id, entry)
     };
     let redelivery_count = message.redelivery_count.unwrap_or_default();
-    let metadata = Arc::new(metadata);
-    let Some(count) = metadata.num_messages_in_batch else {
-        let single = ReceivedMessage::single(message_id(-1, 0), payload, redelivery_count, metadata);
+    let entry = Arc::new(Entry { topic: topic.clone(), metadata });
+    let Some(count) = entry.metadata.num_messages_in_batch else {
+        let single = ReceivedMessage::single(message_id(-1, 0), payload, redelivery_count, entry);
         return Ok(Decoded { messages: vec![single], skipped: 0 });
     };
     let mut batch = Batch(payload);
@@ -187,7 +201,7 @@ pub fn decode(segment_id: i64, message: &CommandMessage, section: &PayloadSectio
             continue;
         }
         let id = message_id(index as i32, count);
-        decoded.messages.push(ReceivedMessage::in_batch(id, payload, redelivery_count, single, &metadata));
+        decoded.messages.push(ReceivedMessage::in_batch(id, payload, redelivery_count, single, &entry));
     }
     Ok(decoded)
 }

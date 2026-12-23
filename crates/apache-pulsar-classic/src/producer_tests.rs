@@ -599,7 +599,8 @@ fn a_message_router_picks_the_partitions() {
 }
 
 /// Every update interval, the producer looks the partition count up, and produces on the partitions added since,
-/// under its name, once it has registered on them all. A failed lookup waits for the next one.
+/// under its name, once it has registered on them all. A failed lookup waits for the next one. As Java's, only the
+/// lookup of `create` asks the broker to create a topic it doesn't have.
 #[test]
 fn the_producer_follows_partitions_added_later() {
     run(async {
@@ -641,5 +642,10 @@ fn the_producer_follows_partitions_added_later() {
         compio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(server.received(Type::PARTITIONED_METADATA), lookups);
         assert!(fixed.send("x".into()).await.unwrap().0.partition < 3);
+        let creating = server.with(|w| {
+            let lookups = w.received(Type::PARTITIONED_METADATA).into_iter();
+            lookups.filter(|lookup| lookup.partitionMetadata.metadata_auto_creation_enabled == Some(true)).count()
+        });
+        assert!(creating == 2 && creating < lookups, "{creating} of {lookups} lookups");
     });
 }

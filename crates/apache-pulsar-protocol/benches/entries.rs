@@ -187,8 +187,9 @@ fn codecs(c: &mut Criterion) {
             payload: compressed,
         };
         let message = CommandMessage { message_id: MessageIdData::default().into(), ..Default::default() };
+        let topic = "persistent://acme/sales/orders".into();
         group.bench_function(BenchmarkId::new("decode", &name), |b| {
-            b.iter(|| black_box(decode(0, &message, &section).unwrap()))
+            b.iter(|| black_box(decode(0, &topic, &message, &section).unwrap()))
         });
     }
     group.finish();

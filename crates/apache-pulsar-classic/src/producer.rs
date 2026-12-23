@@ -417,7 +417,7 @@ async fn create_on(
     routing: RoutingSettings,
     block_if_queue_full: bool,
 ) -> Result<Handle<EntryId>> {
-    let partitions = client.partitions(&topic).await?;
+    let partitions = client.partitions(&topic, true).await?;
     let now = Instant::now();
     let producer = match partitions {
         0 => ClassicProducer::new(options, topic, now),
@@ -620,9 +620,10 @@ impl<T: 'static, Api> MessageBuilder<'_, T, Api> {
 }
 
 /// The canonical form of a topic name, as Java's `TopicName.get` gives it: a short name is a `persistent://` topic in
-/// `public/default`, or in the namespace given. A blank name is none, as Java's builders take it.
+/// `public/default`, or in the namespace given. The name is trimmed, and a blank one is none, as Java's builders take
+/// it.
 pub(crate) fn normalize_topic(topic: Option<&str>) -> Result<String> {
-    let topic = topic.filter(|topic| !topic.trim().is_empty());
+    let topic = topic.map(str::trim).filter(|topic| !topic.is_empty());
     let topic = topic.ok_or_else(|| invalid("a topic is required".into()))?;
     if let Some((domain, rest)) = topic.split_once("://") {
         return match domain {
@@ -665,6 +666,7 @@ mod tests {
         assert_eq!(n("non-persistent://a/b/c").unwrap(), "non-persistent://a/b/c");
         assert_eq!(n("orders").unwrap(), "persistent://public/default/orders");
         assert_eq!(n("acme/sales/orders").unwrap(), "persistent://acme/sales/orders");
+        assert_eq!(n(" orders\n").unwrap(), "persistent://public/default/orders");
         let bad = ["topic://a/b/c", "segment://a/b/c", "persistent://a/b", "non-persistent://a/b", "persistent://a//c"];
         for bad in bad.into_iter().chain(["a/b", ""]) {
             assert_eq!(n(bad).unwrap_err().kind(), ErrorKind::InvalidConfiguration, "{bad}");

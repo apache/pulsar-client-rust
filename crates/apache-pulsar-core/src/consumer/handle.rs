@@ -19,6 +19,7 @@
 //! the task on its loop, and passes it the application's receives, what the application does on the consumer, its
 //! seeks and unsubscribes, its calls for the last message ids, and its close.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use apache_pulsar_protocol::consumer::{LastMessageIdsError, SeekError, UnsubscribeError};
@@ -104,8 +105,8 @@ impl<M> Handle<M> {
 
     /// Moves the consumer's subscription: `seek` starts the seek on the consumer, in its task, with the time, or
     /// refuses it. Returns how it went, once the consumer tells ([`Action::Sought`]). Fails with [`SeekError::Closed`]
-    /// once the consumer is closing or closed. The messages that the receives waiting hold, and those that come back
-    /// from receives answered before, go once the subscription moved: the next receives get what follows the seek.
+    /// once the consumer is closing or closed. Where the subscription moved, the messages that the receives waiting
+    /// hold, and those that come back from receives answered before, go: the next receives get what follows the seek.
     ///
     /// [`Action::Sought`]: apache_pulsar_protocol::consumer_machine::Action::Sought
     pub async fn seek(
@@ -133,15 +134,15 @@ impl<M> Handle<M> {
         unsubscribed.await.unwrap_or(Err(UnsubscribeError::Closed))
     }
 
-    /// The last message ids, by partition: `call` starts the call for them on the consumer, in its task, with the time,
-    /// and returns its number, or refuses it. Returns what the consumer tells of it ([`Action::LastMessageIds`]). Fails
-    /// with [`LastMessageIdsError::Closed`] once the consumer is closing or closed.
+    /// The last message ids, each with its topic: `call` starts the call for them on the consumer, in its task, with
+    /// the time, and returns its number, or refuses it. Returns what the consumer tells of it
+    /// ([`Action::LastMessageIds`]). Fails with [`LastMessageIdsError::Closed`] once the consumer is closing or closed.
     ///
     /// [`Action::LastMessageIds`]: apache_pulsar_protocol::consumer_machine::Action::LastMessageIds
     pub async fn last_message_ids(
         &self,
         call: impl FnOnce(&mut M, Instant) -> std::result::Result<u64, LastMessageIdsError> + Send + 'static,
-    ) -> std::result::Result<Vec<EntryId>, LastMessageIdsError> {
+    ) -> std::result::Result<Vec<(Arc<str>, EntryId)>, LastMessageIdsError> {
         let (reply, ids) = oneshot::channel();
         let request = Request::LastMessageIds { call: Box::new(call), reply };
         self.requests.unbounded_send(request).map_err(|_| LastMessageIdsError::Closed)?;
