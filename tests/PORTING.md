@@ -45,8 +45,8 @@ sockets, or the client against a 5.0.1 broker ([8](../docs/8-quality.md) §2). T
 
 | Tests | |
 |---|---:|
-| Covered | 304 |
-| Partly covered | 2 |
+| Covered | 305 |
+| Partly covered | 1 |
 | Not ported | 9 |
 | Java-only | 104 |
 | The broker's | 80 |
@@ -55,7 +55,7 @@ sockets, or the client against a 5.0.1 broker ([8](../docs/8-quality.md) §2). T
 | **All** | **694** |
 
 A class is *ported* when each of its tests in scope is covered, and *partly ported* when one is only partly covered or
-not ported. Of the 150 classes, 72 are ported, 5 partly ported and 2 not ported; of the others, whose tests are out of
+not ported. Of the 150 classes, 73 are ported, 4 partly ported and 2 not ported; of the others, whose tests are out of
 scope or have no counterpart here, 12 are Java-only, 15 the broker's, 4 need several brokers, 35 are out of scope, and 5
 have no tests.
 
@@ -81,8 +81,6 @@ The tests in scope that no test here covers, or covers only in part:
   test how the controller converges and tells sessions apart, which is the broker's.
 - `V5ProcessingTimeoutTest.testUnackedMessageIsRedeliveredAfterProcessingTimeout`: the Queue consumer has no processing
   (ack) timeout yet, though the engine has one: [5](../docs/5-segment-engine.md) §6 leaves open when it gets it.
-- `V5TlsProducerConsumerTest.testV5MtlsViaTlsPolicy` (partly covered): the mTLS handshake is covered, with the
-  certificate from `TlsAuthentication`; the client has no TLS option for a certificate apart from authentication.
 
 ## `pulsar-client-v5`
 
@@ -178,6 +176,7 @@ configuration mapping are Java's, and Rust has no proxy URL.
 - Simulated cluster: [`lookup.rs`][tk-lookup] `service_urls`, `ipv6_hosts`.
 - Driver: [`options.rs`][d-options] `the_builder_refuses_incomplete_or_contradictory_options`,
   `bad_trust_files_are_refused`, `mutual_tls_presents_the_client_certificate`,
+  `a_tls_policy_presents_a_client_certificate_with_any_authentication`,
   `tls_1_2_brokers_with_relaxed_verification`; [`tests.rs`][d-tests] `tls_verification_options`,
   `tls_with_a_trusted_ca`; [`errors.rs`][d-errors] `request_lookup_and_url_failures_map_to_kinds`.
 - Not ported: `testProxyServiceUrlIsValidatedToo`: the client has no proxy URL option: SNI proxy routing is an open
@@ -1338,15 +1337,13 @@ Ported. 4 tests: 4 covered. Earliest sees earlier messages and Latest skips them
 
 ### `V5TlsProducerConsumerTest`
 
-Partly ported. 2 tests: 1 covered and 1 partly covered. mTLS produce and consume against a broker that requires a
-trusted client certificate, the certificate given in the TLS policy, without and with the `tls` auth method. Rust takes
-a client certificate only from an `Authentication`: `TlsAuthentication`, which names the `tls` method.
+Ported. 2 tests: 2 covered. mTLS produce and consume against a broker that requires a trusted client certificate, the
+certificate given in the TLS policy, without and with the `tls` auth method. For the second, Rust takes it from
+`TlsAuthentication`, which names the method.
 
-- Driver: [`options.rs`][d-options] `mutual_tls_presents_the_client_certificate`,
-  `tls_1_2_brokers_with_relaxed_verification`.
+- Driver: [`options.rs`][d-options] `a_tls_policy_presents_a_client_certificate_with_any_authentication`,
+  `mutual_tls_presents_the_client_certificate`, `tls_1_2_brokers_with_relaxed_verification`.
 - Against 5.0.1: [`main.rs`][it-main] `tls_with_client_certificate`.
-- Partly covered: `testV5MtlsViaTlsPolicy`: the mTLS handshake is covered, with the certificate from
-  `TlsAuthentication`; the client has no TLS option for a certificate apart from authentication.
 
 ## `pulsar-broker`: scalable topics' admin and broker services
 
@@ -1517,7 +1514,7 @@ it.
     [`tests.rs`][d-tests] `tls_verification_options`.
   - `testNoTlsPolicyForPlaintextUrl`: CLI conf translation.
   - `testPemBranchUsesConfCertAndKeyPaths`: CLI conf translation; Rust takes the same files through
-    `tls_trust_certs_file` and `TlsAuthentication::from_pem_files`.
+    `TlsPolicy::pem`.
   - `testKeyStoreTlsTranslatesToKeystorePolicy`: Java keystores; Rust reads PEM only.
   - `testKeyStoreTypesDefaultToJksLikeV4`: Java keystores.
   - `testJsseProviderConfKeyIsHonored`: JSSE provider; Rust uses rustls.

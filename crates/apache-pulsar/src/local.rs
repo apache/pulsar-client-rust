@@ -170,7 +170,8 @@ impl ClientBuilder<Local> {
     ///
     /// - [`InvalidServiceUrl`](ErrorKind::InvalidServiceUrl): the service URL doesn't parse.
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the service URL is missing, a TLS file can't be
-    ///   read or holds no valid certificate or key, or TLS authentication is set without a `pulsar+ssl://` URL.
+    ///   read or holds no valid certificate or key, or a client certificate is set without its key or without a
+    ///   `pulsar+ssl://` URL.
     pub async fn build(self) -> Result<PulsarClient> {
         Ok(PulsarClient::from_core(LocalClient::new(self.into_config()?)))
     }

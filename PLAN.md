@@ -228,12 +228,12 @@ migrates (spec gap 28, J18). An ignored test keeps what a Stream consumer should
 The checks are done. `tests/conformance/README.md` holds the conformance suite, the spec's interoperability cases
 described for any SDK, each with what this client runs for it, and the checklist, which names for each of C1–C15 the
 tests that show the client meets it. `tests/PORTING.md` lists each Java test class that uses the V5 API, 150 classes
-and 694 tests at apache/pulsar `a0e7f7de62`, with the tests here that cover its scenarios: 304 covered and 2 partly;
+and 694 tests at apache/pulsar `a0e7f7de62`, with the tests here that cover its scenarios: 305 covered and 1 partly;
 104 Java-only, 80 the broker's, 18 needing several brokers and 177 out of scope. The 9 in scope that aren't ported,
-and what the 2 partly covered miss, each have their reason there: what the client doesn't have (a processing timeout,
-a TLS certificate apart from authentication, metrics, a proxy URL, Java V5's `autoProduceBytes()` and
-`generic(SchemaInfo)`), a failed `CONNECT` write, which nothing can cause over loopback, and how the controller
-converges under churn, which is the broker's. Java's tests added since `a0e7f7de62` aren't mapped yet.
+and what the partly covered one misses, each have their reason there: what the client doesn't have (a processing
+timeout, metrics, a proxy URL, Java V5's `autoProduceBytes()` and `generic(SchemaInfo)`), a failed `CONNECT` write,
+which nothing can cause over loopback, and how the controller converges under churn, which is the broker's. Java's tests
+added since `a0e7f7de62` aren't mapped yet.
 
 ## After the first release
 

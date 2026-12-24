@@ -30,7 +30,7 @@ fn burst_larger_than_the_socket_buffers_goes_out_in_parts() {
         let server = SimServer::start(Some(acceptor), self_serving).await;
         let url = format!("pulsar+ssl://localhost:{}", server.address.port);
         let client =
-            local::PulsarClient::builder().service_url(url).tls_trust_certs_file(ca_file.path()).build().await.unwrap();
+            local::PulsarClient::builder().service_url(url).tls_policy(trusting(ca_file.path())).build().await.unwrap();
         client.lookup(TOPIC).await.unwrap();
         // 256 lookups of 128 KiB topic names: 32 MiB, sent from one poll of the driver.
         let topic = "t".repeat(128 * 1024);
@@ -53,7 +53,7 @@ fn tls_connection_dropped_without_close_notify_is_replaced() {
                 .await;
         let url = format!("pulsar+ssl://localhost:{}", server.address.port);
         let client =
-            local::PulsarClient::builder().service_url(url).tls_trust_certs_file(ca_file.path()).build().await.unwrap();
+            local::PulsarClient::builder().service_url(url).tls_policy(trusting(ca_file.path())).build().await.unwrap();
         for _ in 0..3 {
             client.lookup(TOPIC).await.unwrap();
         }
@@ -99,7 +99,7 @@ fn the_connect_timeout_covers_the_tls_handshake() {
         let port = listener.local_addr().unwrap().port();
         let client = local::PulsarClient::builder()
             .service_url(format!("pulsar+ssl://127.0.0.1:{port}"))
-            .allow_insecure_connection(true)
+            .tls_policy(TlsPolicy::insecure())
             .connect_timeout(Duration::from_millis(200))
             .build()
             .await
@@ -502,7 +502,7 @@ fn streams_print_whether_they_are_encrypted() {
         let server = SimServer::start(Some(acceptor), self_serving).await;
         let config = local::PulsarClient::builder()
             .service_url("pulsar+ssl://localhost:6651")
-            .allow_insecure_connection(true)
+            .tls_policy(TlsPolicy::insecure())
             .into_config()
             .unwrap();
         let tls = crate::net::connect(&server.address, config.tls.as_ref()).await.unwrap();

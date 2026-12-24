@@ -85,8 +85,10 @@ The defaults match the Java client's, so mixed deployments behave alike.
 
 - rustls, through `compio-tls`.
 - Trust: the platform's roots, a configured CA bundle, or both. Hostname verification is on by default and
-  can be turned off only explicitly (`allow_insecure_connection`), as in other Pulsar clients.
-- mTLS: a client certificate and key, which also serve as the mTLS authentication method (§6).
+  can be turned off only explicitly, as in other Pulsar clients: `TlsPolicy::enable_hostname_verification`, or
+  `allow_insecure_connection`, which accepts any certificate.
+- mTLS: a client certificate and key, from the `TlsPolicy` with any authentication, or from the mTLS
+  authentication method (§6), which wins if both are set, as in Java.
 - The rustls crypto provider (`aws-lc-rs`, which needs a C toolchain, or `ring`, which cross-compiles more
   easily) is an open question (§7).
 

@@ -102,6 +102,21 @@ fn the_builder_refuses_incomplete_or_contradictory_options() {
     assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
     assert!(error.to_string().contains("pulsar+ssl://"), "{error}");
 
+    let file = TempFile::new(b"");
+    let policy = TlsPolicy::pem(file.path(), file.path(), file.path());
+    let error =
+        error_of(local::PulsarClient::builder().service_url("pulsar://broker:6650").tls_policy(policy).into_config());
+    assert!(error.to_string().contains("pulsar+ssl://"), "{error}");
+
+    // A client certificate without its key, and a key without its certificate.
+    let certificate = TlsPolicy { certificate_file_path: Some("client.pem".into()), ..Default::default() };
+    let key = TlsPolicy { key_file_path: Some("client.key".into()), ..Default::default() };
+    for policy in [certificate, key] {
+        let error = error_of(tls_builder().tls_policy(policy).into_config());
+        assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
+        assert!(error.to_string().contains("both"), "{error}");
+    }
+
     let builder = PulsarClient::builder().service_url("pulsar://broker:6650").event_loops(0);
     let error = error_of(futures_executor::block_on(builder.build()));
     assert_eq!(error.kind(), ErrorKind::InvalidConfiguration, "{error}");
@@ -161,11 +176,12 @@ fn tls_authentication_reads_its_pem_files() {
 #[test]
 fn bad_trust_files_are_refused() {
     let refused = |path: &std::path::Path| {
-        let error = error_of(tls_builder().tls_trust_certs_file(path).into_config());
+        let error = error_of(tls_builder().tls_policy(trusting(path)).into_config());
         assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
         error.to_string()
     };
     assert!(refused(std::path::Path::new("/nonexistent/ca.pem")).contains("can't read"));
+    assert!(refused(TempFile::new(b"no PEM block").path()).contains("no certificate"));
     // Not base64 inside the PEM block; and base64 that isn't a certificate.
     let file = TempFile::new(b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n");
     assert!(refused(file.path()).contains("bad certificate"));
@@ -175,8 +191,9 @@ fn bad_trust_files_are_refused() {
 
 #[test]
 fn hostname_verification_off_still_needs_trusted_roots() {
-    let builder = tls_builder().tls_trust_platform_roots(false).tls_hostname_verification(false);
-    let error = error_of(builder.into_config());
+    let policy =
+        TlsPolicy { trust_platform_roots: Some(false), enable_hostname_verification: false, ..Default::default() };
+    let error = error_of(tls_builder().tls_policy(policy).into_config());
     assert_eq!(error.kind(), ErrorKind::InvalidConfiguration);
     assert!(error.to_string().contains("TLS trust"), "{error}");
 }
@@ -186,7 +203,8 @@ fn bad_client_certificates_are_refused() {
     let (chain, key) = certificate(&["client"]);
     let configure = |chain: &[u8], key: &[u8]| {
         let tls = TlsAuthentication::from_pem(chain.to_vec(), key.to_vec());
-        tls_builder().tls_trust_platform_roots(false).authentication(tls).into_config()
+        let policy = TlsPolicy { trust_platform_roots: Some(false), ..Default::default() };
+        tls_builder().tls_policy(policy).authentication(tls).into_config()
     };
     assert!(configure(&chain, &key).is_ok());
     let bad_chain = b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
@@ -194,6 +212,25 @@ fn bad_client_certificates_are_refused() {
     assert!(error_of(configure(&chain, b"not a key")).to_string().contains("client key"));
     let other_key = rcgen::KeyPair::generate().unwrap().serialize_pem().into_bytes();
     assert!(error_of(configure(&chain, &other_key)).to_string().contains("client certificate"));
+}
+
+/// In a key file that lost its line breaks, the line that doesn't parse is the whole key.
+#[test]
+fn errors_never_quote_a_private_key() {
+    let (chain, key) = certificate(&["client"]);
+    let one_line = String::from_utf8(key.clone()).unwrap().replace('\n', " ").into_bytes();
+    let with = |chain: &[u8], key: &[u8]| {
+        tls_builder().authentication(TlsAuthentication::from_pem(chain.to_vec(), key.to_vec())).into_config()
+    };
+    let file = TempFile::new(&one_line);
+    let trusted = tls_builder().tls_policy(trusting(file.path())).into_config();
+    // The parser quotes a line as a list of its bytes.
+    let quoted = format!("{:?}", &key[40..50]).replace(['[', ']'], "");
+    for config in [with(&chain, &one_line), with(&one_line, &key), trusted] {
+        let error = error_of(config);
+        let printed = format!("{error:?} {:?}", std::error::Error::source(&error));
+        assert!(!printed.contains(&quoted), "{printed}");
+    }
 }
 
 #[test]
@@ -205,9 +242,9 @@ fn tls_1_2_brokers_with_relaxed_verification() {
         let url = format!("pulsar+ssl://127.0.0.1:{}", server.address.port);
         let builder = || local::PulsarClient::builder().service_url(url.clone());
 
-        lookup_with(builder().tls_trust_certs_file(ca_file.path()).tls_hostname_verification(false)).await.unwrap();
-        lookup_with(builder().allow_insecure_connection(true)).await.unwrap();
-        assert!(lookup_with(builder().tls_trust_certs_file(ca_file.path())).await.is_err());
+        lookup_with(builder().tls_policy(any_name(ca_file.path()))).await.unwrap();
+        lookup_with(builder().tls_policy(TlsPolicy::insecure())).await.unwrap();
+        assert!(lookup_with(builder().tls_policy(trusting(ca_file.path()))).await.is_err());
     });
 }
 
@@ -219,7 +256,7 @@ fn mutual_tls_presents_the_client_certificate() {
         let (acceptor, ca_file) = server_config(versions, Some(&chain), &["localhost", "127.0.0.1"]);
         let server = SimServer::start(Some(acceptor), self_serving).await;
         let url = format!("pulsar+ssl://localhost:{}", server.address.port);
-        let builder = || local::PulsarClient::builder().service_url(url.clone()).tls_trust_certs_file(ca_file.path());
+        let builder = || local::PulsarClient::builder().service_url(url.clone()).tls_policy(trusting(ca_file.path()));
 
         let tls = TlsAuthentication::from_pem(chain.clone(), key.clone());
         lookup_with(builder().authentication(tls)).await.unwrap();
@@ -228,5 +265,31 @@ fn mutual_tls_presents_the_client_certificate() {
 
         // Without the certificate, the broker refuses the handshake.
         assert!(lookup_with(builder()).await.is_err());
+    });
+}
+
+/// Java's `V5TlsProducerConsumerTest.testV5MtlsViaTlsPolicy`, and with a token.
+#[test]
+fn a_tls_policy_presents_a_client_certificate_with_any_authentication() {
+    run(async {
+        let (chain, key) = certificate(&["client"]);
+        let (chain_file, key_file) = (TempFile::new(&chain), TempFile::new(&key));
+        let (acceptor, ca_file) = server_config(rustls::DEFAULT_VERSIONS, Some(&chain), &["localhost", "127.0.0.1"]);
+        let server = SimServer::start(Some(acceptor), self_serving).await;
+        let url = format!("pulsar+ssl://localhost:{}", server.address.port);
+        let builder = |policy| local::PulsarClient::builder().service_url(url.clone()).tls_policy(policy);
+
+        let policy = TlsPolicy::pem(ca_file.path(), chain_file.path(), key_file.path());
+        lookup_with(builder(policy.clone())).await.unwrap();
+        lookup_with(builder(policy).authentication(Token::new("abc"))).await.unwrap();
+        let connects = server.received(Type::CONNECT);
+        let methods = connects.iter().map(|c| c.connect.as_option().unwrap().auth_method_name.as_deref());
+        assert_eq!(methods.collect::<Vec<_>>(), [None, Some("token")]);
+
+        // An authentication's own certificate wins over the policy's, as in Java: the broker trusts only the former.
+        let (other_chain, other_key) = certificate(&["other"]);
+        let (other_chain_file, other_key_file) = (TempFile::new(&other_chain), TempFile::new(&other_key));
+        let policy = TlsPolicy::pem(ca_file.path(), other_chain_file.path(), other_key_file.path());
+        lookup_with(builder(policy).authentication(TlsAuthentication::from_pem(chain, key))).await.unwrap();
     });
 }

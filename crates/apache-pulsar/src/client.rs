@@ -124,8 +124,8 @@ impl ClientBuilder<ThreadSafe> {
     ///
     /// - [`InvalidServiceUrl`](ErrorKind::InvalidServiceUrl): the service URL doesn't parse.
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the service URL is missing, a TLS file can't be
-    ///   read or holds no valid certificate or key, TLS authentication is set without a `pulsar+ssl://` URL, or the
-    ///   client has no event loop.
+    ///   read or holds no valid certificate or key, a client certificate is set without its key or without a
+    ///   `pulsar+ssl://` URL, or the client has no event loop.
     /// - [`Other`](ErrorKind::Other): an event loop's thread or runtime can't start.
     pub async fn build(self) -> Result<PulsarClient> {
         self.build_with(LoopStarter::SYSTEM).await
