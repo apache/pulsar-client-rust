@@ -90,6 +90,7 @@ const TESTS: &[Test] = &[
     ("a_checkpoint_consumer_skips_a_deleted_segment", a_checkpoint_consumer_skips_a_deleted_segment),
     ("checkpoint_group_members_share_the_segments", checkpoint_group_members_share_the_segments),
     ("a_checkpoint_group_member_reads_the_sealed_backlog", a_checkpoint_group_member_reads_the_sealed_backlog),
+    ("a_latest_checkpoint_group_member_reads_a_later_split", a_latest_checkpoint_group_member_reads_a_later_split),
 ];
 
 fn main() {
@@ -1390,6 +1391,40 @@ fn a_checkpoint_group_member_reads_the_sealed_backlog(env: &Env) {
         let member = checkpoint_member(&client, &topic, "solo").await;
         let got = drain(&member).await;
         assert_eq!(got, sent.into_values().flatten().collect::<BTreeSet<_>>());
+        client.close().await.unwrap();
+    });
+}
+
+/// Java's `V5CheckpointConsumerLatestStartTest`, grouped: a member at the latest position reads the children of a later
+/// split from their start. Java stalls the client's IO threads until the children hold every message; here nothing runs
+/// the member's loop meanwhile.
+fn a_latest_checkpoint_group_member_reads_a_later_split(env: &Env) {
+    let name = unique("checkpoint-group-latest");
+    let topic = format!("topic://public/default/{name}");
+    let path = format!("public/default/{name}");
+    env.admin(&["scalable-topics", "create", "-s", "1", &path]);
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (client, member) = rt.block_on(async {
+        let client = proxy_client(env).build().await.unwrap();
+        let producer = client.new_producer(Schema::string()).topic(&topic).create().await.unwrap();
+        producer.new_message().key("k").value("history".to_string()).send().await.unwrap();
+        let member = client.new_checkpoint_consumer(Schema::string()).topic(&topic).consumer_group("audit");
+        let member = member.create().await.unwrap();
+        producer.new_message().key("k").value("before".to_string()).send().await.unwrap();
+        assert_eq!(read(&member, 1).await[0].value().unwrap(), "before");
+        (client, member)
+    });
+    // The member's loop doesn't run until the next `block_on`.
+    env.admin(&["scalable-topics", "split-segment", "-s", "0", &path]);
+    let mut sent = BTreeMap::new();
+    run(async {
+        let client = proxy_client(env).build().await.unwrap();
+        let producer = client.new_producer(Schema::string()).topic(&topic).create().await.unwrap();
+        publish_keyed(&producer, "post-split", 20, &mut sent).await;
+        client.close().await.unwrap();
+    });
+    rt.block_on(async {
+        assert_eq!(by_key(keyed(&read(&member, 20).await)), sent);
         client.close().await.unwrap();
     });
 }
