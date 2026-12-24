@@ -1045,6 +1045,42 @@ fn receives_take_the_topics_messages_in_turn() {
     assert_eq!(t.take_named(), expected);
 }
 
+/// No Java or Go test: the consumer of each topic has deadlines of its own, for its acks that wait to go out together,
+/// its negative acks, and its next subscribe once its connection is gone. The next one is the earliest of them all, and
+/// as it passes only the topics that it is up for do anything.
+#[test]
+fn each_topic_has_its_own_deadlines() {
+    let ms = Duration::from_millis;
+    let options =
+        ConsumerOptions { sub_type: SubType::Shared, ack_group_time: ms(50), negative_ack_delay: ms(300), ..options() };
+    let mut t = several(options);
+    let start = t.now;
+    t.consumer.negative_acknowledge(Some(RETURNS), &id(0), t.now).unwrap();
+    t.consumer.on_disconnected(1, 1, t.now);
+    t.consumer.negative_acknowledge(Some(&partition(1)), &id(0), t.now).unwrap();
+    t.consumer.acknowledge(Some(INVOICES), &id(0), t.now).unwrap();
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], Some(start + ms(50))));
+    t.advance(ms(50));
+    let actions = t.actions();
+    assert_eq!((actions.len(), acks(&actions)), (1, vec![(3, vec![0])]));
+    // 100 ms, give or take 5%.
+    let retry = t.consumer.poll_timeout().unwrap();
+    assert!((ms(95)..=ms(105)).contains(&(retry - start)));
+    t.advance(retry - t.now);
+    assert_eq!(t.actions(), [Action::Connect { segment: 1, generation: 2, topic: partition(0) }]);
+    // An ack outdates the negative one, whose deadline was later.
+    t.consumer.acknowledge(Some(&partition(1)), &id(0), t.now).unwrap();
+    assert_eq!(t.consumer.poll_timeout(), Some(retry + ms(50)));
+    t.advance(ms(50));
+    assert_eq!(acks(&t.actions()), [(2, vec![0])]);
+    assert_eq!(t.consumer.poll_timeout(), Some(start + ms(300)));
+    // Several can have passed.
+    t.consumer.negative_acknowledge(Some(INVOICES), &id(1), t.now).unwrap();
+    t.advance(MINUTE);
+    assert_eq!(sent_on(&t.actions(), Type::REDELIVER_UNACKNOWLEDGED_MESSAGES), [0, 3]);
+    assert_eq!(t.consumer.poll_timeout(), None);
+}
+
 /// Java `ConsumerAckListTest.testAckMessageInAnotherTopic`, `MultiTopicsConsumerTest.testAcknowledgeWrongMessageId` and
 /// `MultiTopicsConsumerImplTest.testBatchAcknowledgeRemovesOnlyAckedMessageIdsFromTracker`, and Go
 /// `TestMultiTopicAckIDList`: the acks of a list go each to the topic that its id names. An id that names none is
@@ -1507,6 +1543,49 @@ fn closes_the_consumers_of_the_topics_that_are_gone() {
     assert_eq!((t.actions(), t.consumer.is_closed()), (vec![], false));
     t.list(&[], &[RETURNS]);
     assert_eq!(t.actions(), [connect(3, RETURNS)]);
+}
+
+/// No Java or Go test: the turns go on from the topic of the last message taken, even if it is gone since, in the order
+/// that the consumer subscribed on the topics, one found later last. A topic without messages in is passed over, and so
+/// is one whose messages went with its connection, until they come again.
+#[test]
+fn receives_go_on_in_turn_as_topics_come_go_and_empty() {
+    const REVIEWS: &str = "persistent://acme/sales/reviews";
+    let mut t = Parts::matching(options(), &[TOPIC, REFUNDS, RETURNS]).subscribe();
+    let take = |t: &mut Parts, count| -> Vec<(i64, i64)> {
+        let taken = std::iter::from_fn(|| t.consumer.next_message()).take(count);
+        taken.map(|message| (message.id.segment_id, message.id.entry.entry_id)).collect()
+    };
+    for (segment, entry) in [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1)] {
+        t.deliver(segment, 1, entry);
+    }
+    assert_eq!(take(&mut t, 2), [(0, 0), (1, 0)]);
+    t.reconnect(2, 1);
+    assert_eq!(take(&mut t, 2), [(0, 1)]);
+    for (segment, generation, entry) in [(2, 2, 0), (2, 2, 1), (1, 1, 1), (1, 1, 2)] {
+        t.deliver(segment, generation, entry);
+    }
+    assert_eq!(take(&mut t, 1), [(1, 1)]);
+    t.actions();
+    t.list(&[TOPIC, REFUNDS, RETURNS], &[TOPIC, RETURNS, REVIEWS]);
+    t.consumer.on_closed(1, 1, t.now);
+    t.consumer.on_subscribed(3, 1, 7);
+    for segment in [0, 1, 3] {
+        t.deliver(segment, 1, 3);
+    }
+    assert_eq!(take(&mut t, 9), [(2, 0), (3, 3), (0, 3), (2, 1)]);
+}
+
+/// No Java or Go test: a topic that goes takes its deadlines with it, such as that of its next subscribe.
+#[test]
+fn a_topic_that_is_gone_leaves_no_deadline() {
+    let mut t = Parts::matching(options(), &[TOPIC, RETURNS]).subscribe();
+    t.asks_for_topics(&[TOPIC, RETURNS]);
+    let next_list = t.now + MINUTE;
+    t.consumer.on_disconnected(0, 1, t.now);
+    assert!(t.consumer.poll_timeout().unwrap() < next_list);
+    t.consumer.on_topics(Some(listed(&[RETURNS])), t.now);
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], Some(next_list)));
 }
 
 /// No Java or Go test: a consumer whose topic is deleted closes, as on a list of topics, and the consumer on the
