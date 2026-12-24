@@ -268,7 +268,8 @@ restored; ungrouped and grouped.**
 - Driver: [`checkpoint_tests.rs`][d-checkpoint].
 - Broker: `conformance::checkpoint_round_trip_across_layout_changes`; [`main.rs`][it-main]
   `a_checkpoint_consumer_resumes_across_a_split`, `a_latest_checkpoint_consumer_reads_a_later_split`,
-  `checkpoint_group_members_share_the_segments`, `a_checkpoint_group_member_reads_the_sealed_backlog`.
+  `checkpoint_group_members_share_the_segments`, `a_checkpoint_group_member_reads_the_sealed_backlog`,
+  `a_latest_checkpoint_group_member_reads_a_later_split`.
 
 **C10. Opaque, serializable, comparable message ids, and opaque, serializable checkpoints that later versions
 restore.**

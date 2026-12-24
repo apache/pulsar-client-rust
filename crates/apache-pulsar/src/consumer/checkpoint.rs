@@ -39,6 +39,7 @@ use crate::error::Result;
 use crate::local;
 use crate::producer::{ApiClient, normalize_topic};
 use crate::schema::{Schema, SchemaInfo};
+use crate::watch;
 
 /// Builds a Checkpoint consumer: `client.new_checkpoint_consumer(schema)`. `Api` is [`ThreadSafe`] or [`Local`], as
 /// for the client.
@@ -89,9 +90,11 @@ impl<T: 'static, Api> CheckpointConsumerBuilder<T, Api> {
     /// segments a split or a merge adds later are read from their start, as are those a restored checkpoint doesn't
     /// name: they hold only messages newer than the start.
     ///
-    /// A member of a group starts at the end of each segment it gets, whenever it gets it, since the controller doesn't
-    /// tell a new segment from one moved from another member. Restored, it reads the segments its checkpoint doesn't
-    /// name from their start.
+    /// So does a member of a group, with the segments the controller assigns it. It finds the end of a segment when it
+    /// gets it: one the topic had when the member was created, but moved to it later, starts after what was published
+    /// before the move. One added later is read from its start each time the member gets it, also what this member or
+    /// another read of it before. A checkpoint names only the member's segments: restored, it reads the others from
+    /// their start.
     pub fn start_position(mut self, start: Checkpoint) -> Self {
         self.settings.start = start;
         self
@@ -236,8 +239,8 @@ impl<T: 'static> CheckpointConsumerBuilder<T, Local> {
 }
 
 /// Creates a Checkpoint consumer on `client`'s loop: opens the topic's layout watch, starts the consumer's task on the
-/// first layout, and waits for every segment's reader to be subscribed. A member of a group registers first, and
-/// follows its assignments, not the layouts: it doesn't hold the watch.
+/// first layout, and waits for every segment's reader to be subscribed. A member of a group follows its assignments,
+/// not the layouts: it asks for the layout before it registers, and holds no watch.
 async fn create_on(
     client: local::PulsarClient,
     topic: String,
@@ -246,17 +249,19 @@ async fn create_on(
     member: Option<Member>,
 ) -> Result<Link<Reader>> {
     let schemas = writers::wanted(&options);
-    let watch = client.watches().open(&client, &topic).await?;
-    let layout = watch.current();
-    let now = Instant::now();
     let (machine, updates, controller): (_, Updates<Reader>, Option<Box<dyn Controller<Reader>>>) = match member {
         Some((group, name)) => {
-            drop(watch);
-            let reader = Reader::grouped(options, start, layout.topic().to_string(), group, name, now);
+            // Not from the loop's watch, which may hold an older layout: at the latest position, the segments made
+            // since then would be read from their start, though they were there before the member.
+            let layout = watch::latest(&client, &topic, &client.lookup(&topic).await?).await?;
+            let reader = Reader::grouped(options, start, &layout, group, name, Instant::now());
             let membership = Membership::new(client.clone(), topic);
             (reader, Box::pin(futures_util::stream::pending()), Some(Box::new(membership)))
         }
-        None => (Reader::new(options, start, layout, now), Box::pin(watch), None),
+        None => {
+            let watch = client.watches().open(&client, &topic).await?;
+            (Reader::new(options, start, watch.current(), Instant::now()), Box::pin(watch), None)
+        }
     };
     let topic = Arc::from(machine.topic());
     let handle = Handle::start(client.core(), machine, updates, controller, None, schemas).await?;
