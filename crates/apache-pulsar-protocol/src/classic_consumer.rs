@@ -140,6 +140,8 @@ struct Partition {
     /// Its topic has no partitions any more, or is one that a pattern found, and that is gone, or refused its consumer:
     /// it goes once nothing of it is left on a connection.
     dropped: bool,
+    /// When its consumer has something to do next, as [`ClassicConsumer::due`] has it.
+    due: Option<Instant>,
 }
 
 /// An operation on partitions under way: how many have still to answer, and the first failure.
@@ -207,8 +209,15 @@ pub struct ClassicConsumer {
     closing: bool,
     /// Whether [`Action::Closed`] told that it is closed.
     finished: bool,
+    /// The segments whose consumers have messages in.
+    ready: BTreeSet<u64>,
     /// The segment that the last message taken came from: the next one is taken from those after it first.
     turn: Option<u64>,
+    /// When each partition's consumer has something to do next, the earliest first, but for those in `changed`.
+    due: BTreeSet<(Instant, u64)>,
+    /// The segments whose consumers changed since `due` was last brought up to date. That waits until it is needed, as
+    /// each one's next deadline takes going over all of its negative acks.
+    changed: Vec<u64>,
     seek: Option<Pending<SeekError>>,
     unsubscribe: Option<Pending<RegisterError>>,
     /// The calls for the last message ids under way, by number.
@@ -283,7 +292,10 @@ impl ClassicConsumer {
             failure: None,
             closing: false,
             finished: false,
+            ready: BTreeSet::new(),
             turn: None,
+            due: BTreeSet::new(),
+            changed: Vec::new(),
             seek: None,
             unsubscribe: None,
             last_ids: BTreeMap::new(),
@@ -337,7 +349,7 @@ impl ClassicConsumer {
         consumer.hold();
         self.segments.insert(topic, segment);
         let partition =
-            Partition { consumer, index, group, subscribed: false, closed: false, seeks: 0, dropped: false };
+            Partition { consumer, index, group, subscribed: false, closed: false, seeks: 0, dropped: false, due: None };
         self.partitions.insert(segment, partition);
         self.sync(segment);
     }
@@ -574,8 +586,12 @@ impl ClassicConsumer {
         }
     }
 
-    /// Passes on what the segment's consumer asks, and takes in what it tells.
+    /// Passes on what the segment's consumer asks, and takes in what it tells. Every change to the consumer must end
+    /// here, as `ready` and `due` follow from it.
     fn sync(&mut self, segment: u64) {
+        if self.changed.last() != Some(&segment) {
+            self.changed.push(segment);
+        }
         while let Some(partition) = self.partitions.get_mut(&segment)
             && let Some(action) = partition.consumer.poll_action()
         {
@@ -610,9 +626,33 @@ impl ClassicConsumer {
             };
             self.actions.push_back(action);
         }
-        if self.partitions.get(&segment).is_some_and(|partition| partition.dropped && partition.consumer.is_finished())
-        {
+        let Some(partition) = self.partitions.get(&segment) else { return };
+        if partition.consumer.available() > 0 {
+            self.ready.insert(segment);
+        } else {
+            self.ready.remove(&segment);
+        }
+        if partition.dropped && partition.consumer.is_finished() {
+            if let Some(due) = partition.due {
+                self.due.remove(&(due, segment));
+            }
             self.partitions.remove(&segment);
+        }
+    }
+
+    /// Brings `due` up to date with the consumers that changed.
+    fn update_due(&mut self) {
+        self.changed.sort_unstable();
+        self.changed.dedup();
+        for segment in self.changed.drain(..) {
+            let Some(partition) = self.partitions.get_mut(&segment) else { continue };
+            let due = partition.consumer.poll_timeout();
+            if due != partition.due {
+                if let Some(was) = std::mem::replace(&mut partition.due, due) {
+                    self.due.remove(&(was, segment));
+                }
+                self.due.extend(due.map(|due| (due, segment)));
+            }
         }
     }
 
@@ -655,11 +695,14 @@ impl ClassicConsumer {
     fn on_partition_closed(&mut self, segment: u64) {
         let partition = self.partitions.get_mut(&segment).expect("the partition that closed");
         partition.closed = true;
-        let group = partition.group;
+        let (group, subscribed) = (partition.group, partition.subscribed);
         if self.pattern.is_some() && partition.consumer.failure().is_some() {
             self.forget(segment);
         }
-        self.release(group);
+        if !subscribed {
+            // The others of its group wait for it no longer.
+            self.release(group);
+        }
         self.fail_last_ids(LastMessageIdsError::Closed, |_, ids| ids.missing.contains(&segment));
         self.finish_close();
     }
@@ -686,10 +729,15 @@ impl ClassicConsumer {
     /// subscribed, or gave up. Again, it does nothing, nor as they close.
     fn release(&mut self, group: u64) {
         let group = || {
-            let partitions = self.partitions.range(group..);
-            partitions.filter(move |(_, partition)| partition.group == group && !partition.dropped)
+            // The segments of a group follow each other.
+            let partitions = self.partitions.range(group..).take_while(move |(_, partition)| partition.group == group);
+            partitions.filter(|(_, partition)| !partition.dropped)
         };
-        if self.closing || group().any(|(_, partition)| !partition.subscribed && !partition.closed) {
+        // During the first subscribe, one of its partitions still subscribes: no need to go over them.
+        if self.closing
+            || self.subscribing.is_some()
+            || group().any(|(_, partition)| !partition.subscribed && !partition.closed)
+        {
             return;
         }
         for segment in group().map(|(segment, _)| *segment).collect::<Vec<_>>() {
@@ -797,9 +845,8 @@ impl Machine for ClassicConsumer {
 
     /// A message of the next partition in turn that has one.
     fn next_message(&mut self) -> Option<ReceivedMessage> {
-        let after = self.partitions.range((self.turn.map_or(Unbounded, Excluded), Unbounded));
-        let mut turns = after.chain(&self.partitions);
-        let segment = *turns.find(|(_, partition)| partition.consumer.available() > 0)?.0;
+        let after = self.ready.range((self.turn.map_or(Unbounded, Excluded), Unbounded));
+        let segment = *after.chain(&self.ready).next()?;
         let partition = self.partitions.get_mut(&segment)?;
         let message = ReceivedMessage { attachment: partition.seeks, ..partition.consumer.next_message()? };
         self.turn = Some(segment);
@@ -813,18 +860,24 @@ impl Machine for ClassicConsumer {
         partition.is_none_or(|partition| partition.seeks != message.attachment)
     }
 
-    fn poll_timeout(&self) -> Option<Instant> {
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.update_due();
         let lookup = self.next_lookup.filter(|_| !self.is_closed());
         let calls = self.last_ids.values().map(|ids| ids.deadline);
-        let partitions = self.partitions.values().filter_map(|partition| partition.consumer.poll_timeout());
-        partitions.chain(lookup).chain(calls).min()
+        let partitions = self.due.first().map(|(due, _)| *due);
+        partitions.into_iter().chain(lookup).chain(calls).min()
     }
 
-    /// Lets time pass for every partition's consumer, and for the calls for the last message ids. Every interval, the
-    /// partition counts are looked up, or the topics that match the pattern asked for, once subscribed, unless some of
-    /// the last lookups are still to end, or an unsubscribe is under way.
+    /// Lets time pass for the partitions' consumers that have something to do by now, and for the calls for the last
+    /// message ids. Every interval, the partition counts are looked up, or the topics that match the pattern asked for,
+    /// once subscribed, unless some of the last lookups are still to end, or an unsubscribe is under way.
     fn handle_timeout(&mut self, now: Instant) {
-        self.on_each(|consumer| consumer.handle_timeout(now));
+        self.update_due();
+        // In the order of their segments, whichever was due first.
+        let due: BTreeSet<u64> = self.due.range(..=(now, u64::MAX)).map(|(_, segment)| *segment).collect();
+        for segment in due {
+            self.on(segment, |consumer| consumer.handle_timeout(now));
+        }
         self.fail_last_ids(LastMessageIdsError::Timeout, |_, ids| ids.deadline <= now);
         if self.next_lookup.is_some_and(|at| at <= now) {
             self.next_lookup = self.partitioning.update_interval.map(|interval| now + interval);
