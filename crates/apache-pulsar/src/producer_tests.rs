@@ -1107,7 +1107,7 @@ fn a_refused_segment_lookup_fails_the_send() {
 fn a_layout_that_never_comes_times_create_out() {
     run(async {
         let mut world = world(1);
-        world.silent_lookups = true;
+        world.lookups_to_answer = 0;
         let server = WorldServer::start(world).await;
         let client = quick_client(&server).await;
         let error = client.new_producer(Schema::bytes()).topic(TOPIC).create().await.unwrap_err();

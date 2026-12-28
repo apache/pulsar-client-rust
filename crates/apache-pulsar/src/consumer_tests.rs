@@ -509,6 +509,32 @@ fn a_refused_subscribe_fails_with_the_brokers_error_and_closes_the_rest() {
     });
 }
 
+/// A consumer at the latest position starts at the end of the segments the topic has as it subscribes, though a
+/// producer of the topic on the same client holds a layout watch that hasn't heard of the split that made them. It
+/// follows the layouts after that one: a segment made later is read from its start.
+#[test]
+fn a_latest_consumer_starts_from_the_layout_of_now_while_a_producer_holds_an_older_one() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        // Nothing is awaited from the split to the subscribe: the watch still has the layout from before it.
+        let (low, high) = server.with(|w| w.split(TOPIC, 0));
+        publish(&server, low, "old-low");
+        publish(&server, high, "old-high");
+        let builder = client.new_queue_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB);
+        let consumer = builder.subscribe().await.unwrap();
+        publish(&server, low, "new-low");
+        let (child, _) = server.with(|w| w.split(TOPIC, high));
+        publish(&server, child, "new-child");
+        wait_until("it has the child", || consumers(&server, child) == 1).await;
+        let mut got = values(&consumer.receive_batch(4, Duration::from_millis(200)).await.unwrap());
+        got.sort();
+        assert_eq!(got, ["new-child", "new-low"]);
+        client.close().await.unwrap();
+    });
+}
+
 /// A lookup of the topic the broker refuses fails the subscribe with the broker's category, before the topic's layout
 /// is asked for. Java's `V5AuthErrorTest.testLookupNotAuthorized`.
 #[test]

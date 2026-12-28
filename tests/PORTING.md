@@ -846,13 +846,16 @@ many keys spread with nothing lost or duplicated.
 
 Ported. 3 tests: 3 covered. A layout that reaches the watch while a producer or consumer is being created must be
 applied once it exists. In Rust a watch's holder starts from the watch's current layout and gets every later one
-(`crates/apache-pulsar/src/watch.rs` `Watches::open`).
+(`crates/apache-pulsar/src/watch.rs` `Watches::open`), and a consumer that joins a watch brings it up to date first
+(`Watches::open_fresh`).
 
 - Simulated cluster: [`checkpoint_consumer.rs`][tk-checkpoint]
   `the_create_waits_for_the_readers_of_layouts_that_come_meanwhile`; [`queue_consumer.rs`][tk-queue]
   `the_subscribe_waits_for_the_segments_of_layouts_that_come_meanwhile`; [`producer_edges.rs`][tk-producer-edges]
   `an_exclusive_create_follows_a_split_that_lands_meanwhile`.
-- Driver: [`producer_tests.rs`][d-producer] `a_producer_created_after_a_split_sends_to_the_children`.
+- Driver: [`producer_tests.rs`][d-producer] `a_producer_created_after_a_split_sends_to_the_children`;
+  [`consumer_tests.rs`][d-consumer], [`stream_tests.rs`][d-stream] and [`checkpoint_tests.rs`][d-checkpoint]
+  `a_latest_consumer_starts_from_the_layout_of_now_while_a_producer_holds_an_older_one`.
 - Against 5.0.1: [`bridge.rs`][it-bridge] `a_producer_keeps_key_order_across_a_migration`.
 
 ### `V5MessageMetadataTest`

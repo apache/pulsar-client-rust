@@ -42,7 +42,13 @@ A **layout watch** holds a topic's current `ScalableTopicDAG` and pushes changes
   one: their segments come from the assignment (§5). Each time they register, they ask for the layout over a
   session of their own to find the controller, then close it, as Java does. The shared watch can still name the
   old controller: when the controller moves, the 5.0.1 broker pushes no layout, and the epoch stays the same.
-  A grouped Checkpoint consumer also asks for it before it registers, to know where it starts (§6.2).
+  They also ask for it before they first register, to know where they start (§5, §6.2).
+- **A new consumer asks for the layout, though the watch has one.** The shared watch can be behind, while it reconnects
+  for example, and a consumer reads the segments missing from its first layout from their start. So a Queue or
+  ungrouped Checkpoint consumer that joins a watch asks for the layout too, and the watch applies the answer by the
+  same rule as an update. That leaves the old layout in place for a topic deleted and created again, or a regular
+  topic given more partitions, while the new epoch isn't greater. Java gives each of these consumers a watch of its
+  own.
 - **Opening:** connect as described in [4](4-connections.md) §3, check `supports_scalable_topics`, and send
   `CommandScalableTopicLookup`. If the first `CommandScalableTopicUpdate` carries an `error`, the create or
   subscribe that opened the watch fails with the mapped category, `NotFound` included (*error-model* §2). An
@@ -131,8 +137,8 @@ application that wants everything published flushes first.
   and the broker creates the children with the subscriptions registered on the scalable topic, which a Queue
   consumer's subscribe doesn't register. Java subscribes it at the initial position, so a consumer at `Latest`
   (the default) loses what a producer stored in the children before the consumer heard of the layout
-  ([spec gap 20](../DESIGN.md#spec-gaps-to-raise-upstream)). A consumer created on a layout that is already stale
-  can likewise see a few messages from before it subscribed.
+  ([spec gap 20](../DESIGN.md#spec-gaps-to-raise-upstream)). A split that lands between the layout a new consumer
+  starts from and its subscribes can likewise let it see a few messages from before it subscribed.
 
   This narrows the hole without closing it. Until the consumer subscribes to a child, no subscription holds the
   child's ledgers, so a ledger rolled over and trimmed meanwhile is lost, though a rollover takes at least 10 minutes
@@ -332,7 +338,8 @@ and digits, as in Java. It reads the segments the controller assigns it with the
 - **The latest position** applies to the segments of the topic's layout, which the member asks for before it registers.
   One of them that moves to the member later starts at its end then. A segment that a split or a merge adds after that
   layout, or that a restored checkpoint doesn't name, is read from its start each time the member gets it, also what
-  it or another member read of it before. Java does the same.
+  it or another member read of it before. Java does the same. The controller deals the segments out again when a
+  member joins or leaves, and on every layout change.
 - **Create and close.** The create completes once the controller registered the member and every reader of its
   assignment is subscribed and knows where it starts; a member assigned nothing completes too. A refused
   registration, or a connection lost before its answer, fails the create, as in Java. Closing unsubscribes, so that

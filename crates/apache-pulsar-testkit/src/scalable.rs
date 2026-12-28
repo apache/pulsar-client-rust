@@ -278,8 +278,8 @@ pub struct World {
     pub hold_schemas: bool,
     /// Errors to answer the next `CommandGetSchema` with, one each.
     pub fail_schemas: VecDeque<ServerError>,
-    /// While set, scalable-topic lookups get no answer.
-    pub silent_lookups: bool,
+    /// How many more scalable-topic lookups get an answer. The ones after them get none.
+    pub lookups_to_answer: usize,
     /// Errors to answer the next `CommandPartitionedTopicMetadata` with, one each.
     pub fail_partition_lookups: VecDeque<ServerError>,
     /// Tells whether a pattern, the first argument, matches a topic's full name, for a broker that evaluates the
@@ -343,7 +343,7 @@ impl Default for World {
             fail_last_message_ids: VecDeque::new(),
             hold_schemas: false,
             fail_schemas: VecDeque::new(),
-            silent_lookups: false,
+            lookups_to_answer: usize::MAX,
             fail_partition_lookups: VecDeque::new(),
             topic_matcher: None,
             silent_topic_lists: false,
@@ -967,8 +967,11 @@ impl World {
                 let answer = reply::lookup(command.lookupTopic.request_id, &self.lookup);
                 self.push(conn, answer);
             }
-            Type::SCALABLE_TOPIC_LOOKUP if self.silent_lookups => {}
-            Type::SCALABLE_TOPIC_LOOKUP => self.scalable_lookup(conn, &command),
+            Type::SCALABLE_TOPIC_LOOKUP if self.lookups_to_answer == 0 => {}
+            Type::SCALABLE_TOPIC_LOOKUP => {
+                self.lookups_to_answer -= 1;
+                self.scalable_lookup(conn, &command);
+            }
             Type::SCALABLE_TOPIC_CLOSE => {
                 self.conn(conn).sessions.remove(&command.scalableTopicClose.session_id);
             }
