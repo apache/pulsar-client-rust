@@ -910,6 +910,89 @@ Where the classic consumer differs from Java:
 - Reading compacted needs the mode of the persistent topics. Java takes it with any, and the subscribe fails if a topic
   that matches isn't persistent.
 
+## Step 4, part 4: the watch on the topics that match a pattern
+
+Done. A broker tells the classic consumer of the persistent topics that match its pattern as they come and go, as
+Java's `TopicListWatcher` and `PatternConsumerUpdateQueue` have it, and the check every period goes through the watch
+where the broker takes that. The engine's tests are in [p-classic], core's in [core-consumer], the API's in
+[c-consumer], and the checks against 4.0.14 and 5.0.1 in `pattern.rs` of [c-integration]. The Java tests marked
+"master's" are newer than those releases: all but one came with
+[apache/pulsar#27134](https://github.com/apache/pulsar/pull/27134), whose client opens the first watch again if that
+times out. Two others are only in the releases.
+
+- The topics that the broker tells of.
+  - Java `PatternMultiTopicsConsumerImplTest.testPatternSubscribeAndHashHandlingWithChanges` and
+    `TopicListWatcherTest.testWatcherCallsListenerOnUpdate` (covered), and
+    `PatternConsumerUpdateQueueTest.testTopicsChangedEvents` (partly covered: each change is taken as it comes, in place
+    of Java's queue): engine `takes_the_topics_that_the_watch_tells_of`, unit, in
+    [`topic_watch.rs`][core-topic-watch], `topic_updates` and `topic_lists`.
+  - Java `PatternTopicsConsumerImplTest.testSubscribePatterWithOutTopicDomain`, and in the releases only, its
+    `testAutoSubscribePatterConsumerFromBrokerWatcher` and `testPreciseRegexpSubscribe` (covered): API
+    `a_consumer_on_a_pattern_is_told_of_the_topics_that_come`, real `a_pattern_is_told_of_the_topics_that_come`.
+  - Java `PatternTopicsConsumerImplTest.testStartEmptyPatternConsumer` and
+    `PatternMultiTopicsConsumerTest.testNotifications` (covered): real `a_pattern_is_told_of_the_topics_that_come`.
+  - Java `SystemTopicNamesTest.testIsTopicPoliciesSystemTopic` (covered), for the topics that the brokers keep for
+    themselves, which those up to 4.0.8 tell of: unit, in [`topic_list.rs`][p-topic-list],
+    `the_brokers_own_topics_are_known_by_their_names`, engine `takes_none_of_the_brokers_own_topics`.
+  - Java `TopicsConsumerImplTest.testPartitionsUpdatesForMultipleTopics`, and `TopicGCTest`'s `testPhasePartDeletion`
+    and `testExpandPartitions` (covered): API `a_consumer_on_a_pattern_is_told_of_the_partitions_that_come_and_go`, real
+    `a_pattern_is_told_of_the_partitions_that_come_and_go`.
+- The checks through the watch.
+  - Java `PatternMultiTopicsConsumerImplTest.testPatternSubscribeAndReconcileLoop` and
+    `PatternTopicsConsumerImplTest.testPeriodicReconciliationWithActiveWatcher` (covered): engine
+    `checks_its_topics_through_the_watch_every_period`, core `a_topic_that_the_watch_missed_is_found_a_period_later`.
+  - Java `TopicListWatcherTest.testWatcherTriggersReconciliationOnHashMismatch` (covered, but a second after the change)
+    and `PatternConsumerUpdateQueueTest.testCompositeTasks` (partly covered: no queue): engine
+    `checks_its_topics_after_an_update_if_they_are_not_the_brokers`.
+  - Master's `PatternConsumerUpdateQueueTest.testFailedAddWithQueuedRecheck` (covered): engine
+    `a_topic_that_refuses_the_consumer_after_an_update_brings_one_check`.
+  - Master's `PatternMultiTopicsConsumerImplTest.testLookupDiscoveryWhileInitialWatcherIsPending` (covered): engine
+    `lists_the_topics_until_the_watch_is_open`.
+  - Master's `TopicListWatcherTest.testKnownReconcileErrorDoesNotMarkSharedConnectionUncertain` (covered): engine
+    `lists_the_topics_if_the_watch_can_not_be_asked`, core `a_watch_that_the_broker_refuses_is_not_closed`.
+- The watch at the broker.
+  - Java `TopicListWatcherTest`'s `testWatcherGrabsConnection` and `testWatcherCreatesBrokerSideObjectWhenConnected`,
+    and `ClientCnxTest`'s `testCreateWatcher` and `testUpdateWatcher` (covered): core
+    `a_broker_watches_the_topics_of_a_consumer_on_a_pattern`.
+  - Java `TopicsPatternTest.testTopicLookupNameForTopicListWatcherPlacement` (covered): unit, in
+    [`topic_list.rs`][p-topic-list], `a_watch_is_placed_by_its_pattern`.
+  - Java `ClientCnxTest.testNoWatchersWhenNoServerSupport` (covered): engine
+    `a_watch_refused_for_good_leaves_the_lists`, core `a_broker_is_asked_only_for_what_it_has`.
+  - Master's `TopicListWatcherTest.testNonRetriableInitialWatchFailureDoesNotRetry` (covered): engine
+    `a_watch_refused_for_good_leaves_the_lists`, core `a_watch_that_the_broker_refuses_is_not_closed`.
+- A watch that doesn't open, or is lost: master's `TopicListWatcherTest`.
+  - `testRetriableInitialWatchTimeoutRecoversAfterOperationDeadline` (covered) and
+    `testRetriableWatchFailuresReleaseConnections` (partly covered: each attempt is closed where it was made; the pool's
+    count of a connection's users is Java's own): engine `a_watch_that_is_lost_opens_again`, core
+    `a_watch_that_times_out_is_closed_and_another_opens`.
+  - `testInitialWatchTimeoutClosesUncertainSharedConnectionAtClose`,
+    `testReconcileTimeoutClosesUncertainSharedConnectionAtClose` and
+    `testCloseRetainsUncertainConnectionAcrossSuccessfulRetry` (partly covered: what is sent, but the shared connection
+    stays open): core `a_watch_that_times_out_is_closed_and_another_opens`.
+  - `testRetriableInitialWatchFailureSkipsCloseOnInactiveConnection` (covered): engine
+    `a_watch_that_is_lost_opens_again`, core `a_watch_whose_connection_closes_opens_again`.
+- The consumer's close: master's `TopicListWatcherTest`.
+  - `testCloseStopsScheduledInitialWatchRetry` (covered): engine `a_closed_consumer_opens_no_watch`.
+  - `testCloseCleansUpLateInitialWatchResponse` (partly covered: the pool is Java's own),
+    `testLateReconcileSuccessClosesOnlyWatcherOnSharedConnection` (covered, with one close in place of two) and
+    `testCloseReleasesLateConnectionWithoutCreatingWatcher` (covered): core `a_consumer_that_closes_leaves_no_watch`.
+
+Where the classic consumer differs from Java:
+
+- An update whose hash isn't that of the consumer's topics brings a check a second later, if they still differ. Java's
+  checks as soon as it has taken the update.
+- A list that is still to come when the watch opens, or tells of a change, counts for nothing: it may be older. Java's
+  takes the one that it asked for last, the watch's or another, and keeps a change waiting until it has it.
+- If the answer to a check lacks topics that the consumer has, a list must tell that they are gone. A 4.0 broker that
+  can't read the topics for a check answers with none, or with those that came meanwhile, and Java's closes the
+  consumers of all others then.
+- That answer is compared with the topics that the consumer has when it comes. Java's compares it with those that it had
+  when it asked, and misses one that was deleted and created again meanwhile, until the next check.
+- The system topics that brokers up to 4.0.8 tell a watch of are left out. Java's subscribes on them.
+- A connection on which a watch wasn't answered in time stays open. The watch is closed there at once, but a broker up
+  to 5.0.1 that was slow to authorize it can open it after that. Master's Java closes the connection for that as the
+  consumer closes, though others share it. Here, such a watch goes with the connection, and what it tells goes nowhere.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -940,6 +1023,19 @@ New tests, in the part named:
     `an_unsubscribe_leaves_the_topics_that_it_was_removed_from`, `an_unsubscribe_ends_though_a_topic_goes_meanwhile`;
   - a pattern that is the escaped name of a topic, its namespace too: unit
     `a_pattern_can_be_the_escaped_name_of_a_topic`.
+- With the watch on a pattern's topics (step 4's part 4):
+  - a list that may be older than what the watch told: engine `a_list_asked_for_before_an_update_counts_for_nothing`;
+  - the answer to a check that lacks topics of the consumer's: engine `a_list_tells_which_of_its_topics_are_gone`; or
+    that comes once one of them was deleted: engine
+    `an_answer_is_compared_with_the_topics_that_the_consumer_has_by_then`;
+  - a topic that was deleted since the list came: engine `a_topic_gone_since_the_list_is_not_in_the_watchs_hash`;
+  - topics that come during an unsubscribe: engine
+    `the_topics_that_come_during_an_unsubscribe_are_found_if_it_fails`;
+  - a change that comes together with the watch's topics, its first ones or those of a check: core
+    `an_update_that_comes_with_the_watchs_topics_counts`, `an_update_that_comes_with_the_answer_of_a_check_counts`.
+- On many topics, of which a message or a deadline touches only its own: engine
+  `receives_go_on_in_turn_as_topics_come_go_and_empty`, `each_topic_has_its_own_deadlines` and
+  `a_topic_that_is_gone_leaves_no_deadline`.
 
 ## Not ported
 
@@ -959,7 +1055,14 @@ New tests, in the part named:
   `testParallelSubscribeAsync`, `testUnsubscribeAsyncInvalidTopicNameReturnsFailedFuture`), its receive loops
   (`MultiTopicsConsumerTest.testMultiTopicsConsumerCloses`, `testSeekKeepsOneReceiveLoopPerConsumer`) and its
   bookkeeping (`testSeekLeavesConsumerReplacedDuringSeekToItsReplacement`,
-  `testOldEpochMessageFromSubConsumerGivesBackPermitOnce`).
+  `testOldEpochMessageFromSubConsumerGivesBackPermitOnce`). Of consumers on a pattern: how it cleans up after a topic
+  that refused (`PatternMultiTopicsConsumerImplTest`'s `testFailedChildCleanupDoesNotDeadlockListenerClose`,
+  `testFailedChildCleanupDoesNotRemoveHealthyReplacement`, `testFailedChildCleanupCompletesWhenExecutorRejectsTask` and
+  `testQueuedFailedChildCleanupRunsWhenExecutorShutsDown`), its timer
+  (`testCloseCannotPublishRecheckTimeoutAfterCancellingIt`), the schema that a topic's partitions share
+  (`PatternConsumerSchemaTest`), a watch that fails by an error of Java's own
+  (`TopicListWatcherTest.testUnexpectedInitialWatchFailureDoesNotRetry`), and that a connection with a watch isn't idle
+  (`ClientCnxTest.testIdleCheckWithTopicListWatcher`): this client closes no idle one.
 - **Out of scope.** What [9](../docs/9-classic-api.md) §2 leaves for later: broker-confirmed acks (Go
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
   and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
@@ -975,7 +1078,7 @@ New tests, in the part named:
   for each topic: `ConsumerImplTest.testTopicPriorityLevel`, `ConsumerBuilderImplTest.testTopicConsumerBuilder` and
   `TopicConsumerBuilderImplTest` (2). A seek by a function: `SubscriptionSeekTest`'s `testSeekTimeByFunction` and
   `testExceptionBySeekFunction`, and the rows of others by a function.
-- **Step 4's.** The topic-list watch, and readers.
+- **Step 4's.** Readers.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference.
 - **Settings a stock broker lacks.** Unacked-message limits, `Key_Shared` disabled, entries per ledger
   (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), consistent hashing for
@@ -1010,6 +1113,7 @@ is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`, 
 [c-message-id]: ../crates/apache-pulsar-classic/src/message_id.rs
 [c-pattern]: ../crates/apache-pulsar-classic/src/pattern.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
+[core-topic-watch]: ../crates/apache-pulsar-core/src/consumer/topic_watch.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
 [p-topic-list]: ../crates/apache-pulsar-protocol/src/topic_list.rs

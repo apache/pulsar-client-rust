@@ -261,13 +261,26 @@ ids come by name.
 - **A topic that refuses the consumer** fails the first subscribe, as on a list, but not one that was deleted since the
   list came, where Java's subscribe fails too. Later, the consumer goes on without it, and tries it again with the next
   list.
+- **A broker tells of them at once,** if they are the persistent ones and it evaluates the pattern: brokers watch no
+  others. Once it has subscribed, the consumer opens a watch (`CommandWatchTopicList`) on the connection to a broker
+  that a lookup finds, as Java's does. The broker then tells it of each topic, or partition, that is created or
+  deleted. The partitions of a new topic come one by one, and each takes its share of the receiver queue as if it were
+  the last, so that together they can hold more than the topic's total. Up to 4.0.8, a broker tells a watch of the
+  brokers' own system topics too, which none lists. The consumer leaves them out, where Java's subscribes on them.
+- **The check every minute goes on** beside the watch, which can miss a topic that comes just as it starts: brokers up
+  to 4.0.14 and 5.0.1 list the topics first, and watch them only then
+  ([apache/pulsar#27525](https://github.com/apache/pulsar/pull/27525) fixes that). The check goes through the watch
+  where the broker takes that (`supports_topic_watcher_reconcile`: 5.0, and 4.0 from 4.0.9 on), and by a list otherwise,
+  also if the broker refuses it or doesn't answer. Each change comes with the hash of the broker's topics: if the
+  consumer's differ a second later, it checks then. Java's doesn't wait, though more changes may be on their way.
+- **A topic is gone** once the broker tells so, or once a list doesn't have it. If only the answer to a check lacks it,
+  the consumer asks for a list first. A 4.0 broker that can't read the topics for a check answers with none, or with
+  those that came meanwhile, and Java's consumer then closes those of all others.
+- **A watch that is lost** opens again, after a backoff of 100 ms at first, and a minute at most, and so does one that
+  doesn't open in time, as on master's Java. Meanwhile, the lists go on. A broker that refuses the first watch for good,
+  as it evaluates no patterns or finds this one too long, isn't asked for another.
 - **Reading compacted** needs the mode of the persistent topics. In the others, Java's subscribe fails if a topic that
   matches isn't persistent.
-
-Still to come is the topic-list watch (`CommandWatchTopicList`), where the broker advertises `supports_topic_watchers`,
-which the connection reads already. As in Java, the broker then tells of the persistent topics as they come and go, and
-the check every minute goes through the watch while it is connected, and by listing otherwise. The V5 API's namespace
-subscription, a later capability, needs the same commands.
 
 ### 6.4 Reader
 
@@ -286,9 +299,9 @@ code is cut that way:
   partition on a partitioned topic, as `PartitionedProducerImpl` does. It and the scalable producer are both a
   `Machine`: what the producer task runs, which also looks up the partition counts a classic producer asks for. The
   Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs, which also looks up the
-  partition counts a classic consumer asks for, or the topics that match its pattern. So is `ClassicConsumer`, which
-  runs one on each of its topics that isn't partitioned, as Java's v4 `ConsumerImpl` does, and one per partition on
-  each that is, as `MultiTopicsConsumerImpl` does.
+  partition counts a classic consumer asks for, or the topics that match its pattern, and keeps a broker's watch on
+  those. So is `ClassicConsumer`, which runs one on each of its topics that isn't partitioned, as Java's v4
+  `ConsumerImpl` does, and one per partition on each that is, as `MultiTopicsConsumerImpl` does.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
   for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
   there, write to it, ask the broker what a consumer asks (its last message id, a seek, an unsubscribe), hand back
@@ -306,8 +319,8 @@ code is cut that way:
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without
-entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes and
-`CommandGetTopicsOfNamespace`. It still needs the topic-list watch.
+entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes,
+`CommandGetTopicsOfNamespace` and the topic-list watch.
 
 ## 8. Brokers
 

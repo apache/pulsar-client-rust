@@ -17,8 +17,9 @@
 
 //! A consumer of the topics that match a pattern, against real brokers: Java's `PatternTopicsConsumerImplTest`,
 //! `PatternMultiTopicsConsumerTest`, `TopicGCTest`, `NonPersistentTopicE2ETest`, `MultiTopicsConsumerTest` and
-//! `SchemaTest`, and Go's `consumer_regex_test.go` and `consumer_multitopic_test.go`. Each test has a namespace of its
-//! own, where its pattern finds no other test's topics.
+//! `SchemaTest`, and Go's `consumer_regex_test.go` and `consumer_multitopic_test.go`; and the broker's watch on those
+//! topics, which Java's `TopicsConsumerImplTest` checks too. Each test has a namespace of its own, where its pattern
+//! finds no other test's topics.
 
 use super::several_topics::{by_topic, namespace};
 use super::*;
@@ -38,12 +39,20 @@ pub(super) const TESTS: &[Test] = &[
     ("a_pattern_keeps_the_partitions_beside_one_that_is_gone", a_pattern_keeps_the_partitions_beside_one_that_is_gone),
     ("a_pattern_takes_two_hundred_topics_at_once", a_pattern_takes_two_hundred_topics_at_once),
     ("a_patterns_acks_go_to_their_messages_topics", a_patterns_acks_go_to_their_messages_topics),
+    ("a_pattern_is_told_of_the_topics_that_come", a_pattern_is_told_of_the_topics_that_come),
+    ("a_pattern_is_told_of_the_partitions_that_come_and_go", a_pattern_is_told_of_the_partitions_that_come_and_go),
 ];
 
 /// A Shared string consumer of [`SUBSCRIPTION`] on the topics that match `pattern`, which it looks for every second.
 fn matching(client: &PulsarClient, pattern: &str) -> ConsumerBuilder<String> {
     let consumer = client.new_consumer(Schema::string()).topics_pattern(pattern).subscription_name(SUBSCRIPTION);
     consumer.subscription_type(Shared).pattern_auto_discovery_period(Duration::from_secs(1))
+}
+
+/// [`matching`], for only the broker's watch to tell the consumer of a topic, as Java's tests have it: it looks for
+/// the topics every 1,000 minutes.
+fn watching(client: &PulsarClient, pattern: &str) -> ConsumerBuilder<String> {
+    matching(client, pattern).pattern_auto_discovery_period(Duration::from_secs(60_000))
 }
 
 /// What the broker's admin API answers to `method` for `topic`, or a namespace's topics, at `what`, with `body`. With
@@ -67,17 +76,52 @@ async fn topics_of(consumer: &Consumer<String>) -> BTreeSet<String> {
 
 /// Waits for `consumer` to be on `topics`, and on no other, for up to 30 seconds.
 async fn wait_for_topics(consumer: &Consumer<String>, topics: &[String]) {
+    is_on(consumer, topics, Duration::from_secs(30)).await.unwrap();
+}
+
+/// Whether `consumer` comes to be on `topics`, and on no other, within `limit`, or what it is on.
+async fn is_on(consumer: &Consumer<String>, topics: &[String], limit: Duration) -> Result<(), String> {
     let expected: BTreeSet<&str> = topics.iter().map(String::as_str).collect();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + limit;
     loop {
         // It has no last message id of a topic that is going.
         let last = consumer.last_message_ids().await;
         match &last {
-            Ok(last) if last.iter().map(|id| id.topic().unwrap()).collect::<BTreeSet<_>>() == expected => return,
-            other => assert!(Instant::now() < deadline, "not on {expected:?} after 30 seconds: {other:?}"),
+            Ok(last) if last.iter().map(|id| id.topic().unwrap()).collect::<BTreeSet<_>>() == expected => return Ok(()),
+            other if Instant::now() > deadline => {
+                return Err(format!("not on {expected:?} after {limit:?}: {other:?}"));
+            }
+            _ => std::thread::sleep(Duration::from_millis(100)),
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Creates `topic`, of `count` partitions, or not partitioned for 0, for the broker to tell `consumer` of it. Neither
+/// 4.0.14 nor 5.0.1 has apache/pulsar#27525, without which a broker can miss a topic that comes just as the watch
+/// starts: it tells of it once it is created again. From then on, it misses none.
+async fn create_and_tell(env: &Env, consumer: &Consumer<String>, topic: &str, count: u32) {
+    let (what, body) = if count == 0 { ("", "{}".into()) } else { ("/partitions", count.to_string()) };
+    let topics: Vec<String> = topics_of(consumer).await.into_iter().chain(partitions(topic, count)).collect();
+    for last in [false, true] {
+        request(env, "PUT", topic, what, &body);
+        match is_on(consumer, &topics, Duration::from_secs(10)).await {
+            Ok(()) => return,
+            Err(error) if last => panic!("{error}"),
+            Err(_) => request(env, "DELETE", topic, &format!("{what}?force=true"), ""),
+        };
+    }
+}
+
+/// What Java's `PatternMultiTopicsConsumerTest` checks of `consumer`, on the pattern `topic.*` of `namespace` from the
+/// earliest message on: of ten topics that producers create, it gets the ten messages of each, in their order.
+async fn check_ten_topics(client: &PulsarClient, consumer: &Consumer<String>, namespace: &str) {
+    let mut sent = BTreeMap::new();
+    for i in 0..10 {
+        let (topic, values) = (format!("persistent://{namespace}/topic-{i}"), numbered(10 * i..10 * (i + 1)));
+        send_each(&producer(client, &topic).await, &values).await;
+        sent.insert(topic, values);
+    }
+    assert_eq!(by_topic(&receive_messages(consumer, 100).await), sent);
 }
 
 /// Java `PatternTopicsConsumerImplTest` `testBinaryProtoToGetTopicsOfNamespacePersistent`,
@@ -157,14 +201,7 @@ fn a_pattern_finds_the_topics_that_come_later(env: &Env) {
         let unkept = unkept.subscribe().await.unwrap();
         assert!(topics_of(&consumer).await.is_empty());
 
-        let mut sent = BTreeMap::new();
-        for (i, topic) in (0..10).map(|i| (i, topic(&format!("topic-{i}")))) {
-            let values = numbered(10 * i..10 * (i + 1));
-            send_each(&producer(&client, &topic).await, &values).await;
-            sent.insert(topic, values);
-        }
-        assert_eq!(by_topic(&receive_messages(&consumer, 100).await), sent);
-
+        check_ten_topics(&client, &consumer, &namespace).await;
         let grown = topic("topic-10");
         for (method, count) in [("PUT", 2), ("POST", 3)] {
             request(env, method, &grown, "/partitions", &count.to_string());
@@ -365,6 +402,68 @@ fn a_patterns_acks_go_to_their_messages_topics(env: &Env) {
             assert!(subscriptions.as_object().is_some_and(|subscriptions| subscriptions.is_empty()), "{subscriptions}");
         }
         assert_eq!(next.unsubscribe().await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `PatternTopicsConsumerImplTest` `testStartEmptyPatternConsumer` and `testSubscribePatterWithOutTopicDomain`,
+/// two that are only in its releases, `testAutoSubscribePatterConsumerFromBrokerWatcher` and
+/// `testPreciseRegexpSubscribe`, and `PatternMultiTopicsConsumerTest.testNotifications`: beside the topics that matched
+/// at first, a consumer on a pattern is on those created since, partitioned or not, long before it looks for topics
+/// again, as the broker tells it of each. It gets their messages from the earliest on.
+fn a_pattern_is_told_of_the_topics_that_come(env: &Env) {
+    let namespace = namespace(env, "told");
+    let topic = |name: &str| format!("persistent://{namespace}/{name}");
+    let [two, three, four] = ["topic-two", "topic-three", "topic-four"].map(topic);
+    request(env, "PUT", &two, "/partitions", "2");
+    request(env, "PUT", &three, "/partitions", "3");
+    block_on(async {
+        let client = client().await;
+        let consumer = watching(&client, &format!("{namespace}/topic.*")).subscription_initial_position(Earliest);
+        let consumer = consumer.subscribe().await.unwrap();
+        assert_eq!(
+            topics_of(&consumer).await,
+            [partitions(&two, 2), partitions(&three, 3)].concat().into_iter().collect()
+        );
+        create_and_tell(env, &consumer, &four, 4).await;
+        check_ten_topics(&client, &consumer, &namespace).await;
+        for (name, count) in [("one", 1), ("none", 0)] {
+            let precise = watching(&client, &format!("{}$", topic(name))).subscribe().await.unwrap();
+            create_and_tell(env, &precise, &topic(name), count).await;
+        }
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `TopicsConsumerImplTest.testPartitionsUpdatesForMultipleTopics`, and `TopicGCTest` `testPhasePartDeletion` and
+/// `testExpandPartitions`: a consumer on a pattern is on the partitions added to each topic, and leaves those that are
+/// deleted by themselves, down to a topic's last. It is on them again once another consumer's subscribe has the broker
+/// create them, as the topic still counts them. The broker tells it of each.
+fn a_pattern_is_told_of_the_partitions_that_come_and_go(env: &Env) {
+    let namespace = namespace(env, "come-and-go");
+    let [one, two] = ["topic-1", "topic-2"].map(|name| format!("persistent://{namespace}/{name}"));
+    block_on(async {
+        let client = client().await;
+        let consumer = watching(&client, &format!("persistent://{namespace}/topic.*")).subscription_type(Failover);
+        let consumer = consumer.subscribe().await.unwrap();
+        create_and_tell(env, &consumer, &one, 2).await;
+        request(env, "POST", &one, "/partitions", "5");
+        wait_for_topics(&consumer, &partitions(&one, 5)).await;
+        request(env, "PUT", &two, "/partitions", "3");
+        wait_for_topics(&consumer, &[partitions(&one, 5), partitions(&two, 3)].concat()).await;
+        request(env, "POST", &two, "/partitions", "5");
+        let all = [partitions(&one, 5), partitions(&two, 5)].concat();
+        wait_for_topics(&consumer, &all).await;
+
+        for gone in 0..5 {
+            request(env, "DELETE", &all[gone], "?force=true", "");
+            wait_for_topics(&consumer, &all[gone + 1..]).await;
+        }
+        let other = super::consumer(&client, &one).subscription_name("other").subscribe().await.unwrap();
+        wait_for_topics(&consumer, &all).await;
+        other.close().await.unwrap();
+        request(env, "POST", &one, "/partitions", "6");
+        wait_for_topics(&consumer, &[partitions(&one, 6), partitions(&two, 5)].concat()).await;
         client.close().await.unwrap();
     });
 }

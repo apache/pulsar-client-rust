@@ -25,7 +25,7 @@ use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning, Pa
 use apache_pulsar_protocol::consumer::{
     ConsumerOptions, LastMessageIdsError, NotOwned, SeekError, SeekTo, UnsubscribeError,
 };
-use apache_pulsar_protocol::consumer_machine::{Action, Answer, Ask, Machine};
+use apache_pulsar_protocol::consumer_machine::{Action, Answer, Ask, Machine, WatchEvent};
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
@@ -1320,10 +1320,11 @@ fn a_consumer_whose_only_topic_is_left_without_partitions_closes() {
 
 const REFUNDS: &str = "persistent://acme/sales/refunds";
 
-/// What asks for the topics of `acme/sales` whose names start with an o or an r, with the hash of those had.
+/// What asks for the topics of `acme/sales` whose names start with an o or an r, with the hash of those had: of all
+/// topics, which no broker watches.
 fn listing(hash: Option<String>) -> ListTopics {
     let (namespace, pattern) = ("acme/sales".into(), "acme/sales/[or].*".into());
-    ListTopics { namespace, mode: Mode::PERSISTENT, pattern, hash, properties: Vec::new() }
+    ListTopics { namespace, mode: Mode::ALL, pattern, hash, properties: Vec::new() }
 }
 
 /// The `topics` that a broker found to match.
@@ -1345,8 +1346,12 @@ impl Parts {
     /// On the topics that match the pattern of [`listing`], `topics` at first, which it asks for every minute. The
     /// partitions of a topic hold 50 messages in all, at most.
     fn matching(options: ConsumerOptions, topics: &[&str]) -> Self {
+        Self::on_pattern(options, listing(None), topics)
+    }
+
+    fn on_pattern(options: ConsumerOptions, listing: ListTopics, topics: &[&str]) -> Self {
         let matches = |topic: &str| ["orders", "re"].iter().any(|name| topic.contains(&format!("acme/sales/{name}")));
-        let pattern = Pattern { listing: listing(None), matches: Box::new(matches), period: MINUTE };
+        let pattern = Pattern { listing, matches: Box::new(matches), period: MINUTE };
         let now = Instant::now();
         Self { consumer: ClassicConsumer::with_pattern(options, pattern, listed(topics), 50, now), now }
     }
@@ -1367,8 +1372,8 @@ impl Parts {
 
 /// Java `PatternTopicsConsumerImplTest.testBinaryProtoToGetTopicsOfNamespacePersistent`, the consumer's part: it
 /// subscribes on the topics listed, a partitioned one as its partitions, by name and by index, and asks for messages
-/// once it has subscribed on them all. Each partition holds its share over those listed, then and later. No subscribe
-/// creates a topic. An id must name its topic, though there may be one.
+/// once it has subscribed on them all. Each partition holds its share, as if the last one listed were the topic's last.
+/// No subscribe creates a topic. An id must name its topic, though there may be one.
 #[test]
 fn subscribes_on_the_topics_that_match() {
     let options = ConsumerOptions { sub_type: SubType::Failover, receiver_queue_size: 30, ..options() };
@@ -1385,14 +1390,14 @@ fn subscribes_on_the_topics_that_match() {
     t.consumer.on_subscribed(1, 1, 7);
     let actions = t.actions();
     assert_eq!(actions[0], Action::Subscribed(Ok(())));
-    assert_eq!(flows(&actions), [(0, 25), (1, 25), (2, 30)]);
+    assert_eq!(flows(&actions), [(0, 4), (1, 4), (2, 30)]);
     let others = [partition(0), partition(1), partition(3)];
     t.list(&[&two, &ten, RETURNS], &[&others[0], &others[1], &two, &others[2], &ten, RETURNS]);
     assert_eq!(t.actions(), [connect(3, &others[0]), connect(4, &others[1]), connect(5, &others[2])]);
     for segment in 3..6 {
         t.consumer.on_subscribed(segment, 1, 7);
     }
-    assert_eq!(flows(&t.actions()), [(3, 10), (4, 10), (5, 10)]);
+    assert_eq!(flows(&t.actions()), [(3, 4), (4, 4), (5, 4)]);
     t.list(&[&others[0], &others[1], &two, &others[2], &ten, RETURNS], &[RETURNS]);
     for segment in [0, 1, 3, 4, 5] {
         t.consumer.on_closed(segment, 1, t.now);
@@ -1722,4 +1727,393 @@ fn an_unsubscribe_ends_though_a_topic_goes_meanwhile() {
     let lost = RegisterError::Unavailable("connection closed".into());
     t.consumer.on_answer(0, 1, Answer::Unsubscribed(Err(lost.clone())), t.now);
     assert_eq!(t.actions(), [Action::Unsubscribed(Err(UnsubscribeError::Failed(lost)))]);
+}
+
+// The watch on the topics that match a pattern.
+
+/// What asks for the persistent topics, which a broker can watch, having `had`.
+fn watched(had: &[&str]) -> ListTopics {
+    ListTopics { mode: Mode::PERSISTENT, ..listing(Some(topics_hash(had.iter().copied()))) }
+}
+
+/// The broker's answer to a watch, `topics`, when it has `now`: none if the consumer asked with the hash of these.
+fn answer(topics: &[&str], now: &[&str], rechecks: bool) -> WatchEvent {
+    let topics = topics.iter().map(|topic| topic.to_string()).collect();
+    WatchEvent::Listed { topics, hash: topics_hash(now.iter().copied()), rechecks }
+}
+
+/// An update from the watch, after which the broker has `now`.
+fn update(added: &[&str], removed: &[&str], now: &[&str]) -> WatchEvent {
+    let [added, removed] = [added, removed].map(|topics| topics.iter().map(|topic| topic.to_string()).collect());
+    WatchEvent::Changed { added, removed, hash: topics_hash(now.iter().copied()) }
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+impl Parts {
+    /// As [`Parts::matching`], of persistent topics: it subscribed on `topics`, and asked for a watch on them.
+    fn watching(topics: &[&str]) -> Self {
+        let mut t = Self::on_pattern(options(), ListTopics { hash: None, ..watched(&[]) }, topics);
+        for (segment, topic) in (0..).zip(topics) {
+            assert_eq!(t.consumer.poll_action(), Some(connect(segment, topic)));
+        }
+        for segment in 0..topics.len() as u64 {
+            t.consumer.on_subscribed(segment, 1, 7);
+        }
+        let actions = t.actions();
+        assert_eq!(actions[..2], [Action::Subscribed(Ok(())), Action::WatchTopics(watched(topics))]);
+        assert_eq!(flows(&actions).len(), topics.len());
+        t
+    }
+
+    /// As [`Parts::watching`], with the watch open.
+    fn watched(topics: &[&str]) -> Self {
+        let mut t = Self::watching(topics);
+        t.opens_unchanged(topics);
+        assert_eq!(t.actions(), []);
+        t
+    }
+
+    /// The broker opened the watch, or checked the topics through it: it has `topics`.
+    fn opens(&mut self, topics: &[&str]) {
+        self.told(answer(topics, topics, true));
+    }
+
+    /// As [`Parts::opens`], if it has those that the consumer asked with, `had`.
+    fn opens_unchanged(&mut self, had: &[&str]) {
+        self.told(answer(&[], had, true));
+    }
+
+    fn told(&mut self, event: WatchEvent) {
+        self.consumer.on_watch(event, self.now);
+    }
+
+    /// A minute later, it asks for the topics through the watch, having `had`.
+    fn checks_through_the_watch(&mut self, had: &[&str]) {
+        self.advance(MINUTE);
+        assert_eq!(self.actions(), [Action::WatchTopics(watched(had))]);
+    }
+}
+
+/// Java `PatternMultiTopicsConsumerImplTest.testPatternSubscribeAndHashHandlingWithChanges`,
+/// `TopicListWatcherTest.testWatcherCallsListenerOnUpdate` and
+/// `PatternConsumerUpdateQueueTest.testTopicsChangedEvents`, the consumer's part: once subscribed, it asks for a watch,
+/// with the hash of its topics. It subscribes on the topics that an update adds, and closes the consumers of those that
+/// it removes. An update that leaves it with the broker's topics brings no check, and the next one carries their hash.
+#[test]
+fn takes_the_topics_that_the_watch_tells_of() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.told(update(&[RETURNS], &[], &[TOPIC, RETURNS]));
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.consumer.on_subscribed(1, 1, 7);
+    assert_eq!(flows(&t.actions()), [(1, 4)]);
+    // Again, it changes nothing.
+    t.told(update(&[RETURNS], &[INVOICES], &[TOPIC, RETURNS]));
+    assert_eq!(t.actions(), []);
+    let (one, two) = (partition(0), partition(1));
+    t.told(update(&[&two, &one], &[TOPIC], &[&one, &two, RETURNS]));
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 0, generation: 1 }, connect(2, &one), connect(3, &two)]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), []);
+    t.checks_through_the_watch(&[&one, &two, RETURNS]);
+    t.opens_unchanged(&[&one, &two, RETURNS]);
+    assert_eq!(t.actions(), []);
+}
+
+/// Java `PatternMultiTopicsConsumerImplTest.testPatternSubscribeAndReconcileLoop` and
+/// `PatternTopicsConsumerImplTest.testPeriodicReconciliationWithActiveWatcher`, the consumer's part: every period, it
+/// asks for the topics through the watch, and once at a time. So it finds one that no update told of.
+#[test]
+fn checks_its_topics_through_the_watch_every_period() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.checks_through_the_watch(&[TOPIC]);
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), []);
+    t.opens(&[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.checks_through_the_watch(&[TOPIC, RETURNS]);
+    t.opens_unchanged(&[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), []);
+    t.checks_through_the_watch(&[TOPIC, RETURNS]);
+}
+
+/// No Java or Go test: if a 4.0 broker can't read the topics for a check, it answers with none, or with those that came
+/// meanwhile, and Java's client closes the consumers of all others. So a list from any broker tells which are gone.
+#[test]
+fn a_list_tells_which_of_its_topics_are_gone() {
+    let mut t = Parts::watched(&[TOPIC, RETURNS]);
+    t.checks_through_the_watch(&[TOPIC, RETURNS]);
+    t.opens(&[REFUNDS]);
+    assert_eq!(t.actions(), [connect(2, REFUNDS), Action::ListTopics(watched(&[TOPIC, REFUNDS, RETURNS]))]);
+    t.consumer.on_topics(Some(listed(&[TOPIC, REFUNDS])), t.now);
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 1, generation: 1 }]);
+    t.checks_through_the_watch(&[TOPIC, REFUNDS]);
+    t.opens(&[]);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC, REFUNDS]))]);
+    // Without a list, the next check tells.
+    t.consumer.on_topics(None, t.now);
+    assert_eq!(t.actions(), []);
+    t.checks_through_the_watch(&[TOPIC, REFUNDS]);
+}
+
+/// No Java or Go test: a topic deleted while the broker is asked, and created again before it answers, is one that it
+/// had all along. The consumer doesn't have it any more, and a list finds it.
+#[test]
+fn an_answer_is_compared_with_the_topics_that_the_consumer_has_by_then() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.checks_through_the_watch(&[TOPIC]);
+    t.consumer.on_disconnected(0, 1, t.now);
+    t.advance(Duration::from_millis(200));
+    t.actions();
+    t.consumer.on_subscribe_failed(0, 2, gone(), t.now);
+    t.opens_unchanged(&[TOPIC]);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[]))]);
+    t.consumer.on_topics(Some(listed(&[TOPIC])), t.now);
+    assert_eq!(t.actions(), [connect(1, TOPIC)]);
+}
+
+/// No Java or Go test: up to 4.0.8, a broker tells a watch of the topics that the brokers keep for themselves too, and
+/// Java's client subscribes on them. No list has them.
+#[test]
+fn takes_none_of_the_brokers_own_topics() {
+    const EVENTS: &str = "persistent://acme/sales/__change_events";
+    let mut t = Parts::watching(&[TOPIC]);
+    let now = [EVENTS, TOPIC, RETURNS];
+    t.told(answer(&now, &now, false));
+    assert_eq!(t.actions(), [connect(1, RETURNS), Action::ListTopics(watched(&[TOPIC, RETURNS]))]);
+    t.consumer.on_topics(Some(TopicList { changed: false, ..listed(&[]) }), t.now);
+    t.told(update(&[&format!("{EVENTS}-partition-0")], &[], &now));
+    assert_eq!(t.actions(), []);
+}
+
+/// Java `TopicListWatcherTest.testWatcherTriggersReconciliationOnHashMismatch` and
+/// `PatternConsumerUpdateQueueTest.testCompositeTasks`, the consumer's part: a second after an update, whatever came
+/// since, it checks its topics if they aren't the broker's, unless a check since then told what they are.
+#[test]
+fn checks_its_topics_after_an_update_if_they_are_not_the_brokers() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.told(update(&[RETURNS], &[], &[TOPIC, REFUNDS, RETURNS]));
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.consumer.on_subscribed(1, 1, 7);
+    t.actions();
+    t.advance(SECOND / 2);
+    t.told(update(&[], &[], &[TOPIC, REFUNDS, RETURNS]));
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], Some(t.now + SECOND / 2)));
+    t.advance(SECOND / 2);
+    assert_eq!(t.actions(), [Action::WatchTopics(watched(&[TOPIC, RETURNS]))]);
+    // One that comes before the answer waits for it, and counts for nothing then: another topic came since.
+    t.told(update(&[], &[RETURNS], &[TOPIC, REFUNDS]));
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 1, generation: 1 }]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), []);
+    t.opens(&[INVOICES, TOPIC, REFUNDS]);
+    assert_eq!(t.actions(), [connect(2, INVOICES), connect(3, REFUNDS)]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), []);
+}
+
+/// Master's Java `PatternConsumerUpdateQueueTest.testFailedAddWithQueuedRecheck`, the consumer's part: a topic that an
+/// update adds and that refuses the consumer brings one check, which tries it again, and the updates go on. Without
+/// others, the next check is a period later.
+#[test]
+fn a_topic_that_refuses_the_consumer_after_an_update_brings_one_check() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.told(update(&[RETURNS], &[], &[TOPIC, RETURNS]));
+    t.actions();
+    let (no, told) = refused(RETURNS, ServerError::AuthorizationError);
+    t.consumer.on_subscribe_failed(1, 1, no.clone(), t.now);
+    assert_eq!(t.actions(), [Action::Refused(told.clone())]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), [Action::WatchTopics(watched(&[TOPIC]))]);
+    t.opens(&[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(2, RETURNS)]);
+    t.consumer.on_subscribe_failed(2, 1, no, t.now);
+    assert_eq!(t.actions(), [Action::Refused(told)]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), []);
+    t.told(update(&[REFUNDS], &[], &[TOPIC, REFUNDS, RETURNS]));
+    assert_eq!(t.actions(), [connect(3, REFUNDS)]);
+}
+
+/// Master's Java `PatternMultiTopicsConsumerImplTest.testLookupDiscoveryWhileInitialWatcherIsPending`: until the watch
+/// is open, any broker lists the topics every period. Once it is, a list that is still to come counts for nothing: the
+/// watch's answer is as new, and tells of what changed since.
+#[test]
+fn lists_the_topics_until_the_watch_is_open() {
+    let mut t = Parts::watching(&[TOPIC]);
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC]))]);
+    t.consumer.on_topics(Some(listed(&[TOPIC, RETURNS])), t.now);
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC, RETURNS]))]);
+    t.opens(&[TOPIC, REFUNDS, RETURNS]);
+    assert_eq!(t.actions(), [connect(2, REFUNDS)]);
+    t.consumer.on_topics(Some(listed(&[TOPIC])), t.now);
+    assert_eq!(t.actions(), []);
+    t.checks_through_the_watch(&[TOPIC, REFUNDS, RETURNS]);
+}
+
+/// Master's Java `TopicListWatcherTest`, `testRetriableInitialWatchTimeoutRecoversAfterOperationDeadline` and
+/// `testRetriableInitialWatchFailureSkipsCloseOnInactiveConnection`, the consumer's part: a watch that can't open, or
+/// is lost, opens again 100 ms later, then after twice as long each time, give or take 5%, with the hash of the topics
+/// then. One that opened starts over.
+#[test]
+fn a_watch_that_is_lost_opens_again() {
+    let mut t = Parts::watching(&[TOPIC]);
+    let busy = || WatchEvent::Refused(ServerError::TooManyRequests);
+    let reopens = |t: &mut Parts, millis: u64| {
+        t.advance(Duration::from_millis(millis * 94 / 100));
+        assert_eq!(t.actions(), []);
+        t.advance(Duration::from_millis(millis * 12 / 100));
+        assert_eq!(t.actions(), [Action::WatchTopics(watched(&[TOPIC]))]);
+    };
+    t.told(WatchEvent::Lost);
+    reopens(&mut t, 100);
+    t.told(busy());
+    reopens(&mut t, 200);
+    t.opens_unchanged(&[TOPIC]);
+    t.told(WatchEvent::Lost);
+    reopens(&mut t, 100);
+    // What the last one told of goes with it.
+    t.opens_unchanged(&[TOPIC]);
+    t.told(update(&[], &[], &[TOPIC, RETURNS]));
+    t.told(WatchEvent::Lost);
+    reopens(&mut t, 100);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), []);
+}
+
+/// Master's Java `TopicListWatcherTest.testNonRetriableInitialWatchFailureDoesNotRetry`: a broker that doesn't evaluate
+/// patterns, or doesn't let the client list the topics, refuses the watch for good, and any broker lists the topics
+/// every period. Java `ClientCnxTest.testNoWatchersWhenNoServerSupport`: so does one that has no such watches. Once
+/// open, a watch opens again all the same.
+#[test]
+fn a_watch_refused_for_good_leaves_the_lists() {
+    for error in [ServerError::NotAllowedError, ServerError::AuthorizationError] {
+        let mut t = Parts::watching(&[TOPIC]);
+        t.told(WatchEvent::Refused(error));
+        assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], Some(t.now + MINUTE)));
+        t.advance(MINUTE);
+        assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC]))]);
+        t.consumer.on_topics(Some(listed(&[TOPIC, RETURNS])), t.now);
+        assert_eq!(t.actions(), [connect(1, RETURNS)]);
+        let mut t = Parts::watched(&[TOPIC]);
+        t.told(WatchEvent::Lost);
+        t.advance(SECOND);
+        assert_eq!(t.actions(), [Action::WatchTopics(watched(&[TOPIC]))]);
+        t.told(WatchEvent::Refused(error));
+        t.advance(SECOND);
+        assert_eq!(t.actions(), [Action::WatchTopics(watched(&[TOPIC]))]);
+    }
+}
+
+/// Master's Java `TopicListWatcherTest.testKnownReconcileErrorDoesNotMarkSharedConnectionUncertain`, the consumer's
+/// part: a check that the broker refuses, or doesn't answer, is made by listing. The watch stays open after a refusal;
+/// without an answer, it opens again. A broker older than 4.0.9 takes no check: the lists go on, and no update brings
+/// one.
+#[test]
+fn lists_the_topics_if_the_watch_can_not_be_asked() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.checks_through_the_watch(&[TOPIC]);
+    t.told(WatchEvent::Refused(ServerError::TooManyRequests));
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC]))]);
+    t.consumer.on_topics(None, t.now);
+    t.told(update(&[RETURNS], &[], &[TOPIC, RETURNS]));
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.checks_through_the_watch(&[TOPIC, RETURNS]);
+    t.told(WatchEvent::Lost);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC, RETURNS]))]);
+    t.advance(Duration::from_millis(106));
+    assert_eq!(t.actions(), [Action::WatchTopics(watched(&[TOPIC, RETURNS]))]);
+    t.consumer.on_topics(Some(listed(&[RETURNS])), t.now);
+    assert_eq!(t.actions(), [Action::CloseConsumer { segment: 0, generation: 1 }]);
+    t.told(answer(&[RETURNS], &[RETURNS], false));
+    t.told(update(&[REFUNDS], &[], &[TOPIC, REFUNDS, RETURNS]));
+    assert_eq!(t.actions(), [connect(2, REFUNDS)]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), []);
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[REFUNDS, RETURNS]))]);
+}
+
+/// No Java or Go test: a list from any broker may be older than what the watch told since it was asked for, and counts
+/// for nothing then. If the update wasn't all that changed, the consumer asks for another a second later, though the
+/// broker takes no check.
+#[test]
+fn a_list_asked_for_before_an_update_counts_for_nothing() {
+    let mut t = Parts::watched(&[TOPIC]);
+    t.checks_through_the_watch(&[TOPIC]);
+    t.told(WatchEvent::Refused(ServerError::MetadataError));
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC]))]);
+    t.told(update(&[RETURNS], &[], &[TOPIC, RETURNS]));
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.consumer.on_subscribed(1, 1, 7);
+    assert_eq!(flows(&t.actions()), [(1, 4)]);
+    t.consumer.on_topics(Some(listed(&[TOPIC])), t.now);
+    assert_eq!(t.actions(), []);
+    let mut t = Parts::watching(&[TOPIC]);
+    t.told(answer(&[], &[TOPIC], false));
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC]))]);
+    t.told(update(&[RETURNS], &[], &[TOPIC, REFUNDS, RETURNS]));
+    t.consumer.on_topics(Some(listed(&[TOPIC, REFUNDS])), t.now);
+    assert_eq!(t.actions(), [connect(1, RETURNS)]);
+    t.advance(SECOND);
+    assert_eq!(t.actions(), [Action::ListTopics(watched(&[TOPIC, RETURNS]))]);
+}
+
+/// No Java or Go test: the watch opens with the hash of the topics that took the consumer, so that the broker tells of
+/// one that is back since.
+#[test]
+fn a_topic_gone_since_the_list_is_not_in_the_watchs_hash() {
+    let mut t = Parts::on_pattern(options(), ListTopics { hash: None, ..watched(&[]) }, &[TOPIC, RETURNS]);
+    t.actions();
+    t.consumer.on_subscribed(1, 1, 7);
+    t.consumer.on_subscribe_failed(0, 1, gone(), t.now);
+    let actions = t.actions();
+    assert_eq!(actions[..2], [Action::Subscribed(Ok(())), Action::WatchTopics(watched(&[RETURNS]))]);
+    t.opens(&[TOPIC, RETURNS]);
+    assert_eq!(t.actions(), [connect(2, TOPIC)]);
+}
+
+/// No Java or Go test: the topics that the watch tells of during an unsubscribe, even as it opens, aren't the
+/// consumer's, nor does it check them. If the broker refuses the unsubscribe, it checks them within a second.
+#[test]
+fn the_topics_that_come_during_an_unsubscribe_are_found_if_it_fails() {
+    let after = |mut t: Parts, told: WatchEvent| {
+        t.consumer.unsubscribe().unwrap();
+        t.actions();
+        t.told(told);
+        t.advance(SECOND);
+        assert_eq!(t.actions(), []);
+        let (no, _) = refused(TOPIC, ServerError::MetadataError);
+        t.consumer.on_answer(0, 1, Answer::Unsubscribed(Err(no.clone())), t.now);
+        assert_eq!(t.actions(), [Action::Unsubscribed(Err(UnsubscribeError::Failed(no)))]);
+        t.advance(SECOND);
+        t.actions()
+    };
+    let now = [TOPIC, RETURNS];
+    let came = || update(&[RETURNS], &[], &now);
+    assert_eq!(after(Parts::watched(&[TOPIC]), came()), [Action::WatchTopics(watched(&[TOPIC]))]);
+    let opens = answer(&now, &now, true);
+    assert_eq!(after(Parts::watching(&[TOPIC]), opens), [Action::WatchTopics(watched(&[TOPIC]))]);
+    // A broker that takes no check.
+    let mut t = Parts::watching(&[TOPIC]);
+    t.told(answer(&[], &[TOPIC], false));
+    assert_eq!(after(t, came()), [Action::ListTopics(watched(&[TOPIC]))]);
+}
+
+/// Master's Java `TopicListWatcherTest.testCloseStopsScheduledInitialWatchRetry`: once closed, it opens no watch, and
+/// takes nothing that one tells.
+#[test]
+fn a_closed_consumer_opens_no_watch() {
+    let mut t = Parts::watching(&[]);
+    t.told(WatchEvent::Lost);
+    t.consumer.close();
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![Action::Closed], None));
+    t.advance(SECOND);
+    t.opens(&[TOPIC]);
+    t.told(update(&[TOPIC], &[], &[TOPIC]));
+    assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], None));
 }

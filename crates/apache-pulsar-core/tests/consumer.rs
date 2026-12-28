@@ -20,7 +20,7 @@
 //! The classic consumer's decisions are tested deterministically in the protocol crate, and the task's runs of the V5
 //! consumers in `apache-pulsar`'s tests; these tests check what the task does for the classic consumer: its receives,
 //! as Java's v4 consumer answers them, its seeks and unsubscribes, the news of Failover's active consumer, the links'
-//! subscribe, as Go's tests check its own, and the lists of the topics that match a pattern.
+//! subscribe, as Go's tests check its own, the lists of the topics that match a pattern, and the watch on them.
 
 use std::cell::RefCell;
 use std::pin::Pin;
@@ -43,9 +43,10 @@ use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
-use apache_pulsar_protocol::proto::{MessageMetadata, ServerError};
-use apache_pulsar_protocol::topic_list::ListTopics;
-use apache_pulsar_testkit::scalable::World;
+use apache_pulsar_protocol::proto::{BaseCommand, MessageMetadata, ServerError};
+use apache_pulsar_protocol::topic_list::{ListTopics, topics_hash};
+use apache_pulsar_testkit::LookupAnswer;
+use apache_pulsar_testkit::scalable::{ConnId, World};
 use apache_pulsar_testkit::server::WorldServer;
 use bytes::Bytes;
 
@@ -619,6 +620,19 @@ fn listing() -> ListTopics {
     }
 }
 
+const OFTEN: Duration = Duration::from_millis(20);
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A consumer on the topics of [`listing`], which it asks for every `period`.
+async fn on_pattern(client: &LocalClient, period: Duration) -> Handle<ClassicConsumer> {
+    let options = ConsumerOptions { initial_position: InitialPosition::Earliest, ..options(SubType::Shared) };
+    let pattern = Pattern { listing: listing(), matches: Box::new(|_| true), period };
+    let topics = client.topics(&pattern.listing).await.unwrap();
+    let consumer = ClassicConsumer::with_pattern(options, pattern, topics, 50_000, Instant::now());
+    let updates = Box::pin(futures_util::stream::pending());
+    Handle::start(client, consumer, updates, None, None, false).await.unwrap()
+}
+
 /// Java `BinaryProtoLookupServiceTest.testGetTopicsRetriesAfterConnectionClosedMidRequest`: a list of topics is asked
 /// for again when its connection closes before the answer.
 #[test]
@@ -686,12 +700,7 @@ fn a_consumer_on_a_pattern_asks_for_its_topics_every_period() {
     run(async {
         let server = WorldServer::start(world()).await;
         let client = client(&server, Duration::from_secs(5));
-        let options = ConsumerOptions { initial_position: InitialPosition::Earliest, ..options(SubType::Shared) };
-        let pattern = Pattern { listing: listing(), matches: Box::new(|_| true), period: Duration::from_millis(20) };
-        let topics = client.topics(&pattern.listing).await.unwrap();
-        let consumer = ClassicConsumer::with_pattern(options, pattern, topics, 50_000, Instant::now());
-        let updates = Box::pin(futures_util::stream::pending());
-        let consumer = Handle::start(&client, consumer, updates, None, None, false).await.unwrap();
+        let consumer = on_pattern(&client, OFTEN).await;
         server.with(|w| {
             w.fail_topic_lists.push_back(ServerError::MetadataError);
             w.fail_subscribes_to.insert(OTHER.into(), [ServerError::AuthorizationError].into());
@@ -707,5 +716,295 @@ fn a_consumer_on_a_pattern_asks_for_its_topics_every_period() {
         let asked = server.received(Type::GET_TOPICS_OF_NAMESPACE);
         wait_until("it asks again", || server.received(Type::GET_TOPICS_OF_NAMESPACE) > asked).await;
         compio::time::timeout(Duration::from_secs(1), consumer.close()).await.expect("the close waits").unwrap();
+    });
+}
+
+// The watch on the topics that match a pattern.
+
+/// The world of [`world`], whose broker watches topics.
+fn watching() -> World {
+    let mut world = world();
+    world.topic_matcher = Some(|pattern, topic| pattern == "acme/sales/.*" && topic.contains("acme/sales/"));
+    world
+}
+
+/// The watches that the commands of `kind` the client sent name, in order: the connection of each, and its id there.
+fn watches(server: &WorldServer, kind: Type) -> Vec<(ConnId, u64)> {
+    let id = |command: &BaseCommand| match kind {
+        Type::WATCH_TOPIC_LIST => command.watchTopicList.watcher_id,
+        _ => command.watchTopicListClose.watcher_id,
+    };
+    server.with(|w| {
+        let sent = w.log.iter().filter(|(_, command)| command.r#type == kind);
+        let mut watches: Vec<_> = sent.map(|(conn, command)| (*conn, id(command))).collect();
+        watches.dedup();
+        watches
+    })
+}
+
+/// The watches that the client asked for, and those that it closed.
+fn opened_and_closed(server: &WorldServer) -> [Vec<(ConnId, u64)>; 2] {
+    [Type::WATCH_TOPIC_LIST, Type::WATCH_TOPIC_LIST_CLOSE].map(|kind| watches(server, kind))
+}
+
+async fn wait_for_watches(server: &WorldServer, count: usize) {
+    wait_until(&format!("{count} watches are open"), || server.with(|w| w.topic_watches()) == count).await;
+}
+
+/// Java `TopicListWatcherTest`, `testWatcherGrabsConnection`, `testWatcherCreatesBrokerSideObjectWhenConnected` and
+/// `testWatcherCallsListenerOnUpdate`, and `ClientCnxTest`, `testCreateWatcher` and `testUpdateWatcher`: once
+/// subscribed, a consumer has a broker that a lookup finds watch its topics, with the hash of those it has. What the
+/// broker tells of each watch goes to its consumer, whose close closes it.
+#[test]
+fn a_broker_watches_the_topics_of_a_consumer_on_a_pattern() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let one = on_pattern(&client, MINUTE).await;
+        wait_for_watches(&server, 1).await;
+        server.with(|w| {
+            let lookups = w.received(Type::LOOKUP).into_iter().map(|command| &*command.lookupTopic.topic);
+            assert!(lookups.eq([TOPIC, "persistent://acme/sales/.*"]));
+            let watch = &w.received(Type::WATCH_TOPIC_LIST)[0].watchTopicList;
+            assert_eq!((&*watch.namespace, &*watch.topics_pattern), ("acme/sales", "acme/sales/.*"));
+            assert_eq!(watch.topics_hash, Some(topics_hash([TOPIC])));
+        });
+        let two = on_pattern(&client, MINUTE).await;
+        wait_for_watches(&server, 2).await;
+        server.with(|w| w.create_legacy_topic(OTHER, 0));
+        // Each topic's first permits, from both: with those of only one, that one would get both messages.
+        wait_until("both ask for its messages", || server.received(Type::FLOW) == 4).await;
+        publish_to(&server, OTHER, "x", 1);
+        publish_to(&server, OTHER, "y", 1);
+        assert_eq!([receive(&one, 1).await, receive(&two, 1).await].concat().len(), 2);
+        let [opened, closed] = opened_and_closed(&server);
+        assert!(opened.len() == 2 && opened[0].0 == opened[1].0 && closed.is_empty(), "{opened:?}, {closed:?}");
+        one.close().await.unwrap();
+        wait_for_watches(&server, 1).await;
+        assert_eq!(opened_and_closed(&server)[1], opened[..1]);
+    });
+}
+
+/// A topic that the broker tells of right after the watch's first topics, before the consumer read those, stays: they
+/// come first, as the broker sent them.
+#[test]
+fn an_update_that_comes_with_the_watchs_topics_counts() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = on_pattern(&client, MINUTE).await;
+        wait_until("it looks for a broker", || server.received(Type::LOOKUP) == 2).await;
+        server.with(|w| w.create_legacy_topic(OTHER, 0));
+        server.hold_output(true);
+        wait_until("it asks for a watch", || server.received(Type::WATCH_TOPIC_LIST) == 1).await;
+        let told = "persistent://acme/sales/refunds";
+        server.with(|w| w.create_legacy_topic(told, 0));
+        server.hold_output(false);
+        for topic in [OTHER, told] {
+            publish_to(&server, topic, "x", 1);
+            assert_eq!(receive(&consumer, 1).await, ["x"], "{topic}");
+        }
+        assert_eq!(server.received(Type::WATCH_TOPIC_LIST), 1);
+    });
+}
+
+/// So does one that comes with the answer of a check. The consumer makes one a second after an update whose hash isn't
+/// that of its topics: here, it lacks one that wasn't there as it subscribed.
+#[test]
+fn an_update_that_comes_with_the_answer_of_a_check_counts() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = on_pattern(&client, MINUTE).await;
+        wait_for_watches(&server, 1).await;
+        server.with(|w| w.fail_subscribes_to.insert(OTHER.into(), [ServerError::TopicNotFound].into()));
+        for (subscribes, topic) in [(2, OTHER), (3, "persistent://acme/sales/invoices")] {
+            server.with(|w| w.create_legacy_topic(topic, 0));
+            wait_until("it subscribes", || server.received(Type::SUBSCRIBE) == subscribes).await;
+        }
+        server.hold_output(true);
+        wait_until("it asks again", || server.received(Type::WATCH_TOPIC_LIST) == 2).await;
+        let told = "persistent://acme/sales/refunds";
+        server.with(|w| w.create_legacy_topic(told, 0));
+        server.hold_output(false);
+        for topic in [OTHER, told] {
+            publish_to(&server, topic, "x", 1);
+            assert_eq!(receive(&consumer, 1).await, ["x"], "{topic}");
+        }
+        assert_eq!(server.received(Type::WATCH_TOPIC_LIST), 2);
+        // It took the answer first: its topics were the broker's then, and no list had to tell.
+        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), 1);
+    });
+}
+
+/// Java `PatternMultiTopicsConsumerImplTest.testPatternSubscribeAndReconcileLoop`, the task's part: every period, it
+/// asks through the watch, and finds a topic that the broker didn't tell of.
+#[test]
+fn a_topic_that_the_watch_missed_is_found_a_period_later() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = on_pattern(&client, OFTEN).await;
+        wait_for_watches(&server, 1).await;
+        server.with(|w| {
+            w.miss_topic_changes = true;
+            w.create_legacy_topic(OTHER, 0);
+        });
+        publish_to(&server, OTHER, "x", 1);
+        assert_eq!(receive(&consumer, 1).await, ["x"]);
+        let lists = server.received(Type::GET_TOPICS_OF_NAMESPACE);
+        let asked = server.received(Type::WATCH_TOPIC_LIST);
+        wait_until("it asks again", || server.received(Type::WATCH_TOPIC_LIST) > asked + 2).await;
+        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), lists);
+        assert_eq!((watches(&server, Type::WATCH_TOPIC_LIST).len(), server.with(|w| w.topic_watches())), (1, 1));
+    });
+}
+
+/// Master's Java `TopicListWatcherTest`, `testRetriableInitialWatchTimeoutRecoversAfterOperationDeadline`,
+/// `testRetriableWatchFailuresReleaseConnections`, `testInitialWatchTimeoutClosesUncertainSharedConnectionAtClose`,
+/// `testReconcileTimeoutClosesUncertainSharedConnectionAtClose` and
+/// `testCloseRetainsUncertainConnectionAcrossSuccessfulRetry`: a watch that the broker doesn't open in time, or whose
+/// topics it doesn't give, is closed there, and another opens. The connection that it shares stays open, where Java's
+/// client closes it as the consumer closes.
+#[test]
+fn a_watch_that_times_out_is_closed_and_another_opens() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        server.with(|w| w.silent_topic_watches = true);
+        let client = client(&server, Duration::from_millis(200));
+        let consumer = on_pattern(&client, OFTEN).await;
+        for closes in 1..3 {
+            wait_until("it is closed", || watches(&server, Type::WATCH_TOPIC_LIST_CLOSE).len() == closes).await;
+            server.with(|w| w.silent_topic_watches = false);
+            wait_for_watches(&server, 1).await;
+            // Its next check goes without an answer.
+            server.with(|w| w.silent_topic_watches = closes == 1);
+        }
+        let [opened, closed] = opened_and_closed(&server);
+        assert_eq!((opened.len(), &closed[..]), (3, &opened[..2]));
+        consumer.close().await.unwrap();
+        wait_for_watches(&server, 0).await;
+        assert_eq!(opened_and_closed(&server), [opened.clone(), opened]);
+        assert_eq!(server.with(|w| w.open_connections()).len(), 1);
+    });
+}
+
+/// Master's Java `TopicListWatcherTest.testRetriableInitialWatchFailureSkipsCloseOnInactiveConnection`: a watch whose
+/// connection closes, before the broker answered or after, opens again on another, which gives the topics that came
+/// meanwhile. There is none to close.
+#[test]
+fn a_watch_whose_connection_closes_opens_again() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        server.with(|w| w.silent_topic_watches = true);
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = on_pattern(&client, MINUTE).await;
+        wait_until("it asks for a watch", || server.received(Type::WATCH_TOPIC_LIST) == 1).await;
+        for topic in [OTHER, "persistent://acme/sales/refunds"] {
+            server.with(|w| {
+                w.silent_topic_watches = false;
+                w.open_connections().into_iter().for_each(|conn| w.kill(conn));
+                w.create_legacy_topic(topic, 0);
+            });
+            publish_to(&server, topic, "x", 1);
+            assert_eq!(receive(&consumer, 1).await, ["x"]);
+            wait_for_watches(&server, 1).await;
+        }
+        let [opened, closed] = opened_and_closed(&server);
+        let conns: Vec<ConnId> = opened.iter().map(|(conn, _)| *conn).collect();
+        assert!(conns.is_sorted_by(|a, b| a < b) && conns.len() == 3 && closed.is_empty(), "{opened:?}, {closed:?}");
+    });
+}
+
+/// Master's Java `TopicListWatcherTest`, `testNonRetriableInitialWatchFailureDoesNotRetry` and
+/// `testKnownReconcileErrorDoesNotMarkSharedConnectionUncertain`: a watch that the broker refuses isn't there to close.
+/// Refused for good, it isn't asked for again, and the lists go on. A check that the broker refuses goes by a list, and
+/// leaves the watch as it is.
+#[test]
+fn a_watch_that_the_broker_refuses_is_not_closed() {
+    run(async {
+        let server = WorldServer::start(watching()).await;
+        server.with(|w| w.fail_topic_watches.push_back(ServerError::NotAllowedError));
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = on_pattern(&client, OFTEN).await;
+        server.with(|w| w.create_legacy_topic(OTHER, 0));
+        publish_to(&server, OTHER, "x", 1);
+        assert_eq!(receive(&consumer, 1).await, ["x"]);
+        assert_eq!(server.received(Type::WATCH_TOPIC_LIST), 1);
+        consumer.close().await.unwrap();
+        // Busy, it has none for now.
+        server.with(|w| w.fail_topic_watches.push_back(ServerError::TooManyRequests));
+        let consumer = on_pattern(&client, OFTEN).await;
+        wait_for_watches(&server, 1).await;
+        assert_eq!(watches(&server, Type::WATCH_TOPIC_LIST_CLOSE), []);
+        let lists = server.with(|w| {
+            w.fail_topic_watches.push_back(ServerError::TooManyRequests);
+            w.received(Type::GET_TOPICS_OF_NAMESPACE).len()
+        });
+        wait_until("it asks for a list", || server.received(Type::GET_TOPICS_OF_NAMESPACE) > lists).await;
+        let checks = server.received(Type::WATCH_TOPIC_LIST);
+        wait_until("it checks again", || server.received(Type::WATCH_TOPIC_LIST) > checks).await;
+        let [opened, closed] = opened_and_closed(&server);
+        assert_eq!((opened.len(), closed), (3, vec![]));
+        consumer.close().await.unwrap();
+        wait_for_watches(&server, 0).await;
+        assert_eq!(watches(&server, Type::WATCH_TOPIC_LIST_CLOSE), opened[2..]);
+    });
+}
+
+/// Java `ClientCnxTest.testNoWatchersWhenNoServerSupport`: a broker that has no topic watches is asked for none, and
+/// lists the topics. One of before 4.0.9 watches them, but is asked for a list every period.
+#[test]
+fn a_broker_is_asked_only_for_what_it_has() {
+    run(async {
+        for watched in [false, true] {
+            let mut world = watching();
+            world.features.supports_topic_watchers = Some(watched);
+            world.features.supports_topic_watcher_reconcile = None;
+            let server = WorldServer::start(world).await;
+            let client = client(&server, Duration::from_secs(5));
+            let _consumer = on_pattern(&client, OFTEN).await;
+            wait_for_watches(&server, usize::from(watched)).await;
+            let lists = server.received(Type::GET_TOPICS_OF_NAMESPACE);
+            wait_until("it asks for lists", || server.received(Type::GET_TOPICS_OF_NAMESPACE) > lists + 2).await;
+            assert_eq!(server.received(Type::WATCH_TOPIC_LIST), usize::from(watched));
+        }
+    });
+}
+
+/// Master's Java `TopicListWatcherTest`, `testCloseCleansUpLateInitialWatchResponse`,
+/// `testLateReconcileSuccessClosesOnlyWatcherOnSharedConnection` and
+/// `testCloseReleasesLateConnectionWithoutCreatingWatcher`: a consumer that closes before the broker answered closes
+/// its watch, once, and doesn't wait. Before it has a connection to open one on, there is none.
+#[test]
+fn a_consumer_that_closes_leaves_no_watch() {
+    run(async {
+        for checking in [false, true] {
+            let server = WorldServer::start(watching()).await;
+            server.with(|w| w.silent_topic_watches = !checking);
+            let client = client(&server, Duration::from_secs(5));
+            let consumer = on_pattern(&client, OFTEN).await;
+            wait_for_watches(&server, usize::from(checking)).await;
+            server.with(|w| w.silent_topic_watches = true);
+            let asked = server.received(Type::WATCH_TOPIC_LIST);
+            let waits = asked.max(1) + usize::from(checking);
+            wait_until("it waits for an answer", || server.received(Type::WATCH_TOPIC_LIST) >= waits).await;
+            compio::time::timeout(Duration::from_secs(1), consumer.close()).await.expect("the close waits").unwrap();
+            wait_until("it is closed", || server.received(Type::WATCH_TOPIC_LIST_CLOSE) == 1).await;
+            let [opened, closed] = opened_and_closed(&server);
+            assert_eq!((opened.len(), &closed), (1, &opened));
+            assert_eq!(server.with(|w| w.open_connections()).len(), 1);
+        }
+        let mut world = watching();
+        world.delete_segment(TOPIC, 0);
+        let server = WorldServer::start(world).await;
+        let found = server.with(|w| std::mem::replace(&mut w.lookup, LookupAnswer::Silent));
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = on_pattern(&client, MINUTE).await;
+        wait_until("it looks for a broker", || server.received(Type::LOOKUP) == 1).await;
+        consumer.close().await.unwrap();
+        server.with(|w| w.lookup = found);
+        client.lookup(TOPIC).await.unwrap();
+        assert_eq!(opened_and_closed(&server), [vec![], vec![]]);
     });
 }

@@ -77,7 +77,7 @@ pub enum SubscriptionInitialPosition {
 /// Which topics a consumer on a pattern takes ([`ConsumerBuilder::topics_pattern`]): Java's `RegexSubscriptionMode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RegexSubscriptionMode {
-    /// The persistent ones. The default.
+    /// The persistent ones, the only ones that a broker tells the consumer of as they come and go. The default.
     #[default]
     PersistentOnly,
     /// The non-persistent ones. A broker knows only those that it serves, and that a producer or a subscription is on.
@@ -233,9 +233,10 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
     }
 
     /// Consumes the topics of a namespace whose names match a regular expression, instead of topics given by name:
-    /// those that exist as the consumer subscribes, then those that come later, which it looks for every
-    /// [`pattern_auto_discovery_period`](Self::pattern_auto_discovery_period). It creates none. With no topic, the
-    /// consumer waits for one.
+    /// those that exist as the consumer subscribes, then those that come later. A broker tells it at once of the
+    /// persistent ones, if it evaluates patterns, for one of up to 50 characters by default. The consumer also looks
+    /// for them all every [`pattern_auto_discovery_period`](Self::pattern_auto_discovery_period). It creates none. With
+    /// no topic, the consumer waits for one.
     ///
     /// A topic's whole name must match, `tenant/namespace/name`, and the pattern starts with the namespace, as is:
     /// `acme/sales/orders-.*` has the topics of `acme/sales` that start with `orders-`, and `acme/sales/.*` all of
@@ -258,8 +259,8 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
         self
     }
 
-    /// How often the consumer looks for the topics that match its [pattern](Self::topics_pattern): every 60 s by
-    /// default, and every second at most.
+    /// How often the consumer looks for the topics that match its [pattern](Self::topics_pattern), beside those that a
+    /// broker tells it of: every 60 s by default, and every second at most.
     pub fn pattern_auto_discovery_period(mut self, period: Duration) -> Self {
         self.settings.pattern_period = period;
         self
@@ -306,7 +307,8 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
 
     /// How many messages the broker may push ahead of the application on all the partitions of a partitioned topic,
     /// each such topic by itself: 50,000 by default. Each partition takes the
-    /// [`receiver_queue_size`](Self::receiver_queue_size), or its share of this if less, though at least 1.
+    /// [`receiver_queue_size`](Self::receiver_queue_size), or its share of this if less, though at least 1. One that
+    /// comes later takes its share of the count by then, and the others keep theirs, so that they can have more in all.
     pub fn max_total_receiver_queue_size_across_partitions(mut self, size: u32) -> Self {
         self.settings.total_queue_size = size;
         self

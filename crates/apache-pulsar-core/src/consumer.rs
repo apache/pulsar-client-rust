@@ -20,4 +20,5 @@
 
 pub mod handle;
 pub mod task;
+mod topic_watch;
 pub mod writers;
