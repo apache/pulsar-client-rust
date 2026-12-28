@@ -169,6 +169,7 @@ impl Drop for Reserve<'_> {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+    use std::pin::pin;
 
     #[test]
     fn admits_until_the_limit_is_passed() {
@@ -189,14 +190,14 @@ mod tests {
     fn waiters_get_room_in_order() {
         let limit = Arc::new(MemoryLimit::new(10));
         let held = limit.reserve(20, false).now_or_never().unwrap().unwrap();
-        let mut first = Box::pin(limit.reserve(5, true));
-        let mut second = Box::pin(limit.reserve(5, true));
+        let mut first = pin!(limit.reserve(5, true));
+        let mut second = pin!(limit.reserve(5, true));
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(second.as_mut().poll(&mut cx).is_pending());
         // A newcomer queues behind them, even though nothing is free anyway.
-        let mut third = Box::pin(limit.reserve(1, true));
+        let mut third = pin!(limit.reserve(1, true));
         assert!(third.as_mut().poll(&mut cx).is_pending());
         drop(held);
         // Only the head may take room.
@@ -216,7 +217,7 @@ mod tests {
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut first = Box::pin(limit.reserve(5, true));
-        let mut second = Box::pin(limit.reserve(5, true));
+        let mut second = pin!(limit.reserve(5, true));
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(second.as_mut().poll(&mut cx).is_pending());
         drop(first);
