@@ -68,9 +68,9 @@ fn regular_topic(env: &Env, name: &str, partitions: u32) -> (String, String) {
 /// The stats of each topic that `topic` stores in: its partitions, or itself.
 fn stored_in(env: &Env, topic: &str, partitions: u32) -> Vec<serde_json::Value> {
     if partitions == 0 {
-        return vec![stats(env, &["topics", "stats", topic])];
+        return vec![stats(env, &format!("{topic}/stats"))];
     }
-    let all = stats(env, &["topics", "partitioned-stats", "--per-partition", topic]);
+    let all = stats(env, &format!("{topic}/partitioned-stats?perPartition=true"));
     (0..partitions).map(|i| all["partitions"][format!("{topic}-partition-{i}")].clone()).collect()
 }
 

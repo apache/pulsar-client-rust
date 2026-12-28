@@ -91,7 +91,7 @@ fn routing_across_clients(env: &Env) {
 
 /// The active segments of scalable topic `path`, by id, with the range of hashes each covers.
 fn active_ranges(env: &Env, path: &str) -> BTreeMap<u64, (u16, u16)> {
-    let metadata = stats(env, &["scalable-topics", "get-metadata", path]);
+    let metadata = stats(env, &format!("scalable/{path}"));
     let segments = metadata["segments"].as_object().unwrap_or_else(|| panic!("no segments in {metadata}"));
     let field = |segment: &serde_json::Value, name: &str| {
         segment[name].as_u64().unwrap_or_else(|| panic!("no {name} in {segment}"))
@@ -525,7 +525,7 @@ fn per_key_first(messages: &[Message<String>]) -> BTreeMap<String, Vec<String>> 
 /// The producers of scalable topic `path`, one per segment it writes to, by name, with when each registered: the
 /// topic stats' `producers`.
 fn producers(env: &Env, path: &str) -> BTreeMap<String, String> {
-    let topic = stats(env, &["scalable-topics", "stats", path]);
+    let topic = stats(env, &format!("scalable/{path}/stats"));
     let producers = topic["producers"].as_array().map_or(&[][..], Vec::as_slice);
     let since = |producer: &serde_json::Value| {
         let name = producer["producerName"].as_str().expect("a producer's name");
