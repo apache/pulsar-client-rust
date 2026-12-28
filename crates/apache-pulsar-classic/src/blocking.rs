@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The blocking API: the thread-safe client, its producers and its consumers, for code without an async runtime
-//! (docs/7-api.md §1).
+//! The blocking API: the thread-safe client, its producers, its consumers and its readers, for code without an async
+//! runtime (docs/7-api.md §1).
 //!
 //! Each call blocks the calling thread until its operation completes. Don't call them from inside an event loop
 //! or an async task: block on the thread-safe API's futures there instead.
@@ -49,7 +49,12 @@ impl PulsarClient {
         crate::ConsumerBuilder::new_blocking(self.inner.clone(), schema)
     }
 
-    /// Closes the client, its producers and its consumers first. Can be called again.
+    /// A reader that decodes values with `schema`. See [`crate::ReaderBuilder`].
+    pub fn new_reader<T: 'static>(&self, schema: Schema<T>) -> crate::ReaderBuilder<T, Blocking> {
+        crate::ReaderBuilder::new_blocking(self.inner.clone(), schema)
+    }
+
+    /// Closes the client, its producers, its consumers and its readers first. Can be called again.
     pub fn close(&self) -> Result<()> {
         block_on(self.inner.close())
     }
@@ -269,5 +274,67 @@ impl<T: 'static> Consumer<T> {
     /// See [`crate::Consumer::close`].
     pub fn close(&self) -> Result<()> {
         block_on(self.inner.close())
+    }
+}
+
+/// A blocking reader. `Send + Sync`, and cheap to clone. See [`crate::Reader`].
+pub struct Reader<T> {
+    consumer: Consumer<T>,
+}
+
+impl<T> Clone for Reader<T> {
+    fn clone(&self) -> Self {
+        Self { consumer: self.consumer.clone() }
+    }
+}
+
+impl<T> std::fmt::Debug for Reader<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Reader").field(&self.consumer).finish()
+    }
+}
+
+impl<T: 'static> Reader<T> {
+    pub(crate) fn new(consumer: Consumer<T>) -> Self {
+        Self { consumer }
+    }
+
+    pub fn topic(&self) -> &str {
+        self.consumer.topic()
+    }
+
+    /// Blocks until the next message. See [`crate::Reader::read_next`].
+    pub fn read_next(&self) -> Result<Message<T>> {
+        self.consumer.receive()
+    }
+
+    /// Blocks until the next message, or `timeout`. See [`crate::Reader::read_next_timeout`].
+    pub fn read_next_timeout(&self, timeout: Duration) -> Result<Option<Message<T>>> {
+        self.consumer.receive_timeout(timeout)
+    }
+
+    /// Blocks until the broker answered, if it has to be asked. See [`crate::Reader::has_message_available`].
+    pub fn has_message_available(&self) -> Result<bool> {
+        block_on(self.consumer.inner.has_message_available())
+    }
+
+    /// Blocks until the reader moved. See [`crate::Reader::seek`].
+    pub fn seek(&self, id: &MessageId) -> Result<()> {
+        self.consumer.seek(id)
+    }
+
+    /// Blocks until the reader moved. See [`crate::Reader::seek_by_time`].
+    pub fn seek_by_time(&self, time: SystemTime) -> Result<()> {
+        self.consumer.seek_by_time(time)
+    }
+
+    /// Blocks until the broker answered. See [`crate::Reader::last_message_ids`].
+    pub fn last_message_ids(&self) -> Result<Vec<MessageId>> {
+        self.consumer.last_message_ids()
+    }
+
+    /// See [`crate::Reader::close`].
+    pub fn close(&self) -> Result<()> {
+        self.consumer.close()
     }
 }

@@ -48,6 +48,11 @@
 //!   are outdated ([`Machine::is_outdated`]). **An unsubscribe** removes the subscription on every partition, which
 //!   closes the consumer ([`Action::Unsubscribed`]). If the broker refuses some, it removes the others all the same,
 //!   and their consumers close: as in Java.
+//! - **A reader** ([`ConsumerOptions::reader_start`]) is a consumer whose subscription isn't durable, as Java v4's
+//!   `ReaderImpl` has one. It acknowledges each message as the application gets it, with all those before
+//!   ([`Machine::deliver`]), which only tells the broker how far the reader is. Whether it has more to read
+//!   ([`ClassicConsumer::has_message`]) follows from the messages in and from the last message ids that the broker
+//!   gave.
 //! - **The last message ids** ([`ClassicConsumer::last_message_ids`]): each call asks the broker for the last message
 //!   id on every partition, where the consumer isn't subscribed once it is again, and completes once they are all in
 //!   ([`Action::LastMessageIds`]). It fails at the operation timeout, or with the first that fails: as in Java, one
@@ -207,6 +212,8 @@ struct Partition {
     closed: bool,
     /// How many seeks moved its subscription.
     seeks: u64,
+    /// The last message id that the broker gave, for a reader to tell whether it has more to read.
+    last_id: Option<EntryId>,
     /// Its topic has no partitions any more, or is one that a pattern found, and that is gone, or refused its consumer:
     /// it goes once nothing of it is left on a connection.
     dropped: bool,
@@ -425,8 +432,17 @@ impl ClassicConsumer {
         let mut consumer = SegmentConsumer::new(options, segment as i64, topic.clone(), now);
         consumer.hold();
         self.segments.insert(topic, segment);
-        let partition =
-            Partition { consumer, index, group, subscribed: false, closed: false, seeks: 0, dropped: false, due: None };
+        let partition = Partition {
+            consumer,
+            index,
+            group,
+            subscribed: false,
+            closed: false,
+            seeks: 0,
+            last_id: None,
+            dropped: false,
+            due: None,
+        };
         self.partitions.insert(segment, partition);
         self.sync(segment);
     }
@@ -622,6 +638,20 @@ impl ClassicConsumer {
         Ok(call)
     }
 
+    /// Whether a reader has a message to read: one is in, or the broker has one after its place, by the last message id
+    /// it gave. Without one, ask for that again ([`ClassicConsumer::last_message_ids`]): more may have come since.
+    pub fn has_message(&self) -> bool {
+        let behind = |partition: &Partition| partition.last_id.is_some_and(|last| partition.consumer.is_behind(&last));
+        !self.ready.is_empty() || self.partitions.values().any(behind)
+    }
+
+    /// The topic's last message, by the last message id that the broker gave, if a reader starts with it
+    /// ([`SegmentConsumer::starts_with_the_last_message`]): it seeks there to read it.
+    pub fn last_message_to_read(&self) -> Option<EntryId> {
+        let mut starting = self.partitions.values().filter(|p| p.consumer.starts_with_the_last_message());
+        starting.find_map(|partition| partition.last_id.filter(|last| last.entry_id >= 0))
+    }
+
     /// Asks the broker for the segment's last message id, for each call that has still to, if its consumer is
     /// subscribed.
     fn ask_last_id(&mut self, segment: u64) {
@@ -645,6 +675,9 @@ impl ClassicConsumer {
         // leaves out, as it does any index of 0 or less.
         if id.entry_id < 0 {
             id.batch_index = -1;
+        }
+        if let Some(partition) = self.partitions.get_mut(&segment) {
+            partition.last_id = Some(id);
         }
         let Some(LastIds { missing, ids, .. }) = self.last_ids.get_mut(&call) else { return };
         missing.remove(&segment);
@@ -681,6 +714,7 @@ impl ClassicConsumer {
                 consumer::Action::Seek { generation, command } => {
                     Action::Ask { segment, generation, ask: Ask::Seek(command) }
                 }
+                consumer::Action::Locate { generation } => Action::Ask { segment, generation, ask: Ask::Position },
                 consumer::Action::Unsubscribe { generation } => {
                     Action::Ask { segment, generation, ask: Ask::Unsubscribe }
                 }
@@ -954,9 +988,10 @@ impl Machine for ClassicConsumer {
         }
     }
 
-    /// A seek's answer goes to the partition's consumer, which tells how the seek went there. An unsubscribe's counts
-    /// toward the application's, even if the partition is gone, and, if the broker removed the subscription, goes to
-    /// the partition's consumer, which closes. A last message id goes to the call that asked for it.
+    /// A seek's answer goes to the partition's consumer, which tells how the seek went there, and a reader's place to
+    /// its consumer. An unsubscribe's counts toward the application's, even if the partition is gone, and, if the
+    /// broker removed the subscription, goes to the partition's consumer, which closes. A last message id goes to the
+    /// call that asked for it.
     fn on_answer(&mut self, segment: u64, generation: u64, answer: Answer, now: Instant) {
         let consumer = self.partitions.get_mut(&segment).map(|partition| &mut partition.consumer);
         match (answer, consumer) {
@@ -969,13 +1004,14 @@ impl Machine for ClassicConsumer {
                 }
             }
             (Answer::Sought(result), Some(consumer)) => consumer.on_sought(generation, result),
+            (Answer::Position(position), Some(consumer)) => consumer.on_located(generation, position),
             (Answer::LastMessageId { call, id }, Some(consumer)) => {
                 let topic = consumer.topic().into();
                 // A request that runs out of time does as its call does, which is then what failed.
                 self.fail_last_ids(LastMessageIdsError::Timeout, |_, ids| ids.deadline <= now);
                 self.on_last_id(segment, topic, call, id);
             }
-            (Answer::Sought(_) | Answer::LastMessageId { .. }, None) => {}
+            (Answer::Sought(_) | Answer::Position(_) | Answer::LastMessageId { .. }, None) => {}
         }
         self.sync(segment);
     }
@@ -989,6 +1025,17 @@ impl Machine for ClassicConsumer {
         self.turn = Some(segment);
         self.sync(segment);
         Some(message)
+    }
+
+    /// A reader acknowledges the message, and all those before it. Not one that a seek overtook: the broker would skip
+    /// those that the seek went back to.
+    fn deliver(&mut self, message: &ReceivedMessage, now: impl FnOnce() -> Instant) -> Option<EntryId> {
+        if self.options.reader_start.is_some() && !self.is_outdated(message) {
+            let acknowledge =
+                |consumer: &mut SegmentConsumer| consumer.acknowledge_cumulative(&message.id.entry, now());
+            self.on(message.id.segment_id as u64, acknowledge);
+        }
+        None
     }
 
     /// Whether a seek moved the message's partition since it was taken, or the partition is gone.

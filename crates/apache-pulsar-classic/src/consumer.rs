@@ -37,6 +37,7 @@ use apache_pulsar_protocol::consumer::{
     ConsumerOptions, KeyShared, LastMessageIdsError, NotOwned, SeekError, SeekTo, StickyRanges, UnsubscribeError,
 };
 use apache_pulsar_protocol::entry::ReceivedMessage;
+use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
@@ -165,6 +166,8 @@ struct Settings {
     key_shared_policy: Option<KeySharedPolicy>,
     read_compacted: bool,
     start_inclusive: bool,
+    /// For a reader's consumer, where the reader starts.
+    reader_start: Option<EntryId>,
     batch_index_acks: bool,
     auto_update_partitions: bool,
     auto_update_partitions_interval: Duration,
@@ -196,6 +199,7 @@ impl Default for Settings {
             key_shared_policy: None,
             read_compacted: false,
             start_inclusive: false,
+            reader_start: None,
             batch_index_acks: true,
             auto_update_partitions: true,
             auto_update_partitions_interval: Duration::from_secs(60),
@@ -418,6 +422,12 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
         self
     }
 
+    /// Makes it a reader's consumer, which starts at `start`: its subscription isn't durable.
+    pub(crate) fn reading_from(mut self, start: EntryId) -> Self {
+        self.settings.reader_start = Some(start);
+        self
+    }
+
     fn options(&self, operation_timeout: Duration) -> Result<(Topics, ConsumerOptions)> {
         self.schema.check_consumer()?;
         consumer_options(&self.settings, self.schema.info(), self.listener.is_some(), operation_timeout)
@@ -567,6 +577,7 @@ fn consumer_options(
         schema: schema.to_proto(),
         operation_timeout,
         start_inclusive: settings.start_inclusive,
+        reader_start: settings.reader_start,
         key_shared,
         allow_out_of_order_delivery: policy.allow_out_of_order_delivery,
         ..ConsumerOptions::default()
@@ -574,11 +585,16 @@ fn consumer_options(
     Ok((topics, options))
 }
 
+/// Random bits, to make up a name.
+pub(crate) fn random_bits() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(Instant::now())
+}
+
 /// Five random letters and digits: the name of a consumer that wasn't given one, as Java's.
 fn random_name() -> String {
-    use std::hash::{BuildHasher, RandomState};
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut bits = RandomState::new().hash_one(Instant::now());
+    let mut bits = random_bits();
     (0..5)
         .map(|_| {
             let char = ALPHABET[(bits % ALPHABET.len() as u64) as usize];
@@ -687,6 +703,11 @@ async fn subscribe_on(
         Topics::Named(topics) => {
             let partitions = try_join_all(topics.iter().map(|topic| client.partitions(topic, true))).await?;
             let topics: Vec<_> = topics.into_iter().zip(partitions).collect();
+            if options.reader_start.is_some()
+                && let Some((topic, _)) = topics.iter().find(|(_, partitions)| *partitions > 0)
+            {
+                return Err(invalid(format!("{topic} is partitioned: a reader reads one partition, by its name")));
+            }
             let names = Names::new(&topics, &options);
             (names, ClassicConsumer::new(options, topics, partitioning, Instant::now()))
         }
@@ -949,6 +970,24 @@ impl<T: 'static, Api> Consumer<T, Api> {
         Ok(ids.into_iter().map(|(topic, id)| MessageId(id, Some(topic))).collect())
     }
 
+    /// Whether a reader's consumer has a message to read, as [`Reader::has_message_available`] says.
+    ///
+    /// [`Reader::has_message_available`]: crate::Reader::has_message_available
+    pub(crate) async fn has_message_available(&self) -> Result<bool> {
+        let handle = &self.shared.handle;
+        if handle.has_message(ClassicConsumer::has_message).await? {
+            return Ok(true);
+        }
+        self.last_message_ids().await?;
+        if handle.has_message(ClassicConsumer::has_message).await? {
+            return Ok(true);
+        }
+        let last = handle.call(|consumer: &mut ClassicConsumer, _| consumer.last_message_to_read()).await?;
+        let Some(last) = last else { return Ok(false) };
+        self.seek_to(None, SeekTo::Message(last)).await?;
+        Ok(true)
+    }
+
     /// Removes the subscription, on every topic and partition, and closes the consumer. The broker lets only the
     /// subscription's last consumer do it. If it is refused on some, the subscription goes on there, and so does the
     /// consumer, and the unsubscribe fails as the first refusal; the others' subscriptions are removed, and their
@@ -996,7 +1035,7 @@ fn seek_error(error: SeekError) -> Error {
 }
 
 /// The error of an id whose topic the consumer doesn't have.
-fn not_owned(error: NotOwned) -> Error {
+pub(crate) fn not_owned(error: NotOwned) -> Error {
     invalid(error.to_string())
 }
 
@@ -1012,7 +1051,7 @@ fn closed() -> Error {
     Error::new(ErrorKind::AlreadyClosed, "the consumer is closed")
 }
 
-/// A message a consumer received. Immutable, and cheap to clone.
+/// A message a consumer received, or a reader read. Immutable, and cheap to clone.
 pub struct Message<T> {
     /// It names the topic.
     id: MessageId,

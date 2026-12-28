@@ -993,6 +993,106 @@ Where the classic consumer differs from Java:
   to 5.0.1 that was slow to authorize it can open it after that. Master's Java closes the connection for that as the
   consumer closes, though others share it. Here, such a watch goes with the connection, and what it tells goes nowhere.
 
+## Step 4, part 5a: the reader, on one topic
+
+Done. A reader is a classic consumer whose subscription isn't durable, as Java's `ReaderImpl` has one. The application
+says where it starts, and can move it and ask whether there is a message to read. The engine's tests are in
+[p-consumer] and [p-classic], the simulated broker's in [`world.rs`][tk-world] and [`seek.rs`][tk-seek], core's in
+[core-consumer], the API's in [`reader_tests.rs`][c-reader], and the checks against 4.0.14 and 5.0.1 in `reader.rs` of
+[c-integration]. The Java tests are `ReaderTest`'s and `TopicReaderTest`'s, and the Go ones `reader_test.go`'s, but for
+those named with their class or file. All are covered, but for what a row says. Readers on several topics or
+partitions, their other settings, and what else a real broker shows are the later parts'.
+
+- Where a reader starts.
+  - At either end: Java `testSimpleReader`, `testReaderAfterMessagesWerePublished`, `testMultipleReaders` and
+    `testReaderOnLatestMessage`, Go `TestReader`, `TestReaderOnLatestWithBatching` and `TestReaderReadFromLatest`: API
+    `a_reader_starts_at_either_end_of_the_topic`.
+  - At a message: Java `testReaderStartMessageIdAtExpectedPos`, from set places for Java's random one,
+    `testReaderStartInMiddleOfBatch`, `testReaderOnSpecificMessage` and `testReaderOnSpecificMessageWithBatches`, Go
+    `TestReaderOnSpecificMessage`, `TestReaderOnSpecificMessageWithBatching` and
+    `TestReaderOnSpecificMessageWithCustomMessageID` (partly covered: an id from its bytes, for a type of the
+    application's own): engine `a_classic_reader_starts_after_a_message_or_at_it`, API
+    `a_reader_starts_after_a_message_or_at_it`, real `a_reader_starts_after_a_stored_id_or_at_it`.
+  - On a partition, by its name: Java `testReadFromPartition`: API `a_reader_reads_one_topic_or_partition`.
+- Whether there is a message to read.
+  - Until the end of the topic: Java `testReadMessageWithoutBatching`, `testReadMessageWithBatching`,
+    `testSimpleReaderReachEndOfTopic` and `testReaderReachEndOfTopicOnMessageWithBatches`, Go
+    `TestReaderHasNextAgainstEmptyTopic` and `TestReaderHasNext`: API `a_reader_reads_to_the_end_of_the_topic`.
+  - From each start: Java `testHasMessageAvailable`, the one with rows: engine
+    `a_classic_reader_is_behind_the_topics_last_message_or_not`, API
+    `a_reader_has_a_message_after_each_start_but_the_last`, real `a_reader_starts_after_a_stored_id_or_at_it`.
+  - Inclusive, at the latest position: Java `testReadMessageWithoutBatchingWithMessageInclusive`,
+    `testReadMessageWithBatchingWithMessageInclusive` and `testReaderHasMessageAvailable`, Go
+    `TestReaderLatestInclusiveHasNext`: engine
+    `an_inclusive_classic_reader_at_the_latest_position_starts_with_the_last_message`, API
+    `an_inclusive_reader_at_the_latest_position_has_the_last_message`, real
+    `a_reader_has_the_messages_after_its_start`.
+  - On an empty topic: Java `testHasMessageAvailableOnEmptyTopic`, and of `SimpleProducerConsumerTest`,
+    `testReaderHasMessageAvailableDoesNotThrowBeforeRead` and `testHasMessageAvailableDoesNotThrowOnEmptyTopic` (partly
+    covered: with a receiver queue): API `readers_of_an_empty_topic_see_the_messages_that_come`, real
+    `a_reader_has_the_messages_after_its_start`.
+  - With a message in, whatever the broker says: Java
+    `NonDurableSubscriptionTest.testHasMessageAvailableIfIncomingQueueNotEmpty`: engine
+    `a_reader_has_a_message_that_is_in_or_that_the_broker_has`, API
+    `a_reader_asks_the_broker_only_if_no_message_is_in`.
+  - The last message ids: Java `testReaderGetLastMessageIds` (partly covered: the reader of one topic), Go
+    `TestReaderGetLastMessageID`: API `a_reader_reads_one_topic_or_partition`.
+- Seeks.
+  - To a message: Java `testReaderIsAbleToSeekWithMessageIdOnMiddleOfTopic` and `testHasMessageAvailableAfterSeek`, Go
+    `TestReaderSeek` and `TestReaderWithSeekByID`: engine `a_classic_reader_seeks_to_a_message`, API and real
+    `a_seek_moves_a_reader`.
+  - By time: Java `testReaderNonDurableIsAbleToSeekRelativeTime`, `testReaderIsAbleToSeekWithTimeOnBeginningOfTopic`,
+    `testReaderIsAbleToSeekWithTimeOnMiddleOfTopic`, `testHasMessageAvailableAfterSeekTimestamp` and, as master has it,
+    `testHasMessageAvailableAfterSeekTimestampWithMessageIdInclusive`, Go `TestReaderWithSeekByTime`: engine
+    `a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told`, API
+    `a_seek_by_time_moves_a_reader_wherever_it_started`, API and real `a_seek_moves_a_reader`.
+  - Java `testMultiTopicSeekByFunction` (partly covered: its positions, by plain seeks): API `a_seek_moves_a_reader`.
+- The subscription.
+  - Java `testRemoveSubscriptionForReaderNeedRemoveCursor`, `testTopicStats` and `testSameSubName`, and
+    `NonDurableSubscriptionTest.testSameSubscriptionNameForDurableAndNonDurableSubscription`: simulated broker
+    `a_readers_subscription_lasts_as_long_as_its_consumer`, API and real
+    `each_reader_has_its_own_subscription_until_it_closes`.
+  - Its name: Go `TestReaderConfigSubscribeName`: API `a_reader_is_created_with_java_v4s_defaults`.
+  - Java `testReaderListenerAcknowledgement` (partly covered: without a listener): engine
+    `a_reader_acknowledges_the_messages_that_the_application_gets`, API `a_reader_acknowledges_what_it_reads`, real
+    `each_reader_has_its_own_subscription_until_it_closes`.
+- A reader that subscribes again goes on after the last message it read.
+  - Java `testReaderReconnectedFromNextEntry`, and `NonDurableSubscriptionTest`'s `testNonDurableSubscription` and
+    `testNonDurableSubscriptionRecovery` (partly covered: of a reader, since a consumer's subscription is durable here;
+    the second with a topic unloaded for a broker restarted): engine
+    `a_classic_reader_goes_on_after_the_last_message_it_gave`, API `a_reader_goes_on_after_the_last_message_it_read`,
+    real `a_reader_reads_on_once_its_topic_is_unloaded`.
+  - Java `ReaderMessagingTest`'s `testReaderReconnectAndRead` and `testReaderReconnectAndReadBatchMessages`, on a
+    non-persistent topic too: engine `a_classic_reader_of_a_non_persistent_topic_leaves_nothing_out`, simulated broker
+    `a_non_persistent_topic_gives_each_entry_as_it_comes`, API and real `a_reader_reads_on_once_its_topic_is_unloaded`.
+- What it reads: Go `TestReaderEmptyPayloadNonemptyPropsNonBatch`, `TestReaderWithSchema` and
+  `TestReaderNullValueTombstone` (partly covered: `Message` doesn't tell a null value from an empty one): API
+  `a_reader_reads_empty_and_null_values`. Java `TopicTerminationTest.testSimpleTerminationReader` (partly covered:
+  without `hasReachedEndOfTopic`): API and real `a_reader_reads_a_terminated_topic_to_its_end`.
+- What it refuses, and how it fails.
+  - Java `BuildersTest.shouldSetOneStartOpt`, `PulsarClientImplTest`'s `testRejectScalableDomainOnReader` and master's
+    `testShutdownClosesClient`, Go `TestReaderConfigErrors`: API `create_refuses_invalid_settings`.
+  - Go `TestReaderConnectError`, and `TestReaderWithMultipleHosts` of `reader_clustered_test.go`: API
+    `a_reader_needs_a_broker_that_can_be_reached`.
+  - Java `LookupRetryTest`'s `testTooManyRetriesOnPartitionMetadata`, `testTooManyOnLookup` and `testManyFailures`
+    (partly covered: the lookups refused): API `a_reader_is_created_once_its_lookups_are_answered`.
+  - Go `TestReaderNextReturnsOnClosedConsumer` and `TestReaderHasNextFailed`, and Java
+    `ReaderImplTest.shouldSupportCancellingReadNextAsync`: API `a_closed_reader_fails_what_waits_and_what_follows`. Go
+    `TestReaderHasNextRetryFailed`: API `a_reader_asks_the_broker_only_if_no_message_is_in`. Both `HasNext` tests are
+    partly covered: it fails, as Java's does, where Go's says that there is no message.
+- The thread-safe and blocking APIs (new): `the_thread_safe_client_reads`, `the_blocking_api_reads`.
+
+Where the classic reader differs from Java:
+
+- A reader that starts or seeks at the latest position, or seeks to a publish time, asks the broker where that is before
+  its create or its seek completes. If it subscribes again before it read a message, it starts there. Java's starts at
+  the latest position again, and misses what came meanwhile, or, after a seek by time, at the topic's first message.
+- An inclusive reader at the latest position that has messages to read, sent since it started, isn't moved when it asks
+  whether there is one. Java's always seeks to the topic's last message, and skips those before it that weren't in.
+- An inclusive reader at the id of a message alone in its batch, the topic's last, has that one to read. Java's says
+  that there is none, since it drops the last message id's batch index if that is 0.
+- An id that names another topic is refused, to start at or to seek to.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -1033,6 +1133,23 @@ New tests, in the part named:
     `the_topics_that_come_during_an_unsubscribe_are_found_if_it_fails`;
   - a change that comes together with the watch's topics, its first ones or those of a check: core
     `an_update_that_comes_with_the_watchs_topics_counts`, `an_update_that_comes_with_the_answer_of_a_check_counts`.
+- With a reader (step 4's part 5a):
+  - one that subscribes again before it read a message: engine
+    `a_classic_reader_at_the_latest_position_keeps_the_place_it_was_told` and
+    `a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told`, simulated broker
+    `a_reader_keeps_the_place_that_it_seeks_to`, API and real `a_reader_that_read_nothing_yet_keeps_its_place`;
+  - one that isn't told where it is: engine `a_classic_reader_seeks_again_until_it_knows_its_place` and
+    `a_reader_at_the_latest_position_asks_where_that_is`, unit, in [`consumer.rs`][core-links],
+    `a_broker_that_doesnt_tell_where_the_subscription_is_fails_the_ask`, API
+    `a_seek_ends_once_the_broker_tells_where_it_led`; or that closes or seeks before: engine
+    `a_classic_reader_can_close_or_seek_before_it_knows_its_place`;
+  - the place that the broker keeps for one that seeks: simulated broker
+    `a_readers_subscription_waits_for_it_after_a_seek`;
+  - an inclusive one at the latest position, for which messages were sent since: API
+    `an_inclusive_reader_at_the_latest_position_has_the_last_message`; and one at the topic's last message, alone in its
+    batch: engine `a_classic_reader_is_behind_the_topics_last_message_or_not`;
+  - a message that a dropped read gave back, which is one to read: core
+    `a_message_that_a_dropped_receive_gave_back_is_one_to_receive`.
 - On many topics, of which a message or a deadline touches only its own: engine
   `receives_go_on_in_turn_as_topics_come_go_and_empty`, `each_topic_has_its_own_deadlines` and
   `a_topic_that_is_gone_leaves_no_deadline`.
@@ -1043,9 +1160,10 @@ New tests, in the part named:
   `TestConsumerWithInvalidConf`; Go's nack on Exclusive, which names messages and keeps its queue;
   `TestMessageReceived*Discarded`, which drop and acknowledge everything up to the start; the tracker's size-only mode;
   `TestAckIDList`'s error map and metrics; `TestAckResponseNotBlocked`; four `TestGrabConn_*` bookkeeping tests;
-  `TestConsumerWithBackoffPolicy`; the `OnClose` interceptor tests; the memory-limit and auto-scaled queue tests;
-  `TopicTerminated` as not retriable; a single-slot sticky range refused; Go's lock on its partitions' consumers while
-  it subscribes an added one (`TestInternalTopicSubscribeToPartitionsDoesNotBlockExistingPartitionLookup`).
+  `TestConsumerWithBackoffPolicy` and `TestReaderWithBackoffPolicy`; the `OnClose` interceptor tests; the memory-limit
+  and auto-scaled queue tests; `TopicTerminated` as not retriable; a single-slot sticky range refused; Go's lock on its
+  partitions' consumers while it subscribes an added one
+  (`TestInternalTopicSubscribeToPartitionsDoesNotBlockExistingPartitionLookup`).
 - **Java-only.** Protocol v11 variants, Java's scheduling (`AcknowledgmentsGroupingFlushesTest`), autoscaling
   (`ConsumerImplTest.testMaxReceiverQueueSize`, `testUpdateAutoScaleReceiverQueueHintRaceWithConcurrentDrain`), a null
   schema (`testCreateConsumerWhenSchemaIsNull`), the pool's count of a connection's users
@@ -1062,24 +1180,37 @@ New tests, in the part named:
   (`testCloseCannotPublishRecheckTimeoutAfterCancellingIt`), the schema that a topic's partitions share
   (`PatternConsumerSchemaTest`), a watch that fails by an error of Java's own
   (`TopicListWatcherTest.testUnexpectedInitialWatchFailureDoesNotRetry`), and that a connection with a watch isn't idle
-  (`ClientCnxTest.testIdleCheckWithTopicListWatcher`): this client closes no idle one.
+  (`ClientCnxTest.testIdleCheckWithTopicListWatcher`): this client closes no idle one. Of readers: what Java does with
+  its builder (`ReaderTest.testReaderBuilderStateOnRetryFailure`, `TopicReaderTest`'s
+  `testReaderBuilderConcurrentCreate` and `testMultiReaderBuilderConcurrentCreate`,
+  `BuildersTest.readerBuilderLoadConfTest`, `ConfigurationDataUtilsTest.testLoadReaderConfigurationData`,
+  `DefaultSchemasTest.testReaderInstantiation`), its callback threads
+  (`ReaderTest.testAvoidUsingIoThreadToGetValueOfMessage`) and interrupts (`ClientInterruptTest.testCreateReader`).
 - **Out of scope.** What [9](../docs/9-classic-api.md) §2 leaves for later: broker-confirmed acks (Go
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
-  and message listeners, batch receive and interceptors. For later too: redelivery backoff (question 1) and the nack
-  precision (question 2).
+  and message listeners, batch receive and interceptors. So for readers. For later too: redelivery backoff (question 1)
+  and the nack precision (question 2).
 - **Not built.** What question 2 leaves out. Pause and resume: Java `ConsumerBuilderImplTest.testStartPaused`,
   `SimpleProducerConsumerTest.testPauseAndResume` and its unloading twin, `MultiTopicsConsumerPauseTest`,
-  `KeySharedSubscriptionTest.testOrderingAfterReconnects`. Forced
-  unsubscribe: `testUnsubscribeForce`. Non-durable subscriptions:
-  `NonDurableSubscriptionTest.testNonDurableSubscription`, `ConsumerBuilderImplTest.testConsumerMode`, Go
-  `TestConsumerNonDurable`. The end of a topic: `TopicTerminationTest`'s `testSimpleTerminationConsumer`,
-  `testSubscribeOnTerminatedTopic` and `testSubscribeOnTerminatedTopicWithNoMessages`. And a consumer without a
-  receiver queue, of size 0, which the builder refuses: `ZeroQueueSizeTest` (9). What question 6 leaves out. Settings
-  for each topic: `ConsumerImplTest.testTopicPriorityLevel`, `ConsumerBuilderImplTest.testTopicConsumerBuilder` and
+  `KeySharedSubscriptionTest.testOrderingAfterReconnects`. Forced unsubscribe: `testUnsubscribeForce`. A consumer's
+  non-durable subscription: `ConsumerBuilderImplTest.testConsumerMode`, Go `TestConsumerNonDurable`. The end of a topic:
+  `TopicTerminationTest`'s `testSimpleTerminationConsumer`, `testSubscribeOnTerminatedTopic` and
+  `testSubscribeOnTerminatedTopicWithNoMessages`. And a consumer without a receiver queue, of size 0, which the builder
+  refuses: `ZeroQueueSizeTest` (9). What question 6 leaves out. Settings for each topic:
+  `ConsumerImplTest.testTopicPriorityLevel`, `ConsumerBuilderImplTest.testTopicConsumerBuilder` and
   `TopicConsumerBuilderImplTest` (2). A seek by a function: `SubscriptionSeekTest`'s `testSeekTimeByFunction` and
-  `testExceptionBySeekFunction`, and the rows of others by a function.
-- **Step 4's.** Readers.
-- **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference.
+  `testExceptionBySeekFunction`, and the rows of others by a function. A timeout of the lookups' own, longer than the
+  operation timeout: `LookupRetryTest`'s `testTimeoutRetriesOnPartitionMetadata` and `testTimeoutOnLookup`, whose broker
+  leaves lookups unanswered, and those of `testManyFailures`. Going with a topic that moves to another cluster:
+  `ClusterMigrationTest.testMigrationWithReader`.
+- **Step 4's.** Readers: what else a real broker shows, and those on several topics or partitions, with their other
+  settings.
+- **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference. Under a
+  reader: the state that it reports of a cursor (`ReaderTest.testReaderCursorStatsCorrect`), where it puts one that
+  starts at an id that no message has (`NonDurableSubscriptionTest.testInitReaderAtSpecifiedPosition`), and how it
+  recovers, trims and compacts a topic (`SimpleProducerConsumerTest.testFencedLedger`,
+  `NonDurableSubscriptionTest.testTrimLedgerIfNoDurableCursor`,
+  `GetLastMessageIdCompactedTest.testReadMsgsAfterDisableCompaction`).
 - **Settings a stock broker lacks.** Unacked-message limits, `Key_Shared` disabled, entries per ledger
   (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), consistent hashing for
   Failover's partitions (`TopicsConsumerImplTest.testPartitionedTopicDistribution`), and master's balanced Failover
@@ -1112,7 +1243,9 @@ is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`, 
 [c-integration]: ../crates/apache-pulsar-classic/tests/integration/main.rs
 [c-message-id]: ../crates/apache-pulsar-classic/src/message_id.rs
 [c-pattern]: ../crates/apache-pulsar-classic/src/pattern.rs
+[c-reader]: ../crates/apache-pulsar-classic/src/reader_tests.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
+[core-links]: ../crates/apache-pulsar-core/src/links/consumer.rs
 [core-topic-watch]: ../crates/apache-pulsar-core/src/consumer/topic_watch.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs

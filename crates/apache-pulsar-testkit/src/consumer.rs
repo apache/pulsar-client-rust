@@ -24,10 +24,12 @@ use std::time::{Duration, Instant};
 use apache_pulsar_protocol::consumer::{Action, ConsumerOptions, SeekError, SeekTo, SegmentConsumer, UnsubscribeError};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::frame::{FrameDecoder, encode_command};
-use apache_pulsar_protocol::message_id::MessageId;
+use apache_pulsar_protocol::message_id::{EntryId, MessageId};
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseConsumer, CommandConnect, CommandUnsubscribe};
+use apache_pulsar_protocol::proto::{
+    BaseCommand, CommandCloseConsumer, CommandConnect, CommandGetLastMessageId, CommandUnsubscribe,
+};
 use buffa::{EnumValue, Message};
 use bytes::BytesMut;
 
@@ -55,8 +57,9 @@ pub struct Member {
     registered: HashMap<u64, u64>,
     /// Closes waiting for an answer: request id to consumer id.
     closing: HashMap<u64, u64>,
-    /// Seeks and unsubscribes waiting for an answer: request id to generation.
+    /// Seeks, requests for a reader's place, and unsubscribes waiting for an answer: request id to generation.
     seeking: HashMap<u64, u64>,
+    locating: HashMap<u64, u64>,
     unsubscribing: HashMap<u64, u64>,
     /// How the first subscribe went.
     pub subscribed: Option<Result<(), RegisterError>>,
@@ -90,6 +93,7 @@ impl ConsumerHarness {
             registered: HashMap::new(),
             closing: HashMap::new(),
             seeking: HashMap::new(),
+            locating: HashMap::new(),
             unsubscribing: HashMap::new(),
             subscribed: None,
             sought: Vec::new(),
@@ -209,6 +213,7 @@ impl Member {
         handshake(world, self.conn);
         // What was registered or subscribing on the old connection is gone with it, a consumer being closed too.
         self.closing.clear();
+        self.locating.clear();
         for (_, generation) in std::mem::take(&mut self.registered) {
             self.consumer.on_disconnected(generation, now);
         }
@@ -237,6 +242,17 @@ impl Member {
                 command.seek.get_or_insert_default().request_id = request_id;
                 self.seeking.insert(request_id, generation);
                 write(world, self.conn, &command);
+            }
+            Action::Locate { generation } => {
+                let (consumer_id, request_id) = (self.consumer_id(generation), self.request_id());
+                self.locating.insert(request_id, generation);
+                let locate = CommandGetLastMessageId { consumer_id, request_id, ..Default::default() };
+                let locate = BaseCommand {
+                    r#type: Type::GET_LAST_MESSAGE_ID.into(),
+                    getLastMessageId: locate.into(),
+                    ..Default::default()
+                };
+                write(world, self.conn, &locate);
             }
             Action::Unsubscribe { generation } => {
                 let (consumer_id, request_id) = (self.consumer_id(generation), self.request_id());
@@ -312,6 +328,12 @@ impl Member {
                         unsubscribe.expect("an answer to a subscribe or an unsubscribe");
                         self.unsubscribed.push(Err(refused));
                     }
+                }
+                Type::GET_LAST_MESSAGE_ID_RESPONSE => {
+                    let response = &command.getLastMessageIdResponse;
+                    let generation = self.locating.remove(&response.request_id).expect("an answer to a request");
+                    let position = EntryId::from_proto(&response.consumer_mark_delete_position);
+                    self.consumer.on_located(generation, Ok(position));
                 }
                 Type::MESSAGE => {
                     let generation = self.registered[&command.message.consumer_id];

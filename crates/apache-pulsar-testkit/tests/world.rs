@@ -24,10 +24,10 @@ use apache_pulsar_protocol::proto::command_ack::{AckType, ValidationError};
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{
     BaseCommand, CommandAck, CommandCloseConsumer, CommandConnect, CommandConsumerStats, CommandFlow,
-    CommandPartitionedTopicMetadata, CommandPing, CommandProducer, CommandRedeliverUnacknowledgedMessages,
-    CommandScalableTopicSubscribe, CommandScalableTopicUnsubscribe, CommandSeek, CommandSend, CommandSubscribe,
-    CommandUnsubscribe, CompressionType, IntRange, KeySharedMeta, KeySharedMode, MessageIdData, MessageMetadata,
-    ScalableConsumerType, ServerError, SingleMessageMetadata,
+    CommandGetLastMessageId, CommandPartitionedTopicMetadata, CommandPing, CommandProducer,
+    CommandRedeliverUnacknowledgedMessages, CommandScalableTopicSubscribe, CommandScalableTopicUnsubscribe,
+    CommandSeek, CommandSend, CommandSubscribe, CommandUnsubscribe, CompressionType, IntRange, KeySharedMeta,
+    KeySharedMode, MessageIdData, MessageMetadata, ScalableConsumerType, ServerError, SingleMessageMetadata,
 };
 use apache_pulsar_testkit::decode_all;
 use apache_pulsar_testkit::scalable::World;
@@ -853,6 +853,109 @@ fn an_unknown_consumer_neither_seeks_nor_unsubscribes() {
     let refused = decode_all(&world.output(conn));
     assert_eq!((types(&refused), refused[0].error.error), (vec![Type::ERROR], ServerError::MetadataError));
     assert_eq!(refused[0].error.request_id, 401);
+}
+
+/// A reader's subscription to [`SEGMENT`], from `start` on.
+fn reader(subscription: &str, consumer_id: u64, start: MessageIdData) -> CommandSubscribe {
+    CommandSubscribe {
+        subType: SubType::Exclusive,
+        durable: Some(false),
+        start_message_id: start.into(),
+        ..shared(subscription, consumer_id)
+    }
+}
+
+const EARLIEST: u64 = u64::MAX;
+const LATEST: u64 = i64::MAX as u64;
+
+/// The ledger and the entry of the topic's last message id and of the subscription's mark-delete position, as the
+/// broker tells them to a consumer.
+fn positions(world: &mut World, conn: usize, consumer_id: u64) -> [(u64, u64); 2] {
+    let get = CommandGetLastMessageId { consumer_id, request_id: 500, ..Default::default() };
+    let get =
+        BaseCommand { r#type: Type::GET_LAST_MESSAGE_ID.into(), getLastMessageId: get.into(), ..Default::default() };
+    write(world, conn, &get);
+    let answer = decode_all(&world.output(conn)).remove(0);
+    assert_eq!(answer.r#type, Type::GET_LAST_MESSAGE_ID_RESPONSE, "{answer:?}");
+    let answer = &answer.getLastMessageIdResponse;
+    [&answer.last_message_id, &answer.consumer_mark_delete_position].map(|id| (id.ledgerId, id.entryId))
+}
+
+/// A reader's subscription starts at the entry it names, and goes with its consumer. No consumer of the other kind can
+/// have its name meanwhile, whichever came first.
+#[test]
+fn a_readers_subscription_lasts_as_long_as_its_consumer() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    for _ in 0..3 {
+        publish(&mut world, &["a"]);
+    }
+    let everywhere = |id| MessageIdData { ledgerId: id, entryId: id, ..Default::default() };
+    let refused = |answer: Vec<BaseCommand>| {
+        assert_eq!((types(&answer), answer[0].error.error), (vec![Type::ERROR], ServerError::NotAllowedError));
+    };
+    // The entry after the last one is the next to come.
+    for (start, backlog) in [(everywhere(EARLIEST), 3), (id(1), 2), (id(3), 0), (everywhere(LATEST), 0)] {
+        assert_eq!(types(&subscribe(&mut world, conn, reader(SUB, 1, start))), [Type::SUCCESS]);
+        assert_eq!(world.backlog(TOPIC, 0, SUB), backlog);
+        refused(subscribe(&mut world, conn, shared(SUB, 2)));
+        close(&mut world, conn, 1);
+    }
+    assert_eq!(types(&subscribe(&mut world, conn, shared(SUB, 2))), [Type::SUCCESS]);
+    close(&mut world, conn, 2);
+    refused(subscribe(&mut world, conn, reader(SUB, 1, id(0))));
+}
+
+/// The broker tells where a subscription is with the topic's last message id. The place that a seek moves a reader's to
+/// stays there for it, wherever it asks to start as it comes back, until the segment is unloaded.
+#[test]
+fn a_readers_subscription_waits_for_it_after_a_seek() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    for _ in 0..3 {
+        publish(&mut world, &["a"]);
+    }
+    subscribe(&mut world, conn, reader(SUB, 1, id(2)));
+    assert_eq!(positions(&mut world, conn, 1), [(LEDGER, 2), (LEDGER, 1)]);
+    ack(&mut world, conn, acks(1, vec![id(2)]));
+    assert_eq!(positions(&mut world, conn, 1), [(LEDGER, 2), (LEDGER, 2)]);
+    for (unloaded, mark_delete) in [(false, 0), (true, 1)] {
+        assert_eq!(types(&seek(&mut world, conn, 1, id(1))), [Type::CLOSE_CONSUMER, Type::SUCCESS]);
+        if unloaded {
+            world.unload(TOPIC, 0);
+        }
+        assert_eq!(types(&subscribe(&mut world, conn, reader(SUB, 1, id(2)))), [Type::SUCCESS]);
+        assert_eq!(positions(&mut world, conn, 1)[1], (LEDGER, mark_delete), "unloaded: {unloaded}");
+    }
+}
+
+/// A non-persistent topic keeps no message: each entry goes, with the id 0:0, to the consumers that have permits as it
+/// comes. A seek moves nothing there, and closes no consumer, and there is no last message id.
+#[test]
+fn a_non_persistent_topic_gives_each_entry_as_it_comes() {
+    const TOPIC: &str = "non-persistent://acme/orders/clicks";
+    let mut world = World::default();
+    world.create_legacy_topic(TOPIC, 0);
+    let conn = connected(&mut world);
+    subscribe(&mut world, conn, CommandSubscribe { topic: TOPIC.into(), ..reader(SUB, 1, id(0)) });
+    let publish = |world: &mut World| world.publish_raw(TOPIC, 0, MessageMetadata::default(), "a".into());
+    publish(&mut world);
+    flow(&mut world, conn, 1, 2);
+    assert!(world.output(conn).is_empty(), "it came before the permits");
+    for _ in 0..2 {
+        publish(&mut world);
+        let message = decode_all(&world.output(conn)).remove(0).message;
+        assert_eq!((message.message_id.ledgerId, message.message_id.entryId), (0, 0));
+    }
+    assert_eq!(types(&seek(&mut world, conn, 1, id(0))), [Type::SUCCESS]);
+    let get = CommandGetLastMessageId { consumer_id: 1, request_id: 500, ..Default::default() };
+    let get =
+        BaseCommand { r#type: Type::GET_LAST_MESSAGE_ID.into(), getLastMessageId: get.into(), ..Default::default() };
+    write(&mut world, conn, &get);
+    let refused = decode_all(&world.output(conn));
+    assert_eq!((types(&refused), refused[0].error.error), (vec![Type::ERROR], ServerError::UnknownError));
 }
 
 fn failover(name: &str, consumer_id: u64, priority: i32) -> CommandSubscribe {

@@ -26,6 +26,7 @@ use crate::ErrorKind;
 use crate::config::{ClientBuilder, ThreadSafe};
 use crate::consumer::ConsumerBuilder;
 use crate::producer::ProducerBuilder;
+use crate::reader::ReaderBuilder;
 use crate::{Result, Schema};
 
 /// A Pulsar client. `Send + Sync`, and cheap to clone: clones are the same client.
@@ -55,8 +56,13 @@ impl PulsarClient {
         ConsumerBuilder::new(self.clone(), schema)
     }
 
-    /// Closes the client: every loop closes its producers, its consumers and its connections, then its thread exits.
-    /// Later operations fail with [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
+    /// A reader that decodes values with `schema`. See [`ReaderBuilder`].
+    pub fn new_reader<T: 'static>(&self, schema: Schema<T>) -> ReaderBuilder<T> {
+        ReaderBuilder::new(self.clone(), schema)
+    }
+
+    /// Closes the client: every loop closes its producers, its consumers, its readers and its connections, then its
+    /// thread exits. Later operations fail with [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
         self.core.close().await
     }

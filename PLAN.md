@@ -374,7 +374,7 @@ latest and a stored id, inclusive or not.
 In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
 namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
 and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
-`tests/PORTING-classic.md`, and ports them. Four are in. The first: the ids a consumer hands out name the topic of
+`tests/PORTING-classic.md`, and ports them. Five are in. The first: the ids a consumer hands out name the topic of
 their message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes;
 `with_topic` names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go
 to the partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned
@@ -413,6 +413,15 @@ list otherwise. A broker without watches, or that refuses this one, is asked for
 watches topics too, and can refuse, say nothing, or miss a change. In the checks against 4.0.14 and 5.0.1, the period is
 1,000 minutes, so that only the watch can tell of topics that are created, partitioned or not, and of partitions that
 are added, deleted one by one, and created again.
+
+The fifth: a reader, on one topic or one partition, in the three APIs. It is a consumer whose subscription isn't
+durable, as Java's is, and it acknowledges what it reads. It starts at the earliest position, at the latest, or at a
+message's id, inclusive or not, seeks, and tells whether there is a message to read. Where the latest position is, or
+that of a publish time, it asks the broker before it starts there, so that it keeps its place if it loses its connection
+before its first message. The simulated broker keeps a reader's subscription for as long as a real one does, with the
+position that a seek gave it, and tells that position. The checks against 4.0.14 and 5.0.1 start readers at each kind of
+place, with batches and without; move them by id and by time; unload their topic between two reads, a non-persistent one
+too, and before the first; and look at their subscriptions and cursors, which go as they close.
 
 ### 5. Java's v4 tests
 

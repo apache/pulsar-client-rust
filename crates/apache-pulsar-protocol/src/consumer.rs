@@ -77,6 +77,13 @@
 //!   already ([`reached`]). A reader that starts at the latest position waits, without permits, until the layer above
 //!   tells it the segment's last message id ([`SegmentConsumer::resolve`]): a checkpoint taken before its first
 //!   message then names that message, not the moving latest.
+//! - **Classic readers**, Java v4's ([`ConsumerOptions::reader_start`]), have such a subscription too, but they seek,
+//!   and the layer above acknowledges what they give, so the broker can tell how far they are. They start after a
+//!   message or at it ([`ConsumerOptions::start_inclusive`]), and leave out only what comes before that in its own
+//!   entry: a message of a lower id is a new one, as on a topic that moved to another cluster. Only the broker knows
+//!   where the latest position is, or that of a publish time. A classic reader that starts or seeks there asks it first
+//!   ([`Action::Locate`]), then waits for the messages: if it has to subscribe again before the first one, it goes on
+//!   from the same place.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
@@ -149,9 +156,12 @@ pub struct ConsumerOptions {
     /// How long the first subscribe may keep failing with errors worth retrying, a seek wait for the consumer to
     /// subscribe, and a classic consumer take to get its last message ids.
     pub operation_timeout: Duration,
-    /// Whether the next message after a seek to a message is that one, rather than the one after it: Java v4's
-    /// `startMessageIdInclusive`, for the classic consumer.
+    /// Whether the next message after a seek to a message is that one, rather than the one after it, and so the first
+    /// one of a classic reader that starts at a message: Java v4's `startMessageIdInclusive`, for the classic consumer.
     pub start_inclusive: bool,
+    /// For a classic reader, where it starts: [`EntryId::EARLIEST`], [`EntryId::LATEST`], or a message's id. Its
+    /// subscription isn't durable: it lasts as long as the consumer.
+    pub reader_start: Option<EntryId>,
     /// For a `Key_Shared` subscription, how the consumer takes its share of the keys.
     pub key_shared: KeyShared,
     /// For a `Key_Shared` subscription by key, whether the broker may give a consumer the messages of a key that came
@@ -243,6 +253,7 @@ impl Default for ConsumerOptions {
             schema: None,
             operation_timeout: Duration::from_secs(30),
             start_inclusive: false,
+            reader_start: None,
             key_shared: KeyShared::AutoSplit,
             allow_out_of_order_delivery: false,
             create_topic: true,
@@ -266,6 +277,9 @@ pub enum Action {
     /// those that follow the seek. If the connection goes first, report that, then the seek as
     /// [`RegisterError::Unavailable`].
     Seek { generation: u64, command: Box<BaseCommand> },
+    /// Ask where the subscription of `generation` is, with `CommandGetLastMessageId`, whose answer has its mark-delete
+    /// position. Report that with `on_located`. If the connection goes first, only report that.
+    Locate { generation: u64 },
     /// Send `CommandUnsubscribe` for the subscription of `generation`, and report it done with `on_unsubscribed`. If it
     /// fails, only the application needs to know: the consumer goes on as it was.
     Unsubscribe { generation: u64 },
@@ -288,6 +302,22 @@ pub enum SeekTo {
     PublishTime(u64),
 }
 
+impl SeekTo {
+    /// Where a reader starts that subscribes after the seek. The broker keeps its place for it, wherever it asks to
+    /// start. If it lost that of a publish time, the reader starts from the first message, to miss none.
+    fn start(&self) -> EntryId {
+        match self {
+            SeekTo::Message(id) => *id,
+            SeekTo::PublishTime(_) => EntryId::EARLIEST,
+        }
+    }
+
+    /// Whether only the broker knows where it leads.
+    fn is_for_the_broker_to_tell(&self) -> bool {
+        matches!(self, SeekTo::PublishTime(_)) || *self == SeekTo::Message(EntryId::LATEST)
+    }
+}
+
 /// Why a seek failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeekError {
@@ -295,7 +325,8 @@ pub enum SeekError {
     Closed,
     /// Another seek is under way.
     InProgress,
-    /// The consumer didn't subscribe within the operation timeout: the seek never went out.
+    /// The consumer didn't subscribe within the operation timeout: the seek never went out, or a classic reader
+    /// couldn't learn where it led.
     Timeout,
     /// The broker refused it, or didn't answer: then the subscription may have moved or not.
     Failed(RegisterError),
@@ -343,7 +374,9 @@ enum Seek {
     /// For the consumer to subscribe, until `deadline`.
     Waiting { to: SeekTo, deadline: Instant },
     /// For the broker's answer, on the subscription of `generation`.
-    Sent { to: SeekTo, generation: u64 },
+    Sent { to: SeekTo, generation: u64, deadline: Instant },
+    /// For a classic reader to subscribe again and learn where the broker moved it, until `deadline`.
+    Moved { to: SeekTo, deadline: Instant },
 }
 
 /// Whether a consumer's first permits wait for [`SegmentConsumer::release`].
@@ -367,6 +400,11 @@ enum Link {
     Connecting {
         generation: u64,
     },
+    /// A classic reader subscribed, and waits to learn its place before it starts.
+    Locating {
+        generation: u64,
+        consumer_id: u64,
+    },
     Ready {
         generation: u64,
         consumer_id: u64,
@@ -380,6 +418,22 @@ enum Link {
         generation: u64,
     },
     Closed,
+}
+
+/// Where a classic reader is on its topic.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// Where its next subscription starts: at the last message taken, or where the reader starts, which is
+    /// [`EntryId::LATEST`] until the broker tells where that is.
+    at: EntryId,
+    /// Whether it started at the latest position, or sought it last, and took nothing since.
+    at_latest: bool,
+}
+
+impl Place {
+    fn new(at: EntryId) -> Self {
+        Self { at, at_latest: at == EntryId::LATEST }
+    }
 }
 
 /// An entry, by ledger and entry id.
@@ -441,9 +495,13 @@ pub struct SegmentConsumer {
     paused: bool,
     end_of_topic: bool,
     seek: Option<Seek>,
-    /// The message after which the last seek starts, if it named one: what its entry has up to it is left out.
+    /// The message after which the last seek starts, or the classic reader's next subscription, if they start after
+    /// one: what its entry has up to it is left out.
     start_after: Option<EntryId>,
-    /// A reader's position: the last message taken, or where it starts. `None` for a durable subscription.
+    /// A classic reader's place.
+    place: Option<Place>,
+    /// A reader's position: the last message taken, or where it starts. `None` for a durable subscription, and for a
+    /// classic reader's.
     position: Option<EntryId>,
     /// Why it gave up: a subscribe that failed for good.
     failure: Option<RegisterError>,
@@ -488,11 +546,16 @@ impl SegmentConsumer {
             end_of_topic: false,
             seek: None,
             start_after: None,
+            place: None,
             position: None,
             failure: None,
             closed: false,
             actions: VecDeque::new(),
         };
+        if let Some(start) = consumer.options.reader_start {
+            consumer.place = Some(Place::new(start));
+            consumer.start_after = consumer.last_left_out(start);
+        }
         consumer.actions.push_back(Action::Connect { generation: 1 });
         consumer
     }
@@ -515,10 +578,23 @@ impl SegmentConsumer {
         self.position
     }
 
+    /// Whether a classic reader has messages to take after its place, if the topic's last one is `last`.
+    pub fn is_behind(&self, last: &EntryId) -> bool {
+        let after = self.place.is_some_and(|place| entry_key(last) >= entry_key(&place.at));
+        // The last id of a topic without messages is -1:-1.
+        last.entry_id >= 0 && after && !self.is_left_out(last)
+    }
+
+    /// Whether a classic reader is at the latest position and starts at a message, not after it: then the topic's last
+    /// message is the next one, as in Java v4, if the application asks whether there is one before it takes any.
+    pub fn starts_with_the_last_message(&self) -> bool {
+        self.options.start_inclusive && self.place.is_some_and(|place| place.at_latest)
+    }
+
     /// The generation of its subscription, while it is subscribed.
     pub fn subscription(&self) -> Option<u64> {
         match self.link {
-            Link::Ready { generation, .. } => Some(generation),
+            Link::Ready { generation, .. } | Link::Locating { generation, .. } => Some(generation),
             _ => None,
         }
     }
@@ -536,6 +612,12 @@ impl SegmentConsumer {
                 .map(|(key, value)| KeyValue { key: key.clone(), value: value.clone(), ..Default::default() })
                 .collect()
         };
+        // The broker may have moved a classic reader already where a seek leads, before it answered.
+        let place = self.place.map(|place| match self.seek {
+            Some(Seek::Sent { to, .. } | Seek::Moved { to, .. }) => to.start(),
+            _ => place.at,
+        });
+        let start = self.position.or(place);
         let subscribe = CommandSubscribe {
             topic: self.topic.to_string(),
             subscription: self.options.subscription.clone(),
@@ -550,8 +632,8 @@ impl SegmentConsumer {
             subscription_properties: key_values(&self.options.subscription_properties),
             keySharedMeta: (self.options.sub_type == SubType::Key_Shared).then(|| self.key_shared_meta()).into(),
             // A reader's subscription lasts as long as its consumer, and starts after its position.
-            durable: self.position.map(|_| false),
-            start_message_id: self.position.map(|position| position.to_proto()).into(),
+            durable: start.map(|_| false),
+            start_message_id: start.map(|start| start.to_proto()).into(),
             force_topic_creation: (!self.options.create_topic).then_some(false),
             consumer_epoch: Some(self.epoch),
             ..Default::default()
@@ -599,7 +681,7 @@ impl SegmentConsumer {
         // A reader at the latest position waits for where that is, and a consumer whose seek is out for whether the
         // subscription moved.
         if self.position != Some(EntryId::LATEST) && !self.is_seek_out() {
-            self.start(generation, consumer_id);
+            self.locate_or_start(generation, consumer_id);
         }
     }
 
@@ -611,6 +693,41 @@ impl SegmentConsumer {
         if current == generation && self.position == Some(EntryId::LATEST) {
             self.position = Some(position);
             self.start(generation, consumer_id);
+        }
+    }
+
+    /// Starts on the subscription of `generation`: at once, unless a classic reader has to learn its place first. A
+    /// non-persistent topic has no places.
+    fn locate_or_start(&mut self, generation: u64, consumer_id: u64) {
+        let unknown = self.persistent && self.place.is_some_and(|place| place.at == EntryId::LATEST);
+        if unknown || matches!(self.seek, Some(Seek::Moved { .. })) {
+            self.link = Link::Locating { generation, consumer_id };
+            self.actions.push_back(Action::Locate { generation });
+        } else {
+            self.start(generation, consumer_id);
+        }
+    }
+
+    /// The subscription of `generation`, a classic reader's, is at `position`: every message up to there counts as
+    /// acknowledged. The reader's place is the entry after it, and it starts. If the broker didn't tell, it starts all
+    /// the same, and asks again the next time it subscribes. But a seek fails then: the reader may be anywhere.
+    pub fn on_located(&mut self, generation: u64, position: Result<EntryId, RegisterError>) {
+        let Link::Locating { generation: current, consumer_id } = self.link else { return };
+        if current != generation {
+            return;
+        }
+        self.link = Link::Ready { generation, consumer_id };
+        let sought = matches!(self.seek, Some(Seek::Moved { .. }));
+        if let Some(Seek::Moved { to, .. }) = self.seek {
+            self.seek = None;
+            self.moved(to);
+        }
+        if let (Some(place), Ok(position)) = (&mut self.place, &position) {
+            place.at = EntryId { entry_id: position.entry_id + 1, ..*position };
+        }
+        self.start(generation, consumer_id);
+        if sought {
+            self.actions.push_back(Action::Sought(position.map(drop).map_err(SeekError::Failed)));
         }
     }
 
@@ -692,7 +809,8 @@ impl SegmentConsumer {
     }
 
     /// Queues the messages of an entry for the application, less those a reader read before it subscribed, those up to
-    /// the message a seek went after, and the duplicates of messages acknowledged already. They count as taken.
+    /// the message a seek or a classic reader started after, and the duplicates of messages acknowledged already. They
+    /// count as taken.
     fn receive(&mut self, messages: Vec<ReceivedMessage>) {
         let Some(EntryId { batch_size, .. }) = messages.first().map(|message| message.id.entry) else { return };
         let key = entry_key(&messages[0].id.entry);
@@ -701,8 +819,7 @@ impl SegmentConsumer {
         let queued = self.incoming.len();
         for message in messages {
             let id = &message.id.entry;
-            let read = self.position.is_some_and(|position| reached(&position, id))
-                || self.start_after.is_some_and(|start| entry_key(&start) == key && reached(&start, id));
+            let read = self.position.is_some_and(|position| reached(&position, id)) || self.is_left_out(id);
             let acknowledged = whole
                 || self.is_covered(id)
                 || part.zip(index_in_batch(id)).is_some_and(|(left, index)| !left.contains(index));
@@ -722,6 +839,25 @@ impl SegmentConsumer {
             given.filter_map(|message| index_in_batch(&message.id.entry)).for_each(|index| left.insert(index));
             *self.left_of(key, batch_size) = left;
         }
+    }
+
+    /// Whether a message is left out: it is in the entry that the last seek, or a classic reader's subscription,
+    /// started after, and not after that.
+    fn is_left_out(&self, id: &EntryId) -> bool {
+        self.start_after.is_some_and(|start| entry_key(&start) == entry_key(id) && reached(&start, id))
+    }
+
+    /// The last message to leave out, of its entry, for the next message to follow `id`, or to be the one at `id`
+    /// ([`ConsumerOptions::start_inclusive`]): the one before it in its batch then. A non-persistent topic gives every
+    /// message the same id.
+    fn last_left_out(&self, id: EntryId) -> Option<EntryId> {
+        if !self.persistent {
+            return None;
+        }
+        if !self.options.start_inclusive {
+            return Some(id);
+        }
+        (id.batch_index > 0).then(|| EntryId { batch_index: id.batch_index - 1, ..id })
     }
 
     /// The broker says, for the consumer of `generation`, whether it is the active consumer of its Failover
@@ -747,7 +883,9 @@ impl SegmentConsumer {
     /// The consumer of `generation` lost its connection, or the broker closed it.
     pub fn on_disconnected(&mut self, generation: u64, now: Instant) {
         match self.link {
-            Link::Ready { generation: current, .. } if current == generation => {
+            Link::Ready { generation: current, .. } | Link::Locating { generation: current, .. }
+                if current == generation =>
+            {
                 // The broker delivers them again.
                 self.incoming.clear();
                 self.retry_later(now);
@@ -778,6 +916,12 @@ impl SegmentConsumer {
         let message = self.incoming.pop_front()?;
         if let Some(position) = &mut self.position {
             *position = message.id.entry;
+        }
+        if self.persistent
+            && let Some(place) = &mut self.place
+        {
+            *place = Place::new(message.id.entry);
+            self.start_after = Some(message.id.entry);
         }
         self.ack_timeout.hold(entry_key(&message.id.entry));
         self.taken += 1;
@@ -930,9 +1074,9 @@ impl SegmentConsumer {
 
     /// Moves the subscription, as Java v4's `seek` does. [`Action::Sought`] tells how it went, unless it is refused here:
     /// the consumer is closed, or another seek is under way. If the consumer isn't subscribed, the seek waits until it is,
-    /// for the operation timeout at most.
+    /// for the operation timeout at most. A classic reader seeks too, and is done once it knows its new place.
     ///
-    /// For the classic consumer: neither a reader's position nor what a V5 consumer drains follows it.
+    /// For the classic consumer and reader: neither a V5 reader's position nor what a V5 consumer drains follows it.
     pub fn seek(&mut self, to: SeekTo, now: Instant) -> Result<(), SeekError> {
         if matches!(self.link, Link::Abandoned { .. } | Link::Closing { .. } | Link::Closed) {
             return Err(SeekError::Closed);
@@ -947,8 +1091,9 @@ impl SegmentConsumer {
 
     /// Sends the seek waiting, if there is one and the consumer is subscribed.
     fn send_seek(&mut self) {
-        if let (Some(Seek::Waiting { to, .. }), Link::Ready { generation, consumer_id }) = (self.seek, self.link) {
-            self.seek = Some(Seek::Sent { to, generation });
+        if let (Some(Seek::Waiting { to, deadline }), Link::Ready { generation, consumer_id }) = (self.seek, self.link)
+        {
+            self.seek = Some(Seek::Sent { to, generation, deadline });
             self.actions.push_back(Action::Seek { generation, command: Box::new(seek(consumer_id, &to)) });
         }
     }
@@ -960,27 +1105,22 @@ impl SegmentConsumer {
 
     /// How the seek sent on the subscription of `generation` went.
     pub fn on_sought(&mut self, generation: u64, result: Result<(), RegisterError>) {
-        let Some(Seek::Sent { to, generation: sent }) = self.seek else { return };
+        let Some(Seek::Sent { to, generation: sent, deadline }) = self.seek else { return };
         if sent != generation {
+            return;
+        }
+        let closed = self.subscription() != Some(generation);
+        if result.is_ok() && closed && self.persistent && self.place.is_some() && to.is_for_the_broker_to_tell() {
+            self.seek = Some(Seek::Moved { to, deadline });
+            // Subscribed again before the answer came.
+            if let Link::Ready { generation: current, consumer_id } = self.link {
+                self.locate_or_start(current, consumer_id);
+            }
             return;
         }
         self.seek = None;
         if result.is_ok() {
-            // The broker delivers from the new position on, whatever was acknowledged before.
-            self.acks.clear();
-            self.batch_acks.clear();
-            self.unacked.clear();
-            self.cumulative = None;
-            self.cumulative_sent = None;
-            self.end_of_topic = false;
-            self.start_after = match to {
-                SeekTo::Message(id) if self.persistent && !self.options.start_inclusive => Some(id),
-                // The one before it in its batch.
-                SeekTo::Message(id) if self.persistent && id.batch_index > 0 => {
-                    Some(EntryId { batch_index: id.batch_index - 1, ..id })
-                }
-                _ => None,
-            };
+            self.moved(to);
         }
         match self.link {
             // Still subscribed: the broker refused it, closed only the active consumer of a Failover subscription, which
@@ -998,17 +1138,32 @@ impl SegmentConsumer {
                 }
             }
             // Subscribed again before the answer came.
-            Link::Ready { generation: current, consumer_id } => self.start(current, consumer_id),
+            Link::Ready { generation: current, consumer_id } => self.locate_or_start(current, consumer_id),
             _ => {}
         }
         self.actions.push_back(Action::Sought(result.map_err(SeekError::Failed)));
+    }
+
+    /// The broker moved the subscription: it delivers from the new position on, whatever was acknowledged before.
+    fn moved(&mut self, to: SeekTo) {
+        self.acks.clear();
+        self.batch_acks.clear();
+        self.unacked.clear();
+        self.cumulative = None;
+        self.cumulative_sent = None;
+        self.end_of_topic = false;
+        self.start_after = match to {
+            SeekTo::Message(id) => self.last_left_out(id),
+            SeekTo::PublishTime(_) => None,
+        };
+        self.place = self.place.map(|_| Place::new(to.start()));
     }
 
     /// Removes the subscription, as Java v4's `unsubscribe` does. The broker refuses it unless this is the subscription's
     /// last consumer. Once it is done, the consumer is closed.
     pub fn unsubscribe(&mut self) -> Result<(), UnsubscribeError> {
         match self.link {
-            Link::Ready { generation, .. } => {
+            Link::Ready { generation, .. } | Link::Locating { generation, .. } => {
                 self.actions.push_back(Action::Unsubscribe { generation });
                 Ok(())
             }
@@ -1089,7 +1244,7 @@ impl SegmentConsumer {
         self.nacks.clear();
         self.ack_timeout.clear();
         match self.link {
-            Link::Ready { generation, .. } => {
+            Link::Ready { generation, .. } | Link::Locating { generation, .. } => {
                 self.flush_acks();
                 self.link = Link::Closing { generation };
                 self.actions.push_back(Action::CloseConsumer { generation });
@@ -1115,7 +1270,7 @@ impl SegmentConsumer {
         };
         let nack = self.nacks.values().min().copied();
         let seek = match self.seek {
-            Some(Seek::Waiting { deadline, .. }) => Some(deadline),
+            Some(Seek::Waiting { deadline, .. } | Seek::Moved { deadline, .. }) => Some(deadline),
             _ => None,
         };
         [retry, self.ack_deadline, nack, self.ack_timeout.next_tick(), seek].into_iter().flatten().min()
@@ -1128,10 +1283,12 @@ impl SegmentConsumer {
         let mut due = self.ack_timeout.expire(now);
         due.extend(self.nacks.extract_if(.., |_, at| *at <= now).map(|(key, _)| key));
         self.redeliver_entries(due);
-        if let Some(Seek::Waiting { deadline, .. }) = self.seek
+        if let Some(Seek::Waiting { to, deadline } | Seek::Moved { to, deadline }) = self.seek
             && deadline <= now
         {
-            self.seek = None;
+            if matches!(self.seek.take(), Some(Seek::Moved { .. })) {
+                self.moved(to);
+            }
             self.actions.push_back(Action::Sought(Err(SeekError::Timeout)));
         }
         if let Link::Idle { retry_at } = self.link
@@ -1148,6 +1305,10 @@ impl SegmentConsumer {
     }
 
     fn retry_later(&mut self, now: Instant) {
+        // The broker may have lost the place that a seek moved a classic reader to: it seeks again.
+        if let Some(Seek::Moved { to, deadline }) = self.seek {
+            self.seek = Some(Seek::Waiting { to, deadline });
+        }
         let delay = self.backoff.next_delay(self.jitter.next());
         self.link = Link::Idle { retry_at: now + delay };
     }

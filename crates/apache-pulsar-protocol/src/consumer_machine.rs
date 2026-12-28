@@ -89,6 +89,8 @@ pub enum Ask {
     /// The segment's last message id, with `CommandGetLastMessageId`. The answer carries `call`, for a consumer that
     /// asks more than once at a time.
     LastMessageId { call: u64 },
+    /// Where the subscription is: its mark-delete position, which the answer to `CommandGetLastMessageId` has too.
+    Position,
     /// To move the subscription: the `CommandSeek` to send.
     Seek(Box<BaseCommand>),
     /// To remove the subscription, with `CommandUnsubscribe`.
@@ -100,6 +102,8 @@ pub enum Ask {
 pub enum Answer {
     /// The id, or why the broker didn't give it.
     LastMessageId { call: u64, id: Result<EntryId, RegisterError> },
+    /// The position, or why the broker didn't give it.
+    Position(Result<EntryId, RegisterError>),
     /// The broker moved the subscription, or why the seek failed.
     Sought(Result<(), RegisterError>),
     /// The broker removed the subscription, or why the unsubscribe failed.
@@ -167,8 +171,9 @@ pub trait Machine {
     fn next_message(&mut self) -> Option<ReceivedMessage>;
 
     /// A message reached the application. Returns what to pass to [`Machine::undeliver`] if it comes back: for a
-    /// Checkpoint consumer, what its checkpoint named for the message's segment before it.
-    fn deliver(&mut self, _message: &ReceivedMessage) -> Option<EntryId> {
+    /// Checkpoint consumer, what its checkpoint named for the message's segment before it. `now` tells the time, which
+    /// most consumers don't need for each message.
+    fn deliver(&mut self, _message: &ReceivedMessage, _now: impl FnOnce() -> Instant) -> Option<EntryId> {
         None
     }
 
