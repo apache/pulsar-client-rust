@@ -954,8 +954,8 @@ impl Machine for CheckpointConsumer {
         }
     }
 
-    fn poll_timeout(&self) -> Option<Instant> {
-        self.poll_timeout()
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        CheckpointConsumer::poll_timeout(self)
     }
 
     fn handle_timeout(&mut self, now: Instant) {

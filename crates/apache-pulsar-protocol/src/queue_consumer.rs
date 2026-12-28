@@ -497,8 +497,8 @@ impl Machine for QueueConsumer {
         self.next_message()
     }
 
-    fn poll_timeout(&self) -> Option<Instant> {
-        self.poll_timeout()
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        QueueConsumer::poll_timeout(self)
     }
 
     fn handle_timeout(&mut self, now: Instant) {

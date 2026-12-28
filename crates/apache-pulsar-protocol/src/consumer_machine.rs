@@ -165,7 +165,7 @@ pub trait Machine {
     }
 
     /// When [`Machine::handle_timeout`] must be called next.
-    fn poll_timeout(&self) -> Option<Instant>;
+    fn poll_timeout(&mut self) -> Option<Instant>;
 
     /// Lets time pass.
     fn handle_timeout(&mut self, now: Instant);
