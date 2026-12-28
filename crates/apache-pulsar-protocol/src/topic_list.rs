@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The topics of a namespace, as a broker lists them (`CommandGetTopicsOfNamespace`), and their names, for a classic
-//! consumer on the topics that match a pattern (docs/9-classic-api.md §6.3).
+//! The topics of a namespace, as a broker lists them (`CommandGetTopicsOfNamespace`) or watches them
+//! (`CommandWatchTopicList`), and their names, for a classic consumer on the topics that match a pattern
+//! (docs/9-classic-api.md §6.3).
 
 use crate::proto::command_get_topics_of_namespace::Mode;
 
@@ -34,6 +35,16 @@ pub struct ListTopics {
     pub hash: Option<String>,
     /// The consumer's properties.
     pub properties: Vec<(String, String)>,
+}
+
+impl ListTopics {
+    /// The topic whose lookup finds the broker to watch them on. Any broker can: a name made from the pattern, as in
+    /// Java, spreads the watches over them.
+    pub fn lookup_topic(&self) -> String {
+        // From the last `/` on: a name takes no other.
+        let name = self.pattern.rsplit_once('/').map_or(&*self.pattern, |(_, name)| name);
+        format!("persistent://{}/{name}", self.namespace)
+    }
 }
 
 /// The broker's answer to [`ListTopics`].
@@ -64,6 +75,22 @@ pub fn partition_of(topic: &str) -> Option<(&str, i32)> {
     Some((partitioned, index))
 }
 
+/// Whether the brokers keep `topic`, by its full name, for themselves: Java's `SystemTopicNames.isSystemTopic`. They
+/// list none of these, but up to 4.0.8, their watches tell of them.
+pub fn is_system_topic(topic: &str) -> bool {
+    const SUFFIXES: [&str; 5] = [
+        "/__change_events",
+        "/__transaction_buffer_snapshot",
+        "/__transaction_buffer_snapshot_segments",
+        "/__transaction_buffer_snapshot_indexes",
+        "__transaction_pending_ack",
+    ];
+    const PREFIXES: [&str; 2] =
+        ["persistent://pulsar/system/transaction_coordinator_assign", "persistent://pulsar/system/__transaction_log_"];
+    let topic = partition_of(topic).map_or(topic, |(topic, _)| topic);
+    SUFFIXES.iter().any(|suffix| topic.ends_with(suffix)) || PREFIXES.iter().any(|prefix| topic.starts_with(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +111,46 @@ mod tests {
             ("orders-partition-2147483648", None),
         ] {
             assert_eq!(partition_of(topic), partition, "{topic}");
+        }
+    }
+
+    /// Java's `SystemTopicNamesTest.testIsTopicPoliciesSystemTopic`, and the topics of transactions.
+    #[test]
+    fn the_brokers_own_topics_are_known_by_their_names() {
+        for (topic, is_system) in [
+            ("persistent://public/default/__change_events", true),
+            ("persistent://public/default/__change_events-partition-0", true),
+            ("persistent://random-tenant/random-ns/__change_events", true),
+            ("persistent://random-tenant/random-ns/__change_events-partition-1", true),
+            ("persistent://public/default/not_really__change_events", false),
+            ("persistent://public/default/__change_events-diff-suffix", false),
+            ("persistent://a/b/not_really__change_events", false),
+            ("persistent://acme/sales/__transaction_buffer_snapshot", true),
+            ("persistent://acme/sales/__transaction_buffer_snapshot_segments-partition-2", true),
+            ("persistent://acme/sales/__transaction_buffer_snapshot_indexes", true),
+            ("persistent://acme/sales/orders-billing__transaction_pending_ack", true),
+            ("persistent://pulsar/system/transaction_coordinator_assign-partition-0", true),
+            ("persistent://pulsar/system/__transaction_log_0", true),
+            ("persistent://acme/sales/__transaction_log_0", false),
+            ("persistent://acme/sales/orders", false),
+        ] {
+            assert_eq!(is_system_topic(topic), is_system, "{topic}");
+        }
+    }
+
+    /// Java's `TopicsPatternTest.testTopicLookupNameForTopicListWatcherPlacement`, and patterns that Java's client
+    /// takes for a name of another namespace, or for none.
+    #[test]
+    fn a_watch_is_placed_by_its_pattern() {
+        for (namespace, pattern, topic) in [
+            ("tenant/namespace", r"tenant/namespace/topic-.*(\d+)?", r"persistent://tenant/namespace/topic-.*(\d+)?"),
+            ("acme/sales", "^acme/sales/orders$", "persistent://acme/sales/orders$"),
+            ("acme/sales", "acme/sales/orders|acme/sales/returns", "persistent://acme/sales/returns"),
+            ("public/default", ".*", "persistent://public/default/.*"),
+        ] {
+            let (namespace, pattern) = (namespace.into(), pattern.into());
+            let listing = ListTopics { namespace, mode: Mode::PERSISTENT, pattern, hash: None, properties: Vec::new() };
+            assert_eq!(listing.lookup_topic(), topic);
         }
     }
 

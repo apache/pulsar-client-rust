@@ -67,6 +67,13 @@
 //!   subscribe, as above. Later, it leaves the topic out until the next list, as does a topic that is deleted. With no
 //!   topic at all, the consumer waits for one: it closes only as the application closes it, or removes the
 //!   subscription.
+//! - **The watch on those topics** ([`Action::WatchTopics`]), if they are the persistent ones: once it has subscribed,
+//!   the consumer has a broker tell it at once of each topic that comes or goes. Every period, it still asks for them
+//!   all: through the watch if the broker takes that, and of any broker if not, or if that one refuses or doesn't
+//!   answer. It asks a second after an update too, if its topics aren't those that the broker has: one of them missed
+//!   a change, or a topic refused the consumer. What the watch answers can bring topics, but if it lacks some of the
+//!   consumer's, a list must tell that they are gone. A watch that is lost, or can't open, opens again after a backoff,
+//!   unless the broker refused the first for good: then there is none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
@@ -75,16 +82,18 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::backoff::{Backoff, Jitter};
 use crate::consumer::{
     self, ConsumerOptions, LastMessageIdsError, NotOwned, SeekError, SeekTo, SegmentConsumer, UnsubscribeError,
 };
-use crate::consumer_machine::{Action, Answer, Ask, Machine};
+use crate::consumer_machine::{Action, Answer, Ask, Machine, WatchEvent};
 use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::message_id::EntryId;
 use crate::producer::RegisterError;
+use crate::proto::command_get_topics_of_namespace::Mode;
 use crate::proto::{BaseCommand, CommandMessage, ServerError};
-use crate::topic_list::{ListTopics, TopicList, partition_of, topics_hash};
+use crate::topic_list::{ListTopics, TopicList, is_system_topic, partition_of, topics_hash};
 
 /// How a [`ClassicConsumer`] consumes its partitioned topics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +128,67 @@ impl Pattern {
     fn pick(&self, list: TopicList) -> BTreeSet<String> {
         let TopicList { topics, filtered, .. } = list;
         topics.into_iter().filter(|topic| filtered || (self.matches)(topic)).collect()
+    }
+}
+
+/// How long after an update from the watch the consumer compares its topics with the broker's: what else changes comes
+/// meanwhile, and many updates cost one comparison.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// The watch on the topics that match the pattern ([`Action::WatchTopics`]).
+#[derive(Debug)]
+struct Watch {
+    state: WatchState,
+    /// It was open once.
+    opened: bool,
+    backoff: Backoff,
+    jitter: Jitter,
+    /// The hash of the broker's topics, and when to compare it with that of the consumer's: the last update's, or that
+    /// of an answer that came during an unsubscribe.
+    told: Option<(String, Instant)>,
+}
+
+#[derive(Debug)]
+enum WatchState {
+    /// To open at `retry_at`, or once the consumer has subscribed.
+    Closed {
+        retry_at: Option<Instant>,
+    },
+    Opening,
+    /// `rechecks`: the broker takes a check of the topics through it. `checking`: one is under way.
+    Open {
+        rechecks: bool,
+        checking: bool,
+    },
+}
+
+impl Watch {
+    fn new(now: Instant) -> Self {
+        Self {
+            state: WatchState::Closed { retry_at: None },
+            opened: false,
+            backoff: Backoff::default(),
+            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            told: None,
+        }
+    }
+
+    /// There is none now: to open again after the backoff.
+    fn retry(&mut self, now: Instant) {
+        self.told = None;
+        let delay = self.backoff.next_delay(self.jitter.next());
+        self.state = WatchState::Closed { retry_at: Some(now + delay) };
+    }
+
+    fn is_checking(&self) -> bool {
+        matches!(self.state, WatchState::Open { checking: true, .. })
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        match self.state {
+            WatchState::Closed { retry_at } => retry_at,
+            _ => self.told.as_ref().map(|(_, at)| *at),
+        }
     }
 }
 
@@ -201,6 +271,8 @@ pub struct ClassicConsumer {
     looking_up: usize,
     /// Whether the topics that [`Action::ListTopics`] asked for are still to come.
     listing: bool,
+    /// The watch on the topics that match the pattern, if a broker may have one.
+    watch: Option<Watch>,
     /// The first subscribe, while it is under way.
     subscribing: Option<Pending<RegisterError>>,
     /// Why it failed, until the consumer is closed, and [`Action::Subscribed`] tells.
@@ -251,8 +323,8 @@ impl ClassicConsumer {
 
     /// A consumer on the topics that match `pattern`, subscribing on those of `topics` now: what the broker answered
     /// [`Pattern::listing`]. Poll [`Machine::poll_action`] for [`Action::Subscribed`]: with no topic to subscribe on,
-    /// it is there at once. The partitions of a topic, found together, hold `total_queue_size` messages in all, at
-    /// most.
+    /// it is there at once. The partitions of a topic hold `total_queue_size` messages in all, at most, of those found
+    /// together: each holds its share as if the last of them were the topic's last.
     pub fn with_pattern(
         options: ConsumerOptions,
         pattern: Pattern,
@@ -264,11 +336,13 @@ impl ClassicConsumer {
         let partitioning = Partitioning { total_queue_size, update_interval: Some(pattern.period) };
         let mut classic = Self::without_topics(options, partitioning);
         classic.next_lookup = Some(now + pattern.period);
+        // The brokers watch the persistent topics only.
+        classic.watch = (pattern.listing.mode == Mode::PERSISTENT).then(|| Watch::new(now));
         let topics = pattern.pick(topics);
         classic.pattern = Some(pattern);
         classic.add_topics(topics, Some(0), now);
         if classic.partitions.is_empty() {
-            classic.actions.push_back(Action::Subscribed(Ok(())));
+            classic.finish_subscribe(Ok(()));
         } else {
             classic.subscribing = Some(Pending::new(classic.partitions.len()));
         }
@@ -288,6 +362,7 @@ impl ClassicConsumer {
             lookups: VecDeque::new(),
             looking_up: 0,
             listing: false,
+            watch: None,
             subscribing: None,
             failure: None,
             closing: false,
@@ -314,16 +389,18 @@ impl ClassicConsumer {
     }
 
     /// Subscribes on those of `topics` that it isn't on yet, by topic, then by partition: in the group `group`, or
-    /// without one, the partitions of each topic in a group of their own.
+    /// without one, the partitions of each topic in a group of their own. It takes none of the brokers' own.
     fn add_topics(&mut self, topics: BTreeSet<String>, group: Option<u64>, now: Instant) {
         let mut found: BTreeMap<String, Vec<(i32, String)>> = BTreeMap::new();
-        for name in topics {
+        for name in topics.into_iter().filter(|topic| !is_system_topic(topic)) {
             let (topic, index) = partition_of(&name).unwrap_or((&name, -1));
             found.entry(topic.to_string()).or_default().push((index, name));
         }
         for mut partitions in found.into_values() {
             partitions.sort_unstable();
-            let share = self.partition_queue_size(partitions.len() as u32);
+            // The topic has as many as the last one's index says, though they may come one at a time.
+            let last = partitions.last().map_or(0, |(index, _)| (*index).max(0) as u32);
+            let share = self.partition_queue_size(last + 1);
             let group = group.unwrap_or(self.next_segment);
             for (index, name) in partitions {
                 if !self.segments.contains_key(&name) {
@@ -664,7 +741,10 @@ impl ClassicConsumer {
         let group = partition.group;
         let result = match result {
             // The topic is gone since the broker listed it: the pattern matches one less.
-            Err(RegisterError::Server { error: ServerError::TopicNotFound, .. }) if self.pattern.is_some() => Ok(()),
+            Err(RegisterError::Server { error: ServerError::TopicNotFound, .. }) if self.pattern.is_some() => {
+                self.forget(segment);
+                Ok(())
+            }
             result => result.map_err(|error| naming(error, partition.consumer.topic())),
         };
         match (&mut self.subscribing, result) {
@@ -683,7 +763,10 @@ impl ClassicConsumer {
     fn finish_subscribe(&mut self, result: Result<(), RegisterError>) {
         self.subscribing = None;
         match result {
-            Ok(()) => self.actions.push_back(Action::Subscribed(Ok(()))),
+            Ok(()) => {
+                self.actions.push_back(Action::Subscribed(Ok(())));
+                self.open_watch();
+            }
             Err(error) => {
                 self.failure = Some(error);
                 self.close();
@@ -723,6 +806,59 @@ impl ClassicConsumer {
     /// does only while it is ready.
     fn takes_partitions(&self) -> bool {
         self.subscribing.is_none() && self.unsubscribe.is_none() && !self.is_closed()
+    }
+
+    /// The hash of the topics that it has.
+    fn hash(&self) -> String {
+        topics_hash(self.segments.keys().map(String::as_str))
+    }
+
+    /// What asks for the topics that match the pattern, with the hash of those that it has.
+    fn to_list(&self) -> ListTopics {
+        let pattern = self.pattern.as_ref().expect("a consumer on a pattern");
+        ListTopics { hash: Some(self.hash()), ..pattern.listing.clone() }
+    }
+
+    /// Asks for a list of the topics that match the pattern, from any broker.
+    fn list(&mut self) {
+        self.listing = true;
+        self.actions.push_back(Action::ListTopics(self.to_list()));
+    }
+
+    /// Asks for the topics that match the pattern: through the watch, if it can.
+    fn check(&mut self) {
+        let Some(Watch { state: WatchState::Open { rechecks: true, checking }, .. }) = &mut self.watch else {
+            return self.list();
+        };
+        *checking = true;
+        self.actions.push_back(Action::WatchTopics(self.to_list()));
+    }
+
+    /// Whether topics that it asked for are still to come.
+    fn is_checking(&self) -> bool {
+        self.listing || self.watch.as_ref().is_some_and(Watch::is_checking)
+    }
+
+    /// Opens the watch, if a broker may have one.
+    fn open_watch(&mut self) {
+        let Some(watch) = &mut self.watch else { return };
+        watch.state = WatchState::Opening;
+        self.actions.push_back(Action::WatchTopics(self.to_list()));
+    }
+
+    /// Opens the watch again once it is time, and compares the hash that an update came with to that of the topics it
+    /// has: if they differ, the consumer or the broker missed a change, or a topic refused the consumer, and it checks.
+    fn handle_watch_timeout(&mut self, now: Instant) {
+        let busy = self.is_checking() || !self.takes_partitions();
+        let Some(watch) = self.watch.as_mut().filter(|watch| watch.poll_timeout().is_some_and(|at| at <= now)) else {
+            return;
+        };
+        match watch.told.take() {
+            None => self.open_watch(),
+            Some((hash, _)) if busy => watch.told = Some((hash, now + SETTLE)),
+            Some((hash, _)) if hash != self.hash() => self.check(),
+            Some(_) => {}
+        }
     }
 
     /// Grants the partitions of `group` their first permits, once none of them still subscribes: once they all
@@ -771,6 +907,7 @@ impl Machine for ClassicConsumer {
     fn close(&mut self) {
         self.closing = true;
         self.subscribing = None;
+        self.watch = None;
         self.on_each(SegmentConsumer::close);
         self.finish_close();
     }
@@ -865,7 +1002,8 @@ impl Machine for ClassicConsumer {
         let lookup = self.next_lookup.filter(|_| !self.is_closed());
         let calls = self.last_ids.values().map(|ids| ids.deadline);
         let partitions = self.due.first().map(|(due, _)| *due);
-        partitions.into_iter().chain(lookup).chain(calls).min()
+        let watch = self.watch.as_ref().and_then(Watch::poll_timeout);
+        partitions.into_iter().chain(lookup).chain(calls).chain(watch).min()
     }
 
     /// Lets time pass for the partitions' consumers that have something to do by now, and for the calls for the last
@@ -881,16 +1019,14 @@ impl Machine for ClassicConsumer {
         self.fail_last_ids(LastMessageIdsError::Timeout, |_, ids| ids.deadline <= now);
         if self.next_lookup.is_some_and(|at| at <= now) {
             self.next_lookup = self.partitioning.update_interval.map(|interval| now + interval);
-            if self.takes_partitions() && self.lookups.is_empty() && self.looking_up == 0 && !self.listing {
+            if self.takes_partitions() && self.lookups.is_empty() && self.looking_up == 0 && !self.is_checking() {
                 self.lookups.extend(self.partitioned.keys().cloned());
-                if let Some(pattern) = &self.pattern {
-                    self.listing = true;
-                    let hash = topics_hash(self.segments.keys().map(String::as_str));
-                    let listing = ListTopics { hash: Some(hash), ..pattern.listing.clone() };
-                    self.actions.push_back(Action::ListTopics(listing));
+                if self.pattern.is_some() {
+                    self.check();
                 }
             }
         }
+        self.handle_watch_timeout(now);
     }
 
     fn poll_action(&mut self) -> Option<Action> {
@@ -916,14 +1052,73 @@ impl Machine for ClassicConsumer {
     }
 
     /// Closes the consumers of the topics that no longer match the pattern, or are gone, and subscribes on those that
-    /// match since. Without a list, it waits for the next one.
+    /// match since. If the watch told of the topics since it asked for the list, this may be older, and counts for
+    /// nothing. Without a list, it waits for the next.
     fn on_topics(&mut self, topics: Option<TopicList>, now: Instant) {
-        self.listing = false;
-        let Some(list) = topics.filter(|list| list.changed && self.takes_partitions()) else { return };
+        let asked = std::mem::take(&mut self.listing);
+        let Some(list) = topics.filter(|list| asked && list.changed && self.takes_partitions()) else { return };
         let topics = self.pattern.as_ref().expect("the pattern that asked").pick(list);
         let held = self.partitions.iter().filter(|(_, partition)| !partition.dropped);
         let gone = held.filter(|(_, partition)| !topics.contains(partition.consumer.topic()));
         self.drop_segments(gone.map(|(segment, _)| *segment).collect());
         self.add_topics(topics, None, now);
+    }
+
+    fn on_watch(&mut self, event: WatchEvent, now: Instant) {
+        let takes = self.takes_partitions();
+        // Closed, the consumer has none.
+        let Some(watch) = &mut self.watch else { return };
+        match event {
+            WatchEvent::Listed { topics, hash, rechecks } => {
+                watch.state = WatchState::Open { rechecks, checking: false };
+                watch.opened = true;
+                watch.backoff.reset();
+                watch.told = None;
+                self.listing = false;
+                if !takes {
+                    // To compare once the unsubscribe is over, if it fails.
+                    watch.told = Some((hash, now + SETTLE));
+                    return;
+                }
+                self.add_topics(topics.into_iter().collect(), None, now);
+                if hash != self.hash() {
+                    // Some of its topics may be gone. But a 4.0 broker that can't read the topics for a check answers
+                    // without them.
+                    self.list();
+                }
+            }
+            WatchEvent::Changed { added, removed, hash } => {
+                // A list that is still to come counts for nothing: it may be older.
+                let missed = std::mem::take(&mut self.listing) || !takes;
+                if missed || matches!(watch.state, WatchState::Open { rechecks: true, .. }) {
+                    let at = watch.told.take().map_or(now + SETTLE, |(_, at)| at);
+                    watch.told = Some((hash, at));
+                }
+                if takes {
+                    let gone = removed.iter().filter_map(|topic| self.segments.get(topic)).copied().collect();
+                    self.drop_segments(gone);
+                    self.add_topics(added.into_iter().collect(), None, now);
+                }
+            }
+            WatchEvent::Refused(error) => match &mut watch.state {
+                WatchState::Open { checking, .. } => {
+                    *checking = false;
+                    self.list();
+                }
+                _ if !watch.opened
+                    && matches!(error, ServerError::NotAllowedError | ServerError::AuthorizationError) =>
+                {
+                    self.watch = None;
+                }
+                _ => watch.retry(now),
+            },
+            WatchEvent::Lost => {
+                let checking = watch.is_checking();
+                watch.retry(now);
+                if checking {
+                    self.list();
+                }
+            }
+        }
     }
 }

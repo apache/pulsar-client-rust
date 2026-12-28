@@ -44,6 +44,10 @@
 //! As on the broker, a consumer of an `AUTO_CONSUME` schema isn't checked, nor counted as a consumer of the segment;
 //! and `CommandGetSchema` on a segment gets its topic's schema of a version, named after the topic, or `TopicNotFound`.
 //!
+//! `CommandGetTopicsOfNamespace` lists the regular topics of a namespace, and `CommandWatchTopicList` watches the
+//! persistent ones that match a pattern, if the world evaluates patterns ([`World::topic_matcher`]): the watch is told
+//! of each topic or partition that a test creates or deletes, with the hash of them all.
+//!
 //! Unlike the broker, the world hands a consumer one entry a turn, where the broker hands it up to
 //! `dispatcherMaxRoundRobinBatchSize`; and tells a consumer the topic ended once, where the broker tells it again on
 //! later acks and reads.
@@ -68,9 +72,9 @@ use apache_pulsar_protocol::proto::schema::Type as SchemaKind;
 use apache_pulsar_protocol::proto::{
     BaseCommand, CommandCloseConsumer, CommandCloseProducer, CommandGetLastMessageIdResponse, CommandGetSchemaResponse,
     CommandGetTopicsOfNamespaceResponse, CommandMessage, CommandProducerSuccess, CommandReachedEndOfTopic,
-    CommandScalableTopicUpdate, CommandSendError, CommandSendReceipt, CompressionType, FeatureFlags, MessageIdData,
-    MessageMetadata, ProducerAccessMode, ScalableTopicDAG, Schema, SegmentInfoProto, SegmentState, ServerError,
-    SingleMessageMetadata,
+    CommandScalableTopicUpdate, CommandSendError, CommandSendReceipt, CommandWatchTopicListSuccess,
+    CommandWatchTopicUpdate, CompressionType, FeatureFlags, MessageIdData, MessageMetadata, ProducerAccessMode,
+    ScalableTopicDAG, Schema, SegmentInfoProto, SegmentState, ServerError, SingleMessageMetadata,
 };
 use apache_pulsar_protocol::topic_list::topics_hash;
 use buffa::{EnumValue, Message};
@@ -216,6 +220,17 @@ struct Conn {
     closed_producers: std::collections::HashSet<u64>,
     /// Consumers: consumer id to `(topic, segment, subscription)`.
     consumers: HashMap<u64, (String, u64, String)>,
+    /// Topic watches, by watcher id.
+    topic_watches: BTreeMap<u64, TopicWatch>,
+}
+
+/// A watch on the topics of a namespace that match a pattern.
+#[derive(Debug)]
+struct TopicWatch {
+    namespace: String,
+    pattern: String,
+    /// Those that the broker knows of.
+    topics: BTreeSet<String>,
 }
 
 /// The simulated cluster. See the module documentation.
@@ -268,13 +283,20 @@ pub struct World {
     /// Errors to answer the next `CommandPartitionedTopicMetadata` with, one each.
     pub fail_partition_lookups: VecDeque<ServerError>,
     /// Tells whether a pattern, the first argument, matches a topic's full name, for a broker that evaluates the
-    /// patterns of `CommandGetTopicsOfNamespace`. Without it, the broker lists every topic, as one does that is set not
-    /// to, or for a pattern longer than it takes.
+    /// patterns of `CommandGetTopicsOfNamespace` and `CommandWatchTopicList`. Without it, the broker lists every topic,
+    /// and refuses to watch them, as one does that is set not to, or for a pattern longer than it takes.
     pub topic_matcher: Option<fn(&str, &str) -> bool>,
     /// While set, `CommandGetTopicsOfNamespace` gets no answer.
     pub silent_topic_lists: bool,
     /// Errors to answer the next `CommandGetTopicsOfNamespace` with, one each.
     pub fail_topic_lists: VecDeque<ServerError>,
+    /// While set, `CommandWatchTopicList` gets no answer.
+    pub silent_topic_watches: bool,
+    /// Errors to answer the next `CommandWatchTopicList` with, one each.
+    pub fail_topic_watches: VecDeque<ServerError>,
+    /// While set, topics come and go without a word to the watches, as those that the broker misses while a watch
+    /// starts: the watches don't have them right until they are asked again.
+    pub miss_topic_changes: bool,
     /// Every command received, per connection.
     pub log: Vec<(ConnId, BaseCommand)>,
     /// The topics' controllers.
@@ -300,6 +322,7 @@ impl Default for World {
                 supports_broker_entry_metadata: Some(true),
                 supports_partial_producer: Some(true),
                 supports_topic_watchers: Some(true),
+                supports_topic_watcher_reconcile: Some(true),
                 supports_scalable_topics: Some(true),
                 ..Default::default()
             },
@@ -325,6 +348,9 @@ impl Default for World {
             topic_matcher: None,
             silent_topic_lists: false,
             fail_topic_lists: VecDeque::new(),
+            silent_topic_watches: false,
+            fail_topic_watches: VecDeque::new(),
+            miss_topic_changes: false,
             log: Vec::new(),
             topics: BTreeMap::new(),
             conns: BTreeMap::new(),
@@ -466,7 +492,42 @@ impl World {
             legacy_topic_name: Some(name.clone()),
             ..Default::default()
         };
-        state.segments.insert(id, Segment::new(info, name, self.next_ledger));
+        state.segments.insert(id, Segment::new(info, name.clone(), self.next_ledger));
+        self.tell_topic_watches(&name, true);
+    }
+
+    /// How many topic watches are open, on every connection.
+    pub fn topic_watches(&self) -> usize {
+        self.conns.values().map(|conn| conn.topic_watches.len()).sum()
+    }
+
+    /// Tells the watches of the regular topic `name` that it came, or that it went, with the hash of the topics that
+    /// each has then. The broker tells each partition of a topic so.
+    fn tell_topic_watches(&mut self, name: &str, came: bool) {
+        let matcher = self.topic_matcher.filter(|_| !self.miss_topic_changes);
+        let Some((matches, path)) = matcher.zip(name.strip_prefix("persistent://")) else { return };
+        let namespace = path.rsplit_once('/').map(|(namespace, _)| namespace);
+        let mut updates = Vec::new();
+        for (conn, c) in &mut self.conns {
+            for (&watcher_id, watch) in &mut c.topic_watches {
+                let matches = namespace == Some(&*watch.namespace) && matches(&watch.pattern, name);
+                if matches && (if came { watch.topics.insert(name.into()) } else { watch.topics.remove(name) }) {
+                    let [new_topics, deleted_topics] = [came, !came].map(|told| told.then(|| name.to_string()));
+                    let update = CommandWatchTopicUpdate {
+                        watcher_id,
+                        new_topics: new_topics.into_iter().collect(),
+                        deleted_topics: deleted_topics.into_iter().collect(),
+                        topics_hash: topics_hash(watch.topics.iter().map(String::as_str)),
+                        ..Default::default()
+                    };
+                    updates.push((*conn, update));
+                }
+            }
+        }
+        for (conn, update) in updates {
+            let kind = Type::WATCH_TOPIC_UPDATE.into();
+            self.push(conn, BaseCommand { r#type: kind, watchTopicUpdate: update.into(), ..Default::default() });
+        }
     }
 
     /// Splits an active segment into two halves, like `pulsar-admin scalable-topics split-segment`. Returns the
@@ -607,6 +668,8 @@ impl World {
         let seg = self.topic_mut(topic).segments.get_mut(&segment).expect("no such segment");
         seg.deleted = true;
         seg.subscriptions.clear();
+        let name = seg.name.clone();
+        self.tell_topic_watches(&name, false);
     }
 
     /// Processes the sends held while [`World::hold_sends`] was set, in order.
@@ -857,6 +920,7 @@ impl World {
         let producers: Vec<(u64, (String, u64))> = c.producers.drain().collect();
         let consumers: Vec<(u64, (String, u64, String))> = c.consumers.drain().collect();
         c.sessions.clear();
+        c.topic_watches.clear();
         self.members_disconnected(conn);
         for (producer_id, (topic, segment)) in producers {
             self.remove_producer(conn, producer_id, &topic, segment);
@@ -947,39 +1011,50 @@ impl World {
             Type::GET_SCHEMA => self.get_schema(conn, &command),
             Type::GET_TOPICS_OF_NAMESPACE if self.silent_topic_lists => {}
             Type::GET_TOPICS_OF_NAMESPACE => self.topic_list(conn, &command),
+            Type::WATCH_TOPIC_LIST if self.silent_topic_watches => {}
+            Type::WATCH_TOPIC_LIST => self.watch_topics(conn, &command),
+            Type::WATCH_TOPIC_LIST_CLOSE => {
+                let close = &command.watchTopicListClose;
+                self.conn(conn).topic_watches.remove(&close.watcher_id);
+                self.push(conn, reply::success(close.request_id));
+            }
             _ => {}
         }
     }
 
-    /// Answers a `CommandGetTopicsOfNamespace` as the broker does, with the regular topics that the mode asks for, a
-    /// partitioned one as its partitions, unless the list has the hash given: every persistent topic, and the
-    /// non-persistent ones in use, with a producer or a subscription.
+    /// The regular topics of a namespace that the mode asks for, and that match the pattern, if there is one that the
+    /// broker evaluates, a partitioned one as its partitions: every persistent topic, and the non-persistent ones in
+    /// use, with a producer or a subscription.
+    fn regular_topics(&self, namespace: &str, mode: Mode, pattern: Option<&str>) -> Vec<String> {
+        let filter = self.topic_matcher.zip(pattern);
+        let segments =
+            self.topics.values().flat_map(|topic| topic.segments.values()).filter(|segment| !segment.deleted);
+        let listed = segments.filter(|segment| {
+            let Some((domain, name)) = segment.name.split_once("://") else { return false };
+            let in_use = !segment.producers.is_empty() || !segment.subscriptions.is_empty();
+            let asked = (domain == "persistent" && mode != Mode::NON_PERSISTENT)
+                || (domain == "non-persistent" && mode != Mode::PERSISTENT && in_use);
+            asked
+                && name.rsplit_once('/').map(|(namespace, _)| namespace) == Some(namespace)
+                && filter.is_none_or(|(matches, pattern)| matches(pattern, &segment.name))
+        });
+        listed.map(|segment| segment.name.clone()).collect()
+    }
+
+    /// Answers a `CommandGetTopicsOfNamespace` as the broker does, with the topics, unless they have the hash given.
     fn topic_list(&mut self, conn: ConnId, command: &BaseCommand) {
         let get = &command.getTopicsOfNamespace;
         if let Some(error) = self.fail_topic_lists.pop_front() {
             let error = reply::error(get.request_id, error, &format!("no list of topics: {error:?}"));
             return self.push(conn, error);
         }
-        let filter = self.topic_matcher.zip(get.topics_pattern.as_deref());
-        let segments =
-            self.topics.values().flat_map(|topic| topic.segments.values()).filter(|segment| !segment.deleted);
-        let listed = segments.filter(|segment| {
-            let Some((domain, name)) = segment.name.split_once("://") else { return false };
-            let in_use = !segment.producers.is_empty() || !segment.subscriptions.is_empty();
-            let asked = (domain == "persistent" && get.mode() != Mode::NON_PERSISTENT)
-                || (domain == "non-persistent" && get.mode() != Mode::PERSISTENT && in_use);
-            let namespace = name.rsplit_once('/').map(|(namespace, _)| namespace);
-            asked
-                && namespace == Some(get.namespace.as_str())
-                && filter.is_none_or(|(matches, pattern)| matches(pattern, &segment.name))
-        });
-        let topics: Vec<String> = listed.map(|segment| segment.name.clone()).collect();
+        let topics = self.regular_topics(&get.namespace, get.mode(), get.topics_pattern.as_deref());
         let hash = topics_hash(topics.iter().map(String::as_str));
         let changed = get.topics_hash.as_ref() != Some(&hash);
         let response = CommandGetTopicsOfNamespaceResponse {
             request_id: get.request_id,
             topics: if changed { topics } else { Vec::new() },
-            filtered: Some(filter.is_some()),
+            filtered: Some(self.topic_matcher.is_some() && get.topics_pattern.is_some()),
             topics_hash: Some(hash),
             changed: Some(changed),
             ..Default::default()
@@ -990,6 +1065,35 @@ impl World {
             ..Default::default()
         };
         self.push(conn, response);
+    }
+
+    /// Answers a `CommandWatchTopicList` as the broker does: it opens the watch, or takes the topics in again if it is
+    /// open, and gives them, unless they have the hash given.
+    fn watch_topics(&mut self, conn: ConnId, command: &BaseCommand) {
+        let ask = &command.watchTopicList;
+        let evaluates = self.topic_matcher.is_some();
+        let failure = self.fail_topic_watches.pop_front();
+        if let Some(error) = failure.or((!evaluates).then_some(ServerError::NotAllowedError)) {
+            let error = reply::error(ask.request_id, error, &format!("no topic watch: {error:?}"));
+            return self.push(conn, error);
+        }
+        let topics = self.regular_topics(&ask.namespace, Mode::PERSISTENT, Some(&ask.topics_pattern));
+        let watch = TopicWatch {
+            namespace: ask.namespace.clone(),
+            pattern: ask.topics_pattern.clone(),
+            topics: topics.iter().cloned().collect(),
+        };
+        self.conn(conn).topic_watches.insert(ask.watcher_id, watch);
+        let hash = topics_hash(topics.iter().map(String::as_str));
+        let success = CommandWatchTopicListSuccess {
+            request_id: ask.request_id,
+            watcher_id: ask.watcher_id,
+            topic: if ask.topics_hash.as_ref() == Some(&hash) { Vec::new() } else { topics },
+            topics_hash: hash,
+            ..Default::default()
+        };
+        let kind = Type::WATCH_TOPIC_LIST_SUCCESS.into();
+        self.push(conn, BaseCommand { r#type: kind, watchTopicListSuccess: success.into(), ..Default::default() });
     }
 
     /// Answers a `CommandGetSchema` on a segment as the broker does: with its topic's schema of the version asked,

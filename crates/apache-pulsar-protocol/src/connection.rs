@@ -116,6 +116,8 @@ pub struct BrokerFeatures {
     pub scalable_topics: bool,
     pub tc_metadata_discovery: bool,
     pub topic_watchers: bool,
+    /// Whether an open topic watch can be asked for its topics again.
+    pub topic_watcher_reconcile: bool,
 }
 
 /// Where the connection is.
@@ -675,6 +677,7 @@ fn broker_info(command: &BaseCommandView<'_>) -> BrokerInfo {
             scalable_topics: flag(|f| f.supports_scalable_topics),
             tc_metadata_discovery: flag(|f| f.supports_tc_metadata_discovery),
             topic_watchers: flag(|f| f.supports_topic_watchers),
+            topic_watcher_reconcile: flag(|f| f.supports_topic_watcher_reconcile),
         },
     }
 }

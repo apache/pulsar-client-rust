@@ -34,7 +34,7 @@ use crate::entry::ReceivedMessage;
 use crate::frame::PayloadSection;
 use crate::message_id::EntryId;
 use crate::producer::RegisterError;
-use crate::proto::{BaseCommand, CommandMessage};
+use crate::proto::{BaseCommand, CommandMessage, ServerError};
 use crate::topic_list::{ListTopics, TopicList};
 
 /// What the driver of a [`Machine`] must do.
@@ -57,9 +57,13 @@ pub enum Action {
     /// driver's. Report the answer with [`Machine::on_answer`], after all that came before it on the connection. If
     /// that subscription is gone, as its connection just went, report at once that there is no answer.
     Ask { segment: u64, generation: u64, ask: Ask },
-    /// Ask a broker for these topics, then pass them to [`Machine::on_topics`]. The consumer waits for them before it
-    /// asks again.
+    /// Ask a broker for these topics, then pass them to [`Machine::on_topics`]. If the consumer asks again before they
+    /// come, pass on only what it asked for last.
     ListTopics(ListTopics),
+    /// Watch these topics, which are persistent ones: look up [`ListTopics::lookup_topic`], connect, and open a watch
+    /// there with `CommandWatchTopicList`. If the watch is open, ask for the topics again through it, with the same
+    /// command. Pass what it tells to [`Machine::on_watch`], and close it as soon as the consumer is closed.
+    WatchTopics(ListTopics),
     /// How the subscribe went. Not sent if the consumer is closed before.
     Subscribed(Result<(), RegisterError>),
     /// A topic or a partition found since the subscribe refused the consumer, for the log. The error names it.
@@ -100,6 +104,21 @@ pub enum Answer {
     Sought(Result<(), RegisterError>),
     /// The broker removed the subscription, or why the unsubscribe failed.
     Unsubscribed(Result<(), RegisterError>),
+}
+
+/// What the watch on a consumer's topics tells ([`Action::WatchTopics`]): [`Machine::on_watch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// The broker's answer: the watch is open, on these topics, whose [`topics_hash`](crate::topic_list::topics_hash)
+    /// is `hash`. It leaves them out if that is the hash it was asked with. `rechecks` tells whether the broker takes
+    /// [`Action::WatchTopics`] again on an open watch.
+    Listed { topics: Vec<String>, hash: String, rechecks: bool },
+    /// Topics that came, topics that went, and the hash of all those there are now.
+    Changed { added: Vec<String>, removed: Vec<String>, hash: String },
+    /// The broker refused what it was asked. A watch that was open still is.
+    Refused(ServerError),
+    /// There is no watch: no broker could be asked, the one asked didn't answer in time, or its connection closed.
+    Lost,
 }
 
 /// A sans-IO consumer as its driver runs it. See the module documentation.
@@ -184,4 +203,7 @@ pub trait Machine {
 
     /// The topics that [`Action::ListTopics`] asked for; `None` if the broker didn't give them.
     fn on_topics(&mut self, _topics: Option<TopicList>, _now: Instant) {}
+
+    /// What the watch that [`Action::WatchTopics`] asked for tells.
+    fn on_watch(&mut self, _event: WatchEvent, _now: Instant) {}
 }

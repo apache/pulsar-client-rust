@@ -26,8 +26,8 @@
 //! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
 //! its close. It tells the application how each seek and unsubscribe went, and the last message ids it asked for, and
 //! passes the news of Failover's active consumer to its [`Listener`]. It looks up the partition counts that a classic
-//! consumer asks for, of its partitioned topics, or the topics that match its pattern. Everything is polled from one
-//! future.
+//! consumer asks for, of its partitioned topics, or the topics that match its pattern, which it has a broker watch.
+//! Everything is polled from one future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
@@ -53,6 +53,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
 
 use crate::conn::Push;
+use crate::consumer::topic_watch::TopicWatch;
 use crate::consumer::writers::{Delivered, Writers};
 use crate::error::{Error, ErrorKind, Result, server_error_kind};
 use crate::links::consumer::Links;
@@ -161,6 +162,8 @@ pub(crate) struct Task<M: Machine> {
     /// The lookups of partition counts under way.
     lookups: FuturesUnordered<Lookup>,
     listing: Option<Listing>,
+    /// The watch on the topics that match a pattern, once the consumer asked for it.
+    watch: Option<TopicWatch>,
 }
 
 impl<M: Machine> Task<M> {
@@ -193,6 +196,7 @@ impl<M: Machine> Task<M> {
             timer: None,
             lookups: FuturesUnordered::new(),
             listing: None,
+            watch: None,
         }
     }
 
@@ -226,8 +230,11 @@ impl<M: Machine> Task<M> {
             progressed |= self.serve();
             // After serving, which may start a fetch.
             progressed |= self.writers.poll(cx);
-            progressed |= self.poll_timer(cx);
+            // Before the timer and the watch: either can have the consumer ask for its topics again, and a list that
+            // it asked for before that isn't the answer.
             progressed |= self.poll_lookups(cx);
+            progressed |= self.poll_timer(cx);
+            progressed |= self.poll_watch(cx);
             // An action may start a future (a subscribe, a close) that must be polled before going to sleep.
             progressed |= self.drain_actions();
             if self.closed && !self.links.is_closing() {
@@ -426,6 +433,17 @@ impl<M: Machine> Task<M> {
         }));
     }
 
+    /// Passes on what the watch tells.
+    fn poll_watch(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(watch) = &mut self.watch else { return false };
+        let mut progressed = false;
+        while let Poll::Ready(event) = watch.poll(cx) {
+            progressed = true;
+            self.consumer.on_watch(event, Instant::now());
+        }
+        progressed
+    }
+
     /// Polls the sleep until `deadline`, starting a new one when the deadline changed.
     fn poll_sleep(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
         if self.timer.as_ref().is_none_or(|(at, _)| *at != deadline) {
@@ -517,6 +535,7 @@ impl<M: Machine> Task<M> {
                 Action::CloseConsumer { segment, generation } => self.close_consumer(segment, generation),
                 Action::Ask { segment, generation, ask } => self.links.ask(segment, generation, ask),
                 Action::ListTopics(listing) => self.list_topics(listing),
+                Action::WatchTopics(listing) => self.watch.get_or_insert_default().ask(&self.client, listing),
                 Action::Subscribed(result) => self.subscribed(result),
                 Action::Refused(error) => {
                     tracing::warn!(error = %subscribe_error(error), "a topic found later refused the consumer");

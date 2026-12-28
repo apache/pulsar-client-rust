@@ -374,7 +374,7 @@ latest and a stored id, inclusive or not.
 In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
 namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
 and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
-`tests/PORTING-classic.md`, and ports them. Three are in. The first: the ids a consumer hands out name the topic of
+`tests/PORTING-classic.md`, and ports them. Four are in. The first: the ids a consumer hands out name the topic of
 their message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes;
 `with_topic` names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go
 to the partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned
@@ -405,6 +405,14 @@ consumer fails the first subscribe, and later is tried again with the next list.
 filtered by the pattern or not. The checks against 4.0.14 and 5.0.1 take each kind of topics, with patterns that the
 broker evaluates and longer ones; topics that are created, given partitions, deleted and created again while the
 consumer runs; a topic that refuses the consumer; a partition that is gone; and 200 topics at once.
+
+The fourth: a broker tells a consumer on a pattern of the persistent topics as they come and go, on a watch that the
+consumer's task keeps on the connection to a broker that a lookup finds, and opens again once it is lost. The machine
+takes each change, and still checks its topics every period, through the watch where the broker takes that, and by a
+list otherwise. A broker without watches, or that refuses this one, is asked for lists as before. The simulated broker
+watches topics too, and can refuse, say nothing, or miss a change. In the checks against 4.0.14 and 5.0.1, the period is
+1,000 minutes, so that only the watch can tell of topics that are created, partitioned or not, and of partitions that
+are added, deleted one by one, and created again.
 
 ### 5. Java's v4 tests
 

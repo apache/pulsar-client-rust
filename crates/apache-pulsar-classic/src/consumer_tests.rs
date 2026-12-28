@@ -2429,7 +2429,8 @@ fn consumers_on(server: &WorldServer, topic: &str, partitions: u64) -> Vec<usize
 /// `LookupServiceTest.testGetTopicsOfGetTopicsResult`: a consumer on a pattern subscribes on the topics that match, of
 /// the domains that its mode says, the persistent ones by default: on a partitioned one's partitions, as the broker
 /// lists them, without looking their count up. It gets their messages, and those of no other, also from a broker that
-/// lists every topic. Its own topic is a name that Java makes up too.
+/// lists every topic. A broker that evaluates patterns watches the persistent ones. Its own topic is a name that Java
+/// makes up too.
 #[test]
 fn a_consumer_on_a_pattern_gets_the_messages_of_the_topics_that_match() {
     let by_mode = [
@@ -2479,6 +2480,8 @@ fn a_consumer_on_a_pattern_gets_the_messages_of_the_topics_that_match() {
                 let subscribed = consumers_on(&server, topic, u64::from(*partitions).max(1));
                 assert!(subscribed.iter().all(|count| *count == 1), "{topic}: {subscribed:?}");
             }
+            let watches = usize::from(evaluates && mode == RegexSubscriptionMode::PersistentOnly);
+            wait_until("the broker watches them", || server.with(|w| w.topic_watches()) == watches).await;
             consumer.unsubscribe().await.unwrap();
             client.close().await.unwrap();
         });
@@ -2692,4 +2695,113 @@ fn the_other_apis_consume_from_a_pattern() {
         });
     });
     drop(server);
+}
+
+// The watch on the topics that match a pattern.
+
+/// A client of a broker that evaluates patterns, with the topics of [`world`], none of which match.
+async fn watched_client() -> (WorldServer, local::PulsarClient) {
+    let mut world = world();
+    world.topic_matcher = world_to_match(true).topic_matcher;
+    let server = WorldServer::start(world).await;
+    let client = local_client(&server).await;
+    (server, client)
+}
+
+/// [`matching`], for only the watch to tell the consumer of a topic, as Java's tests have it: it looks for the topics
+/// every 1,000 minutes.
+fn watching(client: &local::PulsarClient, pattern: &str) -> local::ConsumerBuilder<String> {
+    matching(client, pattern).pattern_auto_discovery_period(Duration::from_secs(60_000))
+}
+
+/// Waits for `consumer` to be on those partitions of each topic of `topics`, and on no other, for up to 10 seconds.
+async fn wait_for_partitions(consumer: &local::Consumer<String>, topics: &[(&str, Range<u64>)]) {
+    let names = topics.iter().flat_map(|(topic, on)| on.clone().map(move |i| format!("{topic}-partition-{i}")));
+    wait_for_topics(consumer, names.collect()).await;
+}
+
+/// Waits for `consumer` to be on `topics`, by their last message ids, and on no other, for up to 10 seconds.
+async fn wait_for_topics(consumer: &local::Consumer<String>, topics: BTreeSet<String>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // A topic that is going has none.
+        let last = consumer.last_message_ids().await;
+        let on = last.iter().flatten().map(|id| id.topic().unwrap().to_string()).collect::<BTreeSet<_>>();
+        if last.is_ok() && on == topics {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not on {topics:?} after 10 seconds: {last:?}");
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// How many times the client asked for a list of the topics, and for a watch on them.
+fn asked_for_topics(server: &WorldServer) -> (usize, usize) {
+    (server.received(Type::GET_TOPICS_OF_NAMESPACE), server.received(Type::WATCH_TOPIC_LIST))
+}
+
+/// Java `PatternTopicsConsumerImplTest.testSubscribePatterWithOutTopicDomain`, and two that are only in its releases,
+/// `testAutoSubscribePatterConsumerFromBrokerWatcher` and `testPreciseRegexpSubscribe`: a consumer on a pattern that
+/// matched nothing is on a topic, partitioned or not, once it is created, without another list. The broker tells it,
+/// whether the topic came after the watch was open or before, but of no topic that doesn't match.
+#[test]
+fn a_consumer_on_a_pattern_is_told_of_the_topics_that_come() {
+    let topic = MATCHING[0].0;
+    let precise = format!("{topic}$");
+    for (pattern, partitions) in [(PATTERN, 4), (&precise, 1), (&precise, 0)] {
+        for open in [true, false] {
+            run(async {
+                let (server, client) = watched_client().await;
+                let consumer = watching(&client, pattern).subscribe().await.unwrap();
+                if open {
+                    wait_until("the watch is open", || server.with(|w| w.topic_watches()) == 1).await;
+                    server.with(|w| w.create_legacy_topic("persistent://acme/sales/returns", 0));
+                }
+                server.with(|w| w.create_legacy_topic(topic, partitions));
+                match partitions {
+                    0 => wait_for_topics(&consumer, [topic.to_string()].into()).await,
+                    _ => wait_for_partitions(&consumer, &[(topic, 0..partitions.into())]).await,
+                }
+                send_each(&producer_on(&client, topic).await, &numbered(0..8)).await;
+                assert_eq!(sorted(receive(&consumer, 8).await), numbered(0..8));
+                assert_eq!(asked_for_topics(&server), (1, 1));
+                client.close().await.unwrap();
+            });
+        }
+    }
+}
+
+/// Java `TopicsConsumerImplTest.testPartitionsUpdatesForMultipleTopics`, and `TopicGCTest`, `testPhasePartDeletion` and
+/// `testExpandPartitions`: a consumer on a pattern is on the partitions added to each topic, and leaves those that go,
+/// one by one, as the broker deletes inactive ones, down to a topic's last. It is on them again once they are back. The
+/// broker tells it of each.
+#[test]
+fn a_consumer_on_a_pattern_is_told_of_the_partitions_that_come_and_go() {
+    run(async {
+        let (server, client) = watched_client().await;
+        let [two, three] = [1, 2].map(|at| MATCHING[at].0);
+        server.with(|w| w.create_legacy_topic(two, 2));
+        let failover = watching(&client, PATTERN).subscription_type(SubscriptionType::Failover);
+        let consumer = failover.subscribe().await.unwrap();
+        wait_until("the watch is open", || server.with(|w| w.topic_watches()) == 1).await;
+        wait_for_partitions(&consumer, &[(two, 0..2)]).await;
+        server.with(|w| w.update_partitions(two, 5));
+        wait_for_partitions(&consumer, &[(two, 0..5)]).await;
+        server.with(|w| w.create_legacy_topic(three, 3));
+        wait_for_partitions(&consumer, &[(two, 0..5), (three, 0..3)]).await;
+        server.with(|w| w.update_partitions(three, 5));
+        wait_for_partitions(&consumer, &[(two, 0..5), (three, 0..5)]).await;
+
+        for partition in 0..5 {
+            server.with(|w| w.delete_segment(two, partition));
+            wait_for_partitions(&consumer, &[(two, partition + 1..5), (three, 0..5)]).await;
+        }
+        server.with(|w| w.create_legacy_topic(two, 2));
+        wait_for_partitions(&consumer, &[(two, 0..2), (three, 0..5)]).await;
+        server.with(|w| w.update_partitions(two, 3));
+        wait_for_partitions(&consumer, &[(two, 0..3), (three, 0..5)]).await;
+        assert_eq!((consumers_on(&server, two, 3), consumers_on(&server, three, 5)), (vec![1; 3], vec![1; 5]));
+        assert_eq!(asked_for_topics(&server), (1, 1));
+        client.close().await.unwrap();
+    });
 }
