@@ -260,8 +260,9 @@ impl GroupHarness {
     pub fn join(&mut self, name: &str, options: ConsumerOptions, start: Checkpoint) -> usize {
         let conn = self.world.connect();
         handshake(&mut self.world, conn);
-        let (topic, group) = (self.topic.clone(), self.group.clone());
-        let consumer = CheckpointConsumer::grouped(options, start, topic, group, name.into(), self.clock.now());
+        let layout = Layout::from_dag(&self.world.dag(&self.topic), &self.topic).unwrap();
+        let group = self.group.clone();
+        let consumer = CheckpointConsumer::grouped(options, start, &layout, group, name.into(), self.clock.now());
         let member = Member {
             consumer,
             wire: Wire::new(conn),

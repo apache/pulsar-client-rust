@@ -25,7 +25,7 @@ cover its scenarios, and says why the rest have none.
 
 The classes are those of [apache/pulsar](https://github.com/apache/pulsar) at `a0e7f7de62`: the 22 test classes of
 `pulsar-client-v5`, and the 128 elsewhere that import `org.apache.pulsar.client.api.v5`: 150 classes, 694 tests. Java's
-tests added since are not mapped yet.
+tests added since are not counted, nor mapped yet unless a class's entry names them.
 
 ## Statuses
 
@@ -664,6 +664,10 @@ layout.
   `a_latest_consumer_skips_what_the_segments_at_its_start_had`.
 - Driver: [`checkpoint_tests.rs`][d-checkpoint] `a_latest_consumer_lets_go_of_a_sealed_parent_at_its_end`.
 - Against 5.0.1: [`main.rs`][it-main] `a_latest_checkpoint_consumer_reads_a_later_split`.
+- Added since, in [apache/pulsar#27940](https://github.com/apache/pulsar/pull/27940), and not counted above:
+  `testGroupedConsumerReadsSplitChildrenFromTheirBeginning`, the same for a member of a group. Covered:
+  [`checkpoint_group.rs`][tk-group] `a_latest_member_reads_a_splits_children_from_their_start`, and against 5.0.1
+  [`main.rs`][it-main] `a_latest_checkpoint_group_member_reads_a_later_split`.
 
 ### `V5CheckpointConsumerOrderingTest`
 

@@ -558,6 +558,28 @@ fn a_member_follows_the_controller_while_a_producer_holds_the_layout_watch() {
     });
 }
 
+/// A member at the latest position starts at the end of the segments the topic has as it is created, though a producer
+/// of the topic on the same client holds a layout watch that hasn't heard of the split that made them.
+#[test]
+fn a_latest_member_starts_from_the_layout_of_now_while_a_producer_holds_an_older_one() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        // Nothing is awaited from the split to the create: the watch still has the layout from before it.
+        let (low, high) = server.with(|w| w.split(TOPIC, 0));
+        publish(&server, low, "old-low");
+        publish(&server, high, "old-high");
+        let builder = client.new_checkpoint_consumer(Schema::string()).topic(TOPIC).consumer_group(GROUP);
+        let consumer = builder.create().await.unwrap();
+        publish(&server, low, "new-low");
+        publish(&server, high, "new-high");
+        let got = consumer.receive_batch(4, Duration::from_millis(200)).await.unwrap();
+        assert_eq!(sorted(values(&got)), ["new-high", "new-low"]);
+        client.close().await.unwrap();
+    });
+}
+
 /// Thread-safe Checkpoint consumers, and their futures, can move across threads.
 #[allow(dead_code)]
 fn thread_safe_types_are_send(consumer: &crate::CheckpointConsumer<String>) {

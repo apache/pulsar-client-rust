@@ -841,7 +841,7 @@ impl World {
             .collect()
     }
 
-    fn dag(&self, topic: &str) -> ScalableTopicDAG {
+    pub(crate) fn dag(&self, topic: &str) -> ScalableTopicDAG {
         let state = self.topic(topic);
         ScalableTopicDAG {
             epoch: state.epoch,

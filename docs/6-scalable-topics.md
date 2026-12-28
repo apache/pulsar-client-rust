@@ -42,6 +42,7 @@ A **layout watch** holds a topic's current `ScalableTopicDAG` and pushes changes
   one: their segments come from the assignment (§5). Each time they register, they ask for the layout over a
   session of their own to find the controller, then close it, as Java does. The shared watch can still name the
   old controller: when the controller moves, the 5.0.1 broker pushes no layout, and the epoch stays the same.
+  A grouped Checkpoint consumer also asks for it before it registers, to know where it starts (§6.2).
 - **Opening:** connect as described in [4](4-connections.md) §3, check `supports_scalable_topics`, and send
   `CommandScalableTopicLookup`. If the first `CommandScalableTopicUpdate` carries an `error`, the create or
   subscribe that opened the watch fails with the mapped category, `NotFound` included (*error-model* §2). An
@@ -328,9 +329,10 @@ and digits, as in Java. It reads the segments the controller assigns it with the
   as in Java. A message taken from a reader before its segment left, and given to the application only after, as a
   batch receive waiting for more does, moves no checkpoint: each message carries its segment's attachment, which a
   segment that comes back renews, as Java fences its positions by reader attachment.
-- **The latest position** applies to each segment a member gets, whenever it gets it: an assignment doesn't tell a
-  segment created after the member started from one moved to it. Java does the same. A segment that a restored
-  checkpoint doesn't name is read from its start.
+- **The latest position** applies to the segments of the topic's layout, which the member asks for before it registers.
+  One of them that moves to the member later starts at its end then. A segment that a split or a merge adds after that
+  layout, or that a restored checkpoint doesn't name, is read from its start each time the member gets it, also what
+  it or another member read of it before. Java does the same.
 - **Create and close.** The create completes once the controller registered the member and every reader of its
   assignment is subscribed and knows where it starts; a member assigned nothing completes too. A refused
   registration, or a connection lost before its answer, fails the create, as in Java. Closing unsubscribes, so that
@@ -338,10 +340,10 @@ and digits, as in Java. It reads the segments the controller assigns it with the
 - **Reconnects.** The registration comes back as the Stream consumer's does (§5.1). The readers go on meanwhile, and
   within the controller's grace period the same assignment comes back.
 
-Ported scenarios from `V5CheckpointConsumerGroupTest`, the grouped ones of `V5CheckpointConsumerDagReplayTest` and
-`V5CheckpointConsumerUntouchedSegmentTest`, and the managed ones of `ScalableCheckpointConsumerTest` and
-`ScalableCheckpointConsumerReconcileTest`, check these rules on the simulated cluster
-(`crates/apache-pulsar-testkit/tests/checkpoint_group.rs`), and integration tests on the real broker.
+Ported scenarios from `V5CheckpointConsumerGroupTest`, the grouped ones of `V5CheckpointConsumerDagReplayTest`,
+`V5CheckpointConsumerLatestStartTest` and `V5CheckpointConsumerUntouchedSegmentTest`, and the managed ones of
+`ScalableCheckpointConsumerTest` and `ScalableCheckpointConsumerReconcileTest`, check these rules on the simulated
+cluster (`crates/apache-pulsar-testkit/tests/checkpoint_group.rs`), and integration tests on the real broker.
 
 ## 7. Namespace subscription (later)
 

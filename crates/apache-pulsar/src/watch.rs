@@ -22,8 +22,8 @@
 //! opens a `CommandScalableTopicLookup` session there. A layout is applied only if its epoch is greater than the
 //! last applied (*client-behavior* §1), or if it is a migrated topic's first layout, which has the epoch of the
 //! synthetic layout it replaces (spec gap 29). After a connection loss the watch reopens its session with backoff,
-//! and keeps the last layout meanwhile. Registering with the topic's controller doesn't use the watch, but asks for the
-//! layout over a session of its own ([`latest`]).
+//! and keeps the last layout meanwhile. Registering with the topic's controller and creating a member of a Checkpoint
+//! group don't use the watch, but ask for the layout over a session of their own ([`latest`]).
 //!
 //! A failure before the first layout fails whoever opened the watch, as the Java client's `DagWatchClient` does:
 //! the caller of `create()` sees it, rather than a retry it can't observe.

@@ -66,9 +66,9 @@
 //!   group read, and an assignment has no lineage: a member reads each of its segments as it comes, as Java's does,
 //!   and asks for no sealed segment's end. A key's messages keep their order within a segment, not across a split or
 //!   a merge. A segment that leaves the assignment leaves the checkpoint, and its reader is let go of; one that comes
-//!   back gets a new reader once the old one is closed, at the consumer's start, as in Java. A member at the latest
-//!   position starts each segment it gets at its end then: the assignment doesn't tell a segment created after the
-//!   member started from one moved to it.
+//!   back gets a new reader once the old one is closed, at the consumer's start, as in Java. So a member at the latest
+//!   position starts a segment of its first layout at its end when it gets it, and skips what was published to it
+//!   before. It reads any other segment, which a split or a merge made since, from its start, however late it gets it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
@@ -208,9 +208,8 @@ pub struct CheckpointConsumer {
     options: ConsumerOptions,
     source: Source,
     state: State,
-    /// Where each segment starts: where the start names, or `otherwise` for a segment it doesn't name.
+    /// Where each segment starts. One it doesn't name starts at its earliest.
     start: SegmentVector,
-    otherwise: EntryId,
     /// The segments it reads.
     tracks: BTreeMap<u64, Track>,
     /// The readers, until they are finished ([`SegmentConsumer::is_finished`]).
@@ -233,55 +232,42 @@ impl CheckpointConsumer {
     /// now. The options' subscription names the readers' subscriptions, which are Exclusive and not durable. Poll
     /// [`CheckpointConsumer::poll_action`] for [`Action::Subscribed`].
     pub fn new(options: ConsumerOptions, start: Checkpoint, layout: Rc<Layout>, now: Instant) -> CheckpointConsumer {
-        let start = match start {
-            Checkpoint::Earliest => SegmentVector::new(),
-            Checkpoint::Latest => layout.segments().map(|s| (s.id as i64, EntryId::LATEST)).collect(),
-            Checkpoint::Positions(positions) => positions,
-        };
-        let mut consumer = CheckpointConsumer::with(options, Source::Layout(layout), start, EntryId::EARLIEST, now);
+        let start = positions(start, &layout);
+        let mut consumer = CheckpointConsumer::with(options, Source::Layout(layout), start, now);
         consumer.reconcile(now);
         consumer.settle();
         consumer
     }
 
-    /// A Checkpoint consumer of `topic`, the name the broker resolved, as the member `name` of `group`: it registers
-    /// now with the topic's controller, and reads the segments it assigns, starting at `start`. Its readers are named
-    /// `<name>-seg-<id>`, and their subscriptions after the options'. Poll [`CheckpointConsumer::poll_action`] for
-    /// [`Action::Subscribed`].
+    /// A Checkpoint consumer of the topic of `layout`, as the member `name` of `group`: it registers now with the
+    /// topic's controller, and reads the segments it assigns, starting at `start`. The latest position is the end of
+    /// each segment of `layout`, so `layout` must be the topic's as the member is created: a segment missing from it
+    /// is read from its start. Its readers are named `<name>-seg-<id>`, and their subscriptions after the options'.
+    /// Poll [`CheckpointConsumer::poll_action`] for [`Action::Subscribed`].
     pub fn grouped(
         options: ConsumerOptions,
         start: Checkpoint,
-        topic: String,
+        layout: &Layout,
         group: String,
         name: String,
         now: Instant,
     ) -> CheckpointConsumer {
-        let (start, otherwise) = match start {
-            Checkpoint::Earliest => (SegmentVector::new(), EntryId::EARLIEST),
-            Checkpoint::Latest => (SegmentVector::new(), EntryId::LATEST),
-            Checkpoint::Positions(positions) => (positions, EntryId::EARLIEST),
-        };
+        let start = positions(start, layout);
+        let topic = layout.topic().to_string();
         let session = AssignmentSession::new(ScalableConsumerType::CHECKPOINT, topic.clone(), group, name.clone(), now);
         let options = ConsumerOptions { consumer_name: Some(name), ..options };
         let source = Source::Group(Box::new(Group { topic, session, assignment: Assignment::new() }));
-        let mut consumer = CheckpointConsumer::with(options, source, start, otherwise, now);
+        let mut consumer = CheckpointConsumer::with(options, source, start, now);
         consumer.pass_session_actions();
         consumer
     }
 
-    fn with(
-        options: ConsumerOptions,
-        source: Source,
-        start: SegmentVector,
-        otherwise: EntryId,
-        now: Instant,
-    ) -> CheckpointConsumer {
+    fn with(options: ConsumerOptions, source: Source, start: SegmentVector, now: Instant) -> CheckpointConsumer {
         CheckpointConsumer {
             options,
             source,
             state: State::Subscribing,
             start,
-            otherwise,
             tracks: BTreeMap::new(),
             slots: BTreeMap::new(),
             awaiting: BTreeSet::new(),
@@ -642,7 +628,7 @@ impl CheckpointConsumer {
             Source::Group(group) => group.assignment.keys().map(|id| (*id, false)).collect(),
         };
         for (id, sealed) in segments {
-            let start = self.start.get(&(id as i64)).copied().unwrap_or(self.otherwise);
+            let start = self.start.get(&(id as i64)).copied().unwrap_or(EntryId::EARLIEST);
             let attachments = &mut self.attachments;
             let track = self.tracks.entry(id).or_insert_with(|| Track {
                 attachment: {
@@ -880,6 +866,15 @@ impl CheckpointConsumer {
         let end = self.tracks.get(&segment).and_then(|track| track.end);
         let at_end = |end: EntryId| slot.consumer.position().is_some_and(|position| reached(&position, &end));
         slot.consumer.is_drained() || end.is_some_and(at_end)
+    }
+}
+
+/// Where `start` starts each segment it names, the latest position being the end of each segment of `layout`.
+fn positions(start: Checkpoint, layout: &Layout) -> SegmentVector {
+    match start {
+        Checkpoint::Earliest => SegmentVector::new(),
+        Checkpoint::Latest => layout.segments().map(|s| (s.id as i64, EntryId::LATEST)).collect(),
+        Checkpoint::Positions(positions) => positions,
     }
 }
 

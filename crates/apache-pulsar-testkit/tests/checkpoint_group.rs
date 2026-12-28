@@ -393,7 +393,8 @@ fn a_failed_latest_position_is_not_asked_again_for_a_segment_moved_away() {
     assert_eq!(h.members[a].consumer.poll_timeout(), None);
 }
 
-/// A member at the latest position starts each segment it gets at its end then, also one that comes back to it.
+/// A member at the latest position starts each segment the topic had when it joined at its end when it gets it, also
+/// one that comes back to it.
 #[test]
 fn a_latest_member_starts_each_segment_it_gets_at_its_end() {
     let mut h = GroupHarness::new(world(2), TOPIC, GROUP);
@@ -408,6 +409,76 @@ fn a_latest_member_starts_each_segment_it_gets_at_its_end() {
     publish(&mut h.world, 1, "new-1");
 
     assert_eq!(h.take_values(a), ["new-0", "new-1"]);
+}
+
+/// A member at the latest position gets every message of a split's children, those written before it handled the
+/// assignment included: it reads them from their start. Java's
+/// `V5CheckpointConsumerLatestStartTest.testGroupedConsumerReadsSplitChildrenFromTheirBeginning`.
+#[test]
+fn a_latest_member_reads_a_splits_children_from_their_start() {
+    let mut h = GroupHarness::new(world(1), TOPIC, GROUP);
+    publish(&mut h.world, 0, "old");
+    let a = h.join("member-0", options("reader-a"), Checkpoint::Latest);
+    h.world.split(TOPIC, 0);
+    let sent = publish_keyed(&mut h.world, "v", 50);
+
+    let got = h.take_values(a);
+
+    assert_eq!(got.len(), sent.len());
+    assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), sent);
+}
+
+/// The same for the segment a merge makes. Java's `testReadsMergedChildFromItsBeginning`, for a member of a group.
+#[test]
+fn a_latest_member_reads_a_merged_segment_from_its_start() {
+    let mut h = GroupHarness::new(world(2), TOPIC, GROUP);
+    publish(&mut h.world, 0, "old-0");
+    publish(&mut h.world, 1, "old-1");
+    let a = h.join("member-0", options("reader-a"), Checkpoint::Latest);
+    h.world.merge(TOPIC, 0, 1);
+    let sent = publish_keyed(&mut h.world, "v", 50);
+
+    let got = h.take_values(a);
+
+    assert_eq!(got.len(), sent.len());
+    assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), sent);
+}
+
+/// After a split, a member at the latest position reads the child it gets from its start, though it had no segment
+/// before. The parent, which the topic had when the members joined, moves to one that starts it at its end.
+#[test]
+fn latest_members_without_a_segment_read_a_splits_children_from_their_start() {
+    let mut h = GroupHarness::new(world(1), TOPIC, GROUP);
+    publish(&mut h.world, 0, "old");
+    let a = h.join("member-0", options("reader-a"), Checkpoint::Latest);
+    let b = h.join("member-1", options("reader-b"), Checkpoint::Latest);
+    let c = h.join("member-2", options("reader-c"), Checkpoint::Latest);
+    assert_eq!(["member-0", "member-1", "member-2"].map(|m| assigned(&h, m)), [vec![0], vec![], vec![]]);
+    let (low, high) = h.world.split(TOPIC, 0);
+    publish(&mut h.world, low, "low");
+    publish(&mut h.world, high, "high");
+    assert_eq!(["member-0", "member-1", "member-2"].map(|m| assigned(&h, m)), [vec![low], vec![0], vec![high]]);
+
+    assert_eq!([a, b, c].map(|member| h.take_values(member)), [vec!["low"], vec![], vec!["high"]]);
+}
+
+/// A segment made after a member at the latest position joined is read from its start each time the member gets it: one
+/// that leaves and comes back is read again, as in Java.
+#[test]
+fn a_latest_member_reads_a_newer_segment_that_comes_back_again() {
+    let mut h = GroupHarness::new(world(1), TOPIC, GROUP);
+    let a = h.join("member-1", options("reader-a"), Checkpoint::Latest);
+    let (low, high) = h.world.split(TOPIC, 0);
+    publish(&mut h.world, low, "low");
+    publish(&mut h.world, high, "high");
+    assert_eq!(h.take_values(a), ["low", "high"]);
+
+    // Sorted first by name, the newcomer takes the children.
+    let b = h.join("member-0", options("reader-b"), Checkpoint::Latest);
+    assert_eq!((assigned(&h, "member-0"), assigned(&h, "member-1")), (vec![low, high], vec![0]));
+    h.close(b);
+
+    assert_eq!(h.take_values(a), ["low", "high"]);
 }
 
 /// A member restored from its checkpoint reads on after it in the segments it names, and from their start in the
