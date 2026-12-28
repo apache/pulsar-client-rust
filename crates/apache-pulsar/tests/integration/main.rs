@@ -463,10 +463,11 @@ async fn queue_consumer<T: 'static>(
     builder.subscription_initial_position(position).subscribe().await.unwrap()
 }
 
-/// What `pulsar-admin` prints for `args`, as JSON: a topic's or a segment's stats.
-fn stats(env: &Env, args: &[&str]) -> serde_json::Value {
-    let output = env.admin(args);
-    serde_json::from_str(&output).unwrap_or_else(|error| panic!("{args:?} printed no JSON ({error}): {output}"))
+/// What the broker's admin API answers at `path`, as JSON: a topic's or a segment's stats, or a scalable topic's
+/// metadata. The path of a regular topic starts with its full name, `persistent://…`.
+fn stats(env: &Env, path: &str) -> serde_json::Value {
+    let answer = env.get(&path.replacen("://", "/", 1));
+    serde_json::from_str(&answer).unwrap_or_else(|error| panic!("{path} answered no JSON ({error}): {answer}"))
 }
 
 /// Receives and acknowledges messages until there are `count`, or none comes for a while.
@@ -545,7 +546,7 @@ fn a_queue_consumer_reads_compressed_java_batches(env: &Env) {
     for codec in ["NONE", "LZ4", "ZLIB", "ZSTD", "SNAPPY"] {
         let topic = format!("persistent://public/default/{}", unique(&format!("codec-{}", codec.to_lowercase())));
         env.perf_produce(&topic, codec, 100, 64);
-        let stored = stats(env, &["topics", "stats", &topic])["msgInCounter"].as_u64().unwrap() as usize;
+        let stored = stats(env, &format!("{topic}/stats"))["msgInCounter"].as_u64().unwrap() as usize;
         assert!(stored >= 100, "{codec}: {stored} stored");
         run(async {
             let client = token_client(env::BROKER_URL, Some(env.token.clone())).build().await.unwrap();
@@ -653,10 +654,10 @@ fn a_split_during_consumption_loses_no_message(env: &Env) {
             got.iter().map(|m| m.id().to_string().split(':').next().unwrap().to_string()).collect();
         assert!(segments.len() > 1, "the split didn't happen while consuming: {segments:?}");
         // The parent, drained, is let go while the layout still has it: its subscription keeps no consumer.
-        let parent = format!("segment://public/default/{name}/0000-ffff-0");
+        let parent = format!("scalable/public/default/{name}/segments/0");
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let subscription = stats(env, &["scalable-topics", "segment-stats", &parent])["subscriptions"][SUB].clone();
+            let subscription = stats(env, &format!("{parent}/stats"))["subscriptions"][SUB].clone();
             assert!(subscription.is_object(), "no subscription {SUB} on {parent}");
             let consumers = subscription["consumers"].as_array().map_or(0, Vec::len);
             if consumers == 0 {
@@ -789,7 +790,7 @@ fn batch_index_acks_settle_whole_batches(env: &Env) {
         assert!(left.is_none(), "acknowledged, and delivered again: {left:?}");
         client.close().await.unwrap();
     });
-    let backlog = &stats(env, &["topics", "stats", &topic])["subscriptions"][SUB]["msgBacklog"];
+    let backlog = &stats(env, &format!("{topic}/stats"))["subscriptions"][SUB]["msgBacklog"];
     assert_eq!(backlog.as_u64(), Some(0), "{backlog}");
 }
 
@@ -854,7 +855,7 @@ async fn stream_all(consumer: &local::StreamConsumer<String>, count: usize) -> V
 
 /// The subscription's backlog over the topic's segments.
 fn stream_backlog(env: &Env, name: &str) -> u64 {
-    let stats = stats(env, &["scalable-topics", "stats", &format!("public/default/{name}")]);
+    let stats = stats(env, &format!("scalable/public/default/{name}/stats"));
     stats["subscriptions"][SUB]["msgBacklog"].as_u64().unwrap_or(0)
 }
 
@@ -1012,12 +1013,12 @@ fn stream_consumers_share_batched_entries_by_bucket(env: &Env) {
     assert_eq!(stream_backlog(env, &name), 0);
 }
 
-/// The stats of each segment of scalable topic `public/default/<name>`, as `pulsar-admin` gives a regular topic's.
+/// The stats of each segment of scalable topic `public/default/<name>`, as the broker gives a regular topic's.
 fn segment_stats(env: &Env, name: &str) -> Vec<serde_json::Value> {
-    let topic = stats(env, &["scalable-topics", "stats", &format!("public/default/{name}")]);
-    let segments = topic["layout"]["segments"].as_object().expect("the layout's segments");
-    let names = segments.values().map(|s| s["name"].as_str().expect("a segment's name"));
-    names.map(|segment| stats(env, &["scalable-topics", "segment-stats", segment])).collect()
+    let topic = format!("scalable/public/default/{name}");
+    let metadata = stats(env, &topic);
+    let segments = metadata["segments"].as_object().expect("the topic's segments");
+    segments.keys().map(|id| stats(env, &format!("{topic}/segments/{id}/stats"))).collect()
 }
 
 /// Waits until `members` consumers share the one segment of scalable topic `public/default/<name>`, `Key_Shared`.
@@ -1119,7 +1120,7 @@ fn a_stream_consumer_creates_a_missing_topic(env: &Env) {
     run(async {
         let client = proxy_client(env).build().await.unwrap();
         let consumer = stream_consumer(&client, &topic, "first").await;
-        let metadata = stats(env, &["scalable-topics", "get-metadata", &format!("public/default/{name}")]);
+        let metadata = stats(env, &format!("scalable/public/default/{name}"));
         assert_eq!(metadata["segments"].as_object().map(|s| s.len()), Some(1), "{metadata}");
         let producer = client.new_producer(Schema::string()).topic(&topic).create().await.unwrap();
         producer.new_message().key("k").value("hello".to_string()).send().await.unwrap();
@@ -1153,7 +1154,8 @@ fn stream_consumers_split_the_segments(env: &Env) {
     });
 }
 
-/// Polls `condition` for up to 30 seconds.
+/// Polls `condition` for up to 30 seconds. The client runs on this thread too, and stands still during each look, so a
+/// look must be quick: [`stats`] is, `pulsar-admin` isn't.
 async fn wait_for(condition: impl Fn() -> bool, what: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !condition() {

@@ -30,14 +30,14 @@ pub(super) const TESTS: &[Test] = &[
     ("more_stream_consumers_than_buckets_get_a_rebucket", more_stream_consumers_than_buckets_get_a_rebucket),
 ];
 
-/// The active segments of scalable topic `path`, as `get-metadata` gives them.
+/// The active segments of scalable topic `path`, as its metadata gives them.
 fn active_segments(env: &Env, path: &str) -> Vec<serde_json::Value> {
-    let metadata = stats(env, &["scalable-topics", "get-metadata", path]);
+    let metadata = stats(env, &format!("scalable/{path}"));
     let segments = metadata["segments"].as_object().unwrap_or_else(|| panic!("no segments in {metadata}"));
     segments.values().filter(|segment| segment["state"] == "ACTIVE").cloned().collect()
 }
 
-/// The number of entry buckets of a segment as `get-metadata` gives it.
+/// The number of entry buckets of a segment as its topic's metadata gives it.
 fn buckets(segment: &serde_json::Value) -> usize {
     segment["entryBucketSplits"].as_array().map_or(0, Vec::len) + 1
 }
@@ -116,13 +116,11 @@ fn more_stream_consumers_than_buckets_get_a_rebucket(env: &Env) {
         };
         wait_for(rebucketed, "the controller rolls the segment over to eight buckets").await;
         let successor = active_segments(env, &path)[0]["segmentId"].as_u64().unwrap();
+        // The controller hands the successor out once it finds the sealed segment drained, for which it first looks two
+        // seconds after the rollover.
         let attached = || {
-            let topic_stats = stats(env, &["scalable-topics", "stats", &path]);
-            let segment = topic_stats["layout"]["segments"][successor.to_string()]["name"].as_str().map(str::to_string);
-            segment.is_some_and(|segment| {
-                let stats = stats(env, &["scalable-topics", "segment-stats", &segment]);
-                stats["subscriptions"][SUB]["consumers"].as_array().map_or(0, Vec::len) == 5
-            })
+            let stats = stats(env, &format!("scalable/{path}/segments/{successor}/stats"));
+            stats["subscriptions"][SUB]["consumers"].as_array().map_or(0, Vec::len) == 5
         };
         wait_for(attached, "the five consumers share the successor").await;
         let producer = client.new_producer(Schema::string()).topic(&topic).create().await.unwrap();

@@ -152,6 +152,13 @@ impl Env {
         if code == Some(0) { Ok(stdout) } else { Err(stderr) }
     }
 
+    /// What the broker's admin API answers at `/admin/v2/<path>`, as the admin: what `pulsar-admin` prints, without the
+    /// seconds its JVM takes to start.
+    pub fn get(&self, path: &str) -> String {
+        let auth = "-H \"Authorization: Bearer $(cat /it/admin.token)\"";
+        self.exec(&["bash", "-c", &format!("curl -sSf {auth} 'http://localhost:8080/admin/v2/{path}'")])
+    }
+
     /// Starts a Java v4 consumer of `topic` on `subscription`, of type `kind` (`Exclusive`, `Shared`, …), from the
     /// earliest message, in the broker container: a `pulsar-client consume` that acknowledges each message it prints,
     /// and runs until [`Env::stop`].
