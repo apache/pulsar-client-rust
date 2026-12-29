@@ -371,10 +371,10 @@ and sticky `Key_Shared` ranges.
 **Checks:** a pattern consumer picks up a topic created after it subscribed. A reader starts at the earliest, the
 latest and a stored id, inclusive or not.
 
-In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
+Done, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
 namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
 and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
-`tests/PORTING-classic.md`, and ports them. Six are in. The first: the ids a consumer hands out name the topic of
+`tests/PORTING-classic.md`, and ports them. The first: the ids a consumer hands out name the topic of
 their message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes;
 `with_topic` names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go
 to the partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned
@@ -427,6 +427,15 @@ The sixth: the reader's other checks against 4.0.14 and 5.0.1, which found nothi
 messages under its readers, all of them or all but those that it compacted, and loads the topic again. A reader reads
 one partition by its name, a non-persistent topic wherever it starts, and the records of a Java producer. Beside Java's
 reader, it reads the same messages, under the same ids, from each start that an id can name, inclusive or not.
+
+The seventh: a reader of several topics, partitioned or not, in the three APIs, and the reader's other settings. It
+has a place on each topic and partition, and starts at the earliest or the latest position of them all. It can also
+start some time back, which the broker counts and the reader then asks it for; read only the keys whose hash is in
+given ranges, or the topics as compaction left them; and have the name made up for its subscription start with a role.
+The simulated broker counts a start back, and leaves out a reader's other keys. The checks against 4.0.14 and 5.0.1
+read a topic and a partitioned one together, from each end and once they are unloaded, beside Java's reader; seek every
+partition or one; start hours back, on messages that a Java producer publishes at such times; follow the partitions
+added; and read topics that the broker compacted, before it dropped their messages and after.
 
 ### 5. Java's v4 tests
 

@@ -21,9 +21,9 @@ under the License.
 
 The classic crate's tests port the scenarios of the Java v4 client's tests, as [`PORTING.md`](PORTING.md) ports the V5
 client's ([9](../docs/9-classic-api.md) §9), and the Go client's where Go has the cleaner test of the same behaviour.
-This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in nine parts, each porting its own rows.
-Step 4, for several topics and the reader, ports its own in seven parts, which this file maps as each is built. The
-rest of Java's v4 tests are mapped with step 5.
+This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in nine parts, each porting its own rows,
+and those of several topics and of the reader, which step 4 ports in seven. The rest of Java's v4 tests are mapped with
+step 5.
 
 The Java tests are those of [apache/pulsar](https://github.com/apache/pulsar) at `v4.0.14` and `v5.0.1`, the Go tests
 those of [apache/pulsar-client-go](https://github.com/apache/pulsar-client-go) at `27e4313`, after v0.20.0. Ports keep
@@ -1001,7 +1001,7 @@ says where it starts, and can move it and ask whether there is a message to read
 [core-consumer], the API's in [`reader_tests.rs`][c-reader], and the checks against 4.0.14 and 5.0.1 in `reader.rs` of
 [c-integration]. The Java tests are `ReaderTest`'s and `TopicReaderTest`'s, and the Go ones `reader_test.go`'s, but for
 those named with their class or file. All are covered, but for what a row says. What else a real broker shows is part
-5b's. Readers on several topics or partitions, and their other settings, are the last part's.
+5b's. Readers on several topics or partitions, and their other settings, are part 6's.
 
 - Where a reader starts.
   - At either end: Java `testSimpleReader`, `testReaderAfterMessagesWerePublished`, `testMultipleReaders` and
@@ -1036,7 +1036,7 @@ those named with their class or file. All are covered, but for what a row says. 
     `NonDurableSubscriptionTest.testHasMessageAvailableIfIncomingQueueNotEmpty`: engine
     `a_reader_has_a_message_that_is_in_or_that_the_broker_has`, API
     `a_reader_asks_the_broker_only_if_no_message_is_in`.
-  - The last message ids: Java `testReaderGetLastMessageIds` (partly covered: the reader of one topic), Go
+  - The last message ids: Java `testReaderGetLastMessageIds`, its part on one topic, Go
     `TestReaderGetLastMessageID`: API `a_reader_reads_one_topic_or_partition`, real `a_reader_reads_one_partition`.
 - Seeks.
   - To a message: Java `testReaderIsAbleToSeekWithMessageIdOnMiddleOfTopic` and `testHasMessageAvailableAfterSeek`, Go
@@ -1122,6 +1122,79 @@ row says. A topic is unloaded, then trimmed through the admin API, where Java's 
 - It reads a Java producer's records: Java `SimpleTypedProducerConsumerTest.testAvroProducerAndAutoSchemaReader`:
   `a_reader_reads_the_records_of_a_java_producer`.
 
+## Step 4, part 6: the reader on several topics, and its other settings
+
+Done. A reader takes several topics, partitioned or not, as Java's `MultiTopicsReaderImpl` does, and starts at the
+earliest or the latest position of them all, or some time back. It can read them compacted, or only some of their keys.
+The engine's tests are in [p-classic] and [p-consumer], the simulated broker's in [`world.rs`][tk-world] and
+[`subscription_types.rs`][tk-types], the API's in [`reader_tests.rs`][c-reader], and the checks against 4.0.14 and 5.0.1
+in `reader_topics.rs` and `compaction.rs` of [c-integration]. All are covered, but for what a row says.
+
+- Several topics, and partitions.
+  - What a reader reads of them: Java `TopicReaderTest`'s `testSimpleMultiReader`,
+    `testMultiReaderAfterMessagesWerePublished`, `testMultiMultipleReaders`, `testMultiReaderOnLatestMessage`,
+    `testSimpleMultiReaderReachEndOfTopic` and `testMultiReaderReachEndOfTopicOnMessageWithBatches`,
+    `MultiTopicsReaderTest`'s `testReadMessageWithoutBatching`, `testReadMessageWithBatching`,
+    `testHasMessageAvailableAsync`, `testMultiTopic`, `testMultiNonPartitionedTopicWithStartMessageId` and
+    `shouldSupportCancellingReadNextAsync`, and Go `TestReaderOnPartitionedTopic` (partly covered: each partition's
+    messages in order; Go's asserts one over all of them): engine
+    `a_reader_has_a_message_as_long_as_a_partition_does`, API and real `a_reader_reads_every_topic_and_partition`.
+  - Inclusive, at the latest position: Java `MultiTopicsReaderTest`'s
+    `testReadMessageWithoutBatchingWithMessageInclusive` and `testReadMessageWithBatchingWithMessageInclusive`: engine
+    `an_inclusive_reader_starts_with_the_last_message_of_each_partition`, API
+    `an_inclusive_reader_at_the_latest_position_has_the_last_message_of_each_topic`, real
+    `a_reader_reads_every_topic_and_partition`.
+  - The last message ids: Java `ReaderTest.testReaderGetLastMessageIds`, its part on several topics: API and real
+    `a_reader_reads_every_topic_and_partition`.
+  - Seeks: Java `TopicReaderTest`'s `testMultiReaderNonDurableIsAbleToSeekRelativeTime`,
+    `testMultiReaderIsAbleToSeekWithTimeOnBeginningOfTopic` and `testMultiReaderIsAbleToSeekWithTimeOnMiddleOfTopic`,
+    and `MultiTopicsReaderTest.testMultiTopicSeekByFunction` (partly covered: a seek on each partition, by id and not by
+    time): API and real `a_seek_moves_a_reader_on_every_partition_or_one`.
+  - Its topics are unloaded: Java `TopicReaderTest.testMultiReaderMessageAvailableAfterRestart`: API
+    `a_reader_goes_on_after_the_last_message_it_read_of_each_partition`, real
+    `a_reader_reads_every_topic_and_partition`.
+  - Its permits: Java `NonDurableSubscriptionTest.testFlowCountForMultiTopics`: engine
+    `a_reader_asks_for_messages_once_on_each_partition`.
+  - Its subscriptions: Java `ReaderTest.testReaderSubName`, `TopicReaderTest.testMultiTopicStats` and
+    `MultiTopicsReaderTest.testRemoveSubscriptionForReaderNeedRemoveCursor`: API and real
+    `a_reader_has_one_subscription_on_every_partition`.
+  - Partitions added later: Java `MultiTopicsReaderTest.testReaderAutoUpdatePartitionsDisabled`, only on master, by what
+    comes of it: API and real `a_reader_reads_partitions_added_later`. And a topic deleted: Java
+    `TopicAutoCreationTest.testPartitionsNotCreatedAfterDeletion` (partly covered: its reader), whose 4.0.14 version
+    takes the partition being there again: real `a_reader_leaves_a_deleted_topic_deleted`.
+- A start some time back: Java `testReaderWithTimeLong`, in `ReaderTest` and `MultiTopicsReaderTest`, with a topic
+  unloaded for a broker restarted, and `MultiTopicsReaderTest.testMultiNonPartitionedTopicWithRollbackDuration`: engine
+  `a_classic_reader_that_starts_some_time_back_counts_back_once`, simulated broker
+  `a_readers_subscription_goes_back_as_far_as_each_subscribe_says`, API and real `a_reader_starts_some_time_back`. Java
+  `BuildersTest.shouldNotSetTwoOptAtTheSameTime`: API `create_refuses_invalid_settings`.
+- Some of the keys: Java `testKeyHashRangeReader`, in `ReaderTest` and `MultiTopicsReaderTest`: engine
+  `a_classic_reader_declares_its_key_ranges`, simulated broker `a_reader_gets_the_messages_of_its_key_ranges`, API and
+  real `a_reader_reads_the_keys_of_its_ranges`; and the ranges that it refuses: API `create_refuses_invalid_settings`.
+- Compacted topics, real: Java `CompactionTest.testCompactionWithReader`,
+  `CompactedTopicTest.testReadMessageFromCompactedLedger` and, only from 5.0 on,
+  `MissingCompactedLedgerTest.testNeverCompactedTopicStillReadsOriginalEntries`:
+  `a_compacted_reader_has_the_last_message_of_each_key`. `CompactedTopicTest`'s `testLastMessageIdForCompactedLedger`
+  and `testReadCompactedLatestMessageWithInclusive`: `a_compacted_reader_has_what_only_compaction_kept`. Its
+  `testReader` and `testHasMessageAvailableWithNullValueMessage`: `a_compacted_reader_has_no_message_of_a_deleted_key`.
+  Its `testReadCompleteMessagesDuringTopicUnloading`: `a_compacted_reader_reads_on_once_its_topic_is_unloaded`.
+- The thread-safe and blocking APIs (new): `the_other_apis_read_several_topics`.
+
+Where the classic reader differs from Java, beside what part 5a says:
+
+- A message's id is refused as the start on several topics, as Java's refuses it on a partitioned one. On a list, Java's
+  starts every topic at that id.
+- It takes one seek at a time, as the consumer does. Java's takes seeks of different topics and partitions at once, and
+  refuses only a second one on the same.
+- How long back it starts goes to the broker until the reader knows where that led. Java's sends it again after a seek
+  to the earliest position or by time, and when it subscribes again before its first message, and the broker then
+  counts back again.
+- One that starts back past every message knows that it has none. Java's says that there is one, as it compares the last
+  message with the earliest position.
+- A start less than a second back is refused. Java's leaves out what is beyond whole seconds, and takes none for no
+  duration at all.
+- On a partitioned topic, `topic()` is that topic. Java's reader makes up a name there, as for several topics.
+- One told not to follow the partition count doesn't, as on master. Java's reader ignores that at 4.0.14 and 5.0.1.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -1184,6 +1257,11 @@ New tests, in the part named:
     the same ids: `a_reader_reads_what_javas_does_from_each_start`;
   - one that starts at the latest position of a non-persistent topic, or seeks there:
     `a_non_persistent_topics_readers_leave_nothing`.
+- With a reader of several topics (step 4's part 6):
+  - one that goes on where another stopped, from the ids stored of each: API
+    `a_reader_goes_on_where_another_stopped_on_each_partition`, real `a_seek_moves_a_reader_on_every_partition_or_one`;
+  - where it starts on a partition added later: engine `a_partition_added_later_is_read_from_the_readers_start`;
+  - one that starts back past every message: API and real `a_reader_starts_some_time_back`.
 - On many topics, of which a message or a deadline touches only its own: engine
   `receives_go_on_in_turn_as_topics_come_go_and_empty`, `each_topic_has_its_own_deadlines` and
   `a_topic_that_is_gone_leaves_no_deadline`.
@@ -1220,6 +1298,7 @@ New tests, in the part named:
   `BuildersTest.readerBuilderLoadConfTest`, `ConfigurationDataUtilsTest.testLoadReaderConfigurationData`,
   `DefaultSchemasTest.testReaderInstantiation`), its callback threads
   (`ReaderTest.testAvoidUsingIoThreadToGetValueOfMessage`) and interrupts (`ClientInterruptTest.testCreateReader`).
+  `MultiTopicsReaderTest.testMultiReaderSeek` asserts nothing.
 - **Out of scope.** What [9](../docs/9-classic-api.md) §2 leaves for later: broker-confirmed acks (Go
   `TestAckWithResponse`, `TestCumulativeAckWithResponse`), dead-letter topics, chunking, encryption and transactions;
   and message listeners, batch receive and interceptors. So for readers. For later too: redelivery backoff (question 1)
@@ -1233,10 +1312,10 @@ New tests, in the part named:
   refuses: `ZeroQueueSizeTest` (9). What question 6 leaves out. Settings for each topic:
   `ConsumerImplTest.testTopicPriorityLevel`, `ConsumerBuilderImplTest.testTopicConsumerBuilder` and
   `TopicConsumerBuilderImplTest` (2). A seek by a function: `SubscriptionSeekTest`'s `testSeekTimeByFunction` and
-  `testExceptionBySeekFunction`, and the rows of others by a function. A timeout of the lookups' own, longer than the
-  operation timeout: `LookupRetryTest`'s `testTimeoutRetriesOnPartitionMetadata` and `testTimeoutOnLookup`, whose broker
-  leaves lookups unanswered, and those of `testManyFailures`.
-- **Step 4's.** Readers on several topics or partitions, with their other settings.
+  `testExceptionBySeekFunction`, `MultiTopicsReaderTest.testMultiTopicSeekByFunctionWithException`, and the rows of
+  others by a function. A timeout of the lookups' own, longer than the operation timeout: `LookupRetryTest`'s
+  `testTimeoutRetriesOnPartitionMetadata` and `testTimeoutOnLookup`, whose broker leaves lookups unanswered, and those
+  of `testManyFailures`.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference. Under a
   reader: the state that it reports of a cursor (`ReaderTest.testReaderCursorStatsCorrect`), and how it recovers and
   compacts a topic (`SimpleProducerConsumerTest.testFencedLedger`,

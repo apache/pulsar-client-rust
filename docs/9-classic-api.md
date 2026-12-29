@@ -284,35 +284,53 @@ ids come by name.
 
 ### 6.4 Reader
 
-Java's `ReaderImpl`: a consumer (§6.2) on an Exclusive subscription that isn't durable, and that lasts as long as the
-reader. It is on one topic so far, or on one partition, by its name. Topics with partitions, several topics, a start
-some time back, compacted reads and a share of the keys come next.
+Java's `ReaderImpl`, and its `MultiTopicsReaderImpl` over several topics or partitions: a consumer (§6.2, §6.3) on an
+Exclusive subscription that isn't durable, and that lasts as long as the reader.
 
-- **Where it starts** has to be given, as in Java: the earliest position, the latest, or a message's id, after which it
-  starts, or at which, if its start is inclusive. That goes for its seeks to a message too. The broker starts at that
-  message's entry, and the reader leaves out what comes before in there. An id that names another topic is refused, as
-  the consumer refuses it, where Java's never looks at the name.
+- **Where it starts** has to be given, as in Java: the earliest position, the latest, a message's id, after which it
+  starts, or at which, if its start is inclusive, or some time back. The inclusive start goes for its seeks to a message
+  too. The broker starts at that message's entry, and the reader leaves out what comes before in there. An id that names
+  another topic is refused, as the consumer refuses it, where Java's never looks at the name.
+- **Some time back** (Java's `startMessageFromRollbackDuration`), in whole seconds, it starts at the first message
+  published since. The broker counts back from its own clock, each time that a subscribe says how long, over a seek too.
+  So the reader says it only until it knows where that led. Java's says it again after a seek to the earliest position
+  or to a publish time, and when it subscribes again before its first message.
 - **Its place** is after the last message it read, or where it started, or sought since. The broker forgets it with the
-  connection, so each subscribe says it. Only the broker knows where the latest position is, or that of a publish time.
-  A reader that starts or seeks there asks it where its subscription is, which the answer to `CommandGetLastMessageId`
-  tells, before its create or its seek completes. If it then loses its connection before it reads a message, it still
-  reads what comes meanwhile. Java's goes back to the latest position, and misses that, or, after a seek to a publish
-  time, to the topic's first message.
-- **`has_message_available`** is true if a message is in. Otherwise the reader compares its place with the id of the
-  topic's last message, for which it asks the broker, unless the last one it heard of comes after its place already.
-  An inclusive reader at the latest position, which read nothing yet, has the topic's last message to read, as in Java:
-  this call moves it there. If messages were sent since it started, it has those instead. Java's, if none of them is in
-  yet, skips all but the last. Without the call, it reads only what comes.
+  connection, so each subscribe says it. Only the broker knows where the latest position is, that of a publish time, or
+  where some time back leads. A reader that starts or seeks there asks it where its subscription is, which the answer to
+  `CommandGetLastMessageId` tells, before its create or its seek completes. If it then loses its connection before it
+  reads a message, it still reads what comes meanwhile. Java's goes back to the latest position, and misses that, or,
+  after a seek to a publish time, to the topic's first message.
+- **On several topics or partitions,** it has a place on each. It starts at the earliest position of them all, at the
+  latest, or some time back. A message's id is of one of them, so it refuses to start there, as Java's does on a
+  partitioned topic: on a list, Java's starts every topic at that id. To go on from ids that it stored, an application
+  seeks each topic and partition to its own, one after the other. Java's takes these seeks at once, and refuses only a
+  second one on the same topic or partition. A partition added later is found as a consumer finds it (§6.2), unless that
+  is turned off, which Java's reader ignores as of 5.0.1, and is read as if the reader started then: from the earliest
+  position, from the latest, or from some time back. `topic()` is the partitioned topic, where Java's reader makes up a
+  name.
+- **`has_message_available`** is true if a message is in. Otherwise the reader compares its place on each topic with the
+  id of that topic's last message, for which it asks the broker, unless the last one it heard of comes after its place
+  already. An inclusive reader at the latest position has the last message to read of each topic and partition where it
+  read nothing yet, as in Java: this call moves it there. If messages were sent since it started, it has those instead.
+  Java's, if none of them is in yet, skips all but the last. Without the call, it reads only what comes. After a start
+  some time back, Java's compares with the earliest position, and says that there is a message though all of them are
+  older.
 - **It acknowledges what it reads,** cumulatively, as Java's does, which only tells the broker how far it is: the
   subscription holds no data back, and frees none. If the broker drops messages before it read them, it goes on with
   the first one left. It may have been told of one of those by then, and `has_message_available` still says so, as
   Java's does.
-- **Its subscription** is named `reader-` and ten random hexadecimal digits, as Java's, unless it is given a name. The
+- **A share of the keys** (Java's `keyHashRange`) is the hash ranges of a sticky `Key_Shared` consumer, on the reader's
+  Exclusive subscription: the broker reads past the entries of the other keys. It doesn't tell the reader so. While the
+  topic's last message is one of those, `has_message_available` is true and the read after it waits, as Java's.
+- **Read compacted** as the consumer does (§6.2). The last message is then the last one that compaction left.
+- **Its subscription** is named `reader-` and ten random hexadecimal digits, or `multiTopicsReader-` and those on
+  several topics or partitions, after a role's prefix if it is given one, as Java's, unless it is given a name. The
   broker refuses a second reader of that name, a reader with the name of a durable subscription, and a consumer with the
   name of a reader's.
 - **A non-persistent topic** has no places, and gives all its messages the id `0:0`. A reader there reads what comes,
-  and leaves nothing out, and a seek does nothing. The broker names no last message, so `has_message_available` fails if
-  none is in, as in Java.
+  and leaves nothing out, whatever keys it asks for, and a seek or a start some time back does nothing. The broker names
+  no last message, so `has_message_available` fails if none is in, as in Java.
 
 ## 7. The engine, apart from the scalable layer
 
@@ -347,8 +365,8 @@ code is cut that way:
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without
-entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes, readers that seek and
-acknowledge, `CommandGetTopicsOfNamespace` and the topic-list watch.
+entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes, readers that seek,
+acknowledge or start some time back, `CommandGetTopicsOfNamespace` and the topic-list watch.
 
 ## 8. Brokers
 

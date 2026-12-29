@@ -40,7 +40,8 @@
 //!   the entry before. A `Key_Shared` subscription by entry bucket forbids them: the consumer acknowledges one by one
 //!   every message it gave the application up to the one at the position, in the order it gave them (*key-shared* §4).
 //! - **`Key_Shared`** subscriptions take keys by entry bucket, the V5 consumers' way, or by key, Java v4's: the broker
-//!   splits the key hashes over the consumers, or each consumer takes the hash ranges it names ([`KeyShared`]).
+//!   splits the key hashes over the consumers, or each consumer takes the hash ranges it names ([`KeyShared`]). A
+//!   classic reader can name such ranges too, on its Exclusive subscription: the broker leaves out the other keys.
 //! - **Failover.** The broker tells each consumer whether it is the active one. The consumer passes that on
 //!   ([`SegmentConsumer::on_active_consumer_change`]) and keeps nothing of it.
 //! - **Draining.** Once paused, the consumer gives the application nothing more, and [`SegmentConsumer::is_settled`]
@@ -81,9 +82,10 @@
 //!   and the layer above acknowledges what they give, so the broker can tell how far they are. They start after a
 //!   message or at it ([`ConsumerOptions::start_inclusive`]), and leave out only what comes before that in its own
 //!   entry, whatever was acknowledged: a message of a lower id is a new one, as on a topic that moved to another
-//!   cluster. Only the broker knows where the latest position is, or that of a publish time. A classic reader that
-//!   starts or seeks there asks it first ([`Action::Locate`]), then waits for the messages: if it has to subscribe
-//!   again before the first one, it goes on from the same place.
+//!   cluster. Or they start some time back, which the broker counts each time that a subscribe says so. Only the broker
+//!   knows where that leads, where the latest position is, or that of a publish time. A classic reader that starts or
+//!   seeks there asks it first ([`Action::Locate`]), then waits for the messages: if it has to subscribe again before
+//!   the first one, it goes on from the same place.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
@@ -159,10 +161,10 @@ pub struct ConsumerOptions {
     /// Whether the next message after a seek to a message is that one, rather than the one after it, and so the first
     /// one of a classic reader that starts at a message: Java v4's `startMessageIdInclusive`, for the classic consumer.
     pub start_inclusive: bool,
-    /// For a classic reader, where it starts: [`EntryId::EARLIEST`], [`EntryId::LATEST`], or a message's id. Its
-    /// subscription isn't durable: it lasts as long as the consumer.
-    pub reader_start: Option<EntryId>,
-    /// For a `Key_Shared` subscription, how the consumer takes its share of the keys.
+    /// For a classic reader, where it starts. Its subscription isn't durable: it lasts as long as the consumer.
+    pub reader_start: Option<ReaderStart>,
+    /// For a `Key_Shared` subscription, how the consumer takes its share of the keys. For a classic reader, on an
+    /// Exclusive one, [`KeyShared::Sticky`] names the keys that it reads.
     pub key_shared: KeyShared,
     /// For a `Key_Shared` subscription by key, whether the broker may give a consumer the messages of a key that came
     /// to it before the consumer that had the key acknowledged that key's earlier messages, as Java v4's
@@ -176,6 +178,17 @@ pub struct ConsumerOptions {
     /// connection, unless the topic is gone. Without it, an error not worth retrying closes the consumer, and the layer
     /// above subscribes again.
     pub classic_reconnects: bool,
+}
+
+/// Where a classic reader starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderStart {
+    /// After a message, or at it ([`ConsumerOptions::start_inclusive`]). [`EntryId::EARLIEST`] is before the first
+    /// message of the topic, [`EntryId::LATEST`] after the last one.
+    Message(EntryId),
+    /// At the first message published this long before the broker takes the reader, or since: Java v4's
+    /// `startMessageFromRollbackDuration`.
+    Ago { seconds: u64 },
 }
 
 /// How a `Key_Shared` subscription's consumer takes its share of the keys. Every consumer of a subscription takes them
@@ -428,11 +441,26 @@ struct Place {
     at: EntryId,
     /// Whether it started at the latest position, or sought it last, and took nothing since.
     at_latest: bool,
+    /// How many seconds back the reader starts, until the broker tells where that leads. Meanwhile, `at` is the
+    /// earliest position.
+    ago: Option<u64>,
 }
 
 impl Place {
     fn new(at: EntryId) -> Self {
-        Self { at, at_latest: at == EntryId::LATEST }
+        Self { at, at_latest: at == EntryId::LATEST, ago: None }
+    }
+
+    fn start(start: ReaderStart) -> Self {
+        match start {
+            ReaderStart::Message(id) => Self::new(id),
+            ReaderStart::Ago { seconds } => Self { ago: Some(seconds), ..Self::new(EntryId::EARLIEST) },
+        }
+    }
+
+    /// Whether only the broker knows where it is.
+    fn is_for_the_broker_to_tell(&self) -> bool {
+        self.at == EntryId::LATEST || self.ago.is_some()
     }
 }
 
@@ -553,8 +581,9 @@ impl SegmentConsumer {
             actions: VecDeque::new(),
         };
         if let Some(start) = consumer.options.reader_start {
-            consumer.place = Some(Place::new(start));
-            consumer.start_after = consumer.last_left_out(start);
+            let place = Place::start(start);
+            consumer.place = Some(place);
+            consumer.start_after = consumer.last_left_out(place.at);
         }
         consumer.actions.push_back(Action::Connect { generation: 1 });
         consumer
@@ -614,10 +643,14 @@ impl SegmentConsumer {
         };
         // The broker may have moved a classic reader already where a seek leads, before it answered.
         let place = self.place.map(|place| match self.seek {
-            Some(Seek::Sent { to, .. } | Seek::Moved { to, .. }) => to.start(),
-            _ => place.at,
+            Some(Seek::Sent { to, .. } | Seek::Moved { to, .. }) => Place::new(to.start()),
+            _ => place,
         });
-        let start = self.position.or(place);
+        let start = self.position.or(place.map(|place| place.at));
+        // A classic reader names its key ranges as it subscribes, though its subscription is Exclusive, as Java v4's
+        // does.
+        let names_keys =
+            self.options.sub_type == SubType::Key_Shared || matches!(self.options.key_shared, KeyShared::Sticky(_));
         let subscribe = CommandSubscribe {
             topic: self.topic.to_string(),
             subscription: self.options.subscription.clone(),
@@ -630,10 +663,11 @@ impl SegmentConsumer {
             initialPosition: Some(self.options.initial_position),
             read_compacted: self.options.read_compacted.then_some(true),
             subscription_properties: key_values(&self.options.subscription_properties),
-            keySharedMeta: (self.options.sub_type == SubType::Key_Shared).then(|| self.key_shared_meta()).into(),
+            keySharedMeta: names_keys.then(|| self.key_shared_meta()).into(),
             // A reader's subscription lasts as long as its consumer, and starts after its position.
             durable: start.map(|_| false),
             start_message_id: start.map(|start| start.to_proto()).into(),
+            start_message_rollback_duration_sec: place.and_then(|place| place.ago),
             force_topic_creation: (!self.options.create_topic).then_some(false),
             consumer_epoch: Some(self.epoch),
             ..Default::default()
@@ -699,7 +733,7 @@ impl SegmentConsumer {
     /// Starts on the subscription of `generation`: at once, unless a classic reader has to learn its place first. A
     /// non-persistent topic has no places.
     fn locate_or_start(&mut self, generation: u64, consumer_id: u64) {
-        let unknown = self.persistent && self.place.is_some_and(|place| place.at == EntryId::LATEST);
+        let unknown = self.persistent && self.place.is_some_and(|place| place.is_for_the_broker_to_tell());
         if unknown || matches!(self.seek, Some(Seek::Moved { .. })) {
             self.link = Link::Locating { generation, consumer_id };
             self.actions.push_back(Action::Locate { generation });
@@ -724,6 +758,7 @@ impl SegmentConsumer {
         }
         if let (Some(place), Ok(position)) = (&mut self.place, &position) {
             place.at = EntryId { entry_id: position.entry_id + 1, ..*position };
+            place.ago = None;
         }
         self.start(generation, consumer_id);
         if sought {

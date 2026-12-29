@@ -15,15 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 //! The classic consumer's state machine, driven by hand: what it adds to the segment consumers it runs, which
-//! `consumer.rs` tests, on a topic that isn't partitioned, as a reader, on a partitioned topic, on several topics, then
-//! on those that match a pattern. Its task runs it against a simulated broker in `apache-pulsar-core`'s tests.
+//! `consumer.rs` tests, on a topic that isn't partitioned, as a reader, on a partitioned topic, as a reader there, on
+//! several topics, then on those that match a pattern. Its task runs it against a simulated broker in
+//! `apache-pulsar-core`'s tests.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apache_pulsar_protocol::classic_consumer::{ClassicConsumer, Partitioning, Pattern};
 use apache_pulsar_protocol::consumer::{
-    ConsumerOptions, LastMessageIdsError, NotOwned, SeekError, SeekTo, UnsubscribeError,
+    ConsumerOptions, LastMessageIdsError, NotOwned, ReaderStart, SeekError, SeekTo, UnsubscribeError,
 };
 use apache_pulsar_protocol::consumer_machine::{Action, Answer, Ask, Machine, WatchEvent};
 use apache_pulsar_protocol::frame::PayloadSection;
@@ -296,7 +297,7 @@ fn an_id_of_another_topic_is_refused() {
 
 /// The settings of a reader that starts after `start`, or at it.
 fn reading_from(start: EntryId, start_inclusive: bool) -> ConsumerOptions {
-    ConsumerOptions { reader_start: Some(start), start_inclusive, ..options() }
+    ConsumerOptions { reader_start: Some(ReaderStart::Message(start)), start_inclusive, ..options() }
 }
 
 /// The broker answers a call for the last message ids with `last`.
@@ -362,10 +363,11 @@ fn a_reader_at_the_latest_position_asks_where_that_is() {
         assert_eq!(t.actions(), [Action::Ask { segment: 0, generation: 1, ask: Ask::Position }]);
         t.consumer.on_answer(0, 1, Answer::Position(Ok(id(4))), t.now);
         assert_eq!(t.actions()[0], Action::Subscribed(Ok(())));
-        assert_eq!(t.consumer.last_message_to_read(), None);
-        for (last, to_read) in [(EntryId::EARLIEST, None), (id(4), start_inclusive.then(|| id(4)))] {
+        assert_eq!(t.consumer.last_messages_to_read(), []);
+        for (last, to_read) in [(EntryId::EARLIEST, false), (id(4), start_inclusive)] {
             told_the_last_id(&mut t, last);
-            assert_eq!((t.consumer.has_message(), t.consumer.last_message_to_read()), (false, to_read));
+            let to_read = Vec::from_iter(to_read.then_some((0, SeekTo::Message(last))));
+            assert_eq!((t.consumer.has_message(), t.consumer.last_messages_to_read()), (false, to_read));
         }
     }
 }
@@ -1049,6 +1051,127 @@ fn a_partition_added_later_that_fails_gets_no_consumer() {
     assert_eq!(t.actions().last(), Some(&Action::CloseConsumer { segment: 2, generation: 1 }));
     t.consumer.on_closed(2, 1, t.now);
     assert_eq!(t.actions(), [Action::Closed]);
+}
+
+// A reader of a partitioned topic.
+
+impl Parts {
+    /// A reader on `partitions` partitions of [`TOPIC`], which starts at the latest position of each, after its entry
+    /// 9.
+    fn reading_from_the_latest(start_inclusive: bool, partitions: u32) -> Self {
+        let mut t = Self::new(reading_from(EntryId::LATEST, start_inclusive), partitions, None).subscribe();
+        for segment in 0..partitions.into() {
+            t.consumer.on_answer(segment, 1, Answer::Position(Ok(id(9))), t.now);
+        }
+        t.actions();
+        t
+    }
+
+    /// The broker answers a call for the last message ids with `last`, one for each partition.
+    fn told_the_last_ids(&mut self, last: &[EntryId]) {
+        let call = self.consumer.last_message_ids(self.now).unwrap();
+        for (segment, last) in (0..).zip(last) {
+            self.consumer.on_answer(segment, 1, Answer::LastMessageId { call, id: Ok(*last) }, self.now);
+        }
+        self.actions();
+    }
+}
+
+/// Java `NonDurableSubscriptionTest.testFlowCountForMultiTopics`: a reader of several partitions subscribes on each,
+/// from where it starts, and asks each for messages once, as soon as the brokers told it where that is on them all.
+#[test]
+fn a_reader_asks_for_messages_once_on_each_partition() {
+    let mut t = Parts::new(reading_from(EntryId::LATEST, false), 5, None);
+    t.actions();
+    for segment in 0..5 {
+        let subscribe = t.consumer.subscribe_command(segment, 7).unwrap().subscribe;
+        assert_eq!(subscribe.durable, Some(false));
+        assert_eq!(EntryId::from_proto(&subscribe.start_message_id), EntryId::LATEST);
+        t.consumer.on_subscribed(segment, 1, 7);
+    }
+    assert_eq!(asked(&t.actions(), |ask| *ask == Ask::Position), [0, 1, 2, 3, 4]);
+    for segment in 0..5 {
+        assert_eq!(t.actions(), []);
+        t.consumer.on_answer(segment, 1, Answer::Position(Ok(id(9))), t.now);
+    }
+    let actions = t.actions();
+    assert_eq!(actions[0], Action::Subscribed(Ok(())));
+    assert_eq!((actions.len(), flows(&actions)), (6, (0..5).map(|segment| (segment, 4)).collect()));
+    t.advance(MINUTE);
+    assert_eq!(t.actions(), []);
+}
+
+/// Java's `MultiTopicsConsumerImpl.hasMessageAvailableAsync`: a reader has a message to read as long as one of its
+/// partitions has one after its place there.
+#[test]
+fn a_reader_has_a_message_as_long_as_a_partition_does() {
+    let mut t = Parts::subscribed(reading_from(EntryId::EARLIEST, false), 3);
+    t.told_the_last_ids(&[id_of(0, 1), EntryId::EARLIEST, id_of(2, 0)]);
+    for (segment, entry, has) in [(2, 0, true), (0, 0, true), (0, 1, false)] {
+        assert!(t.consumer.has_message());
+        t.deliver(segment, 1, entry);
+        assert_eq!(t.take_all(), [(segment as i64, segment as i32, entry as i64)]);
+        assert_eq!(t.consumer.has_message(), has, "after {entry} of {segment}");
+    }
+}
+
+/// Java `MultiTopicsReaderTest`'s `testReadMessageWithoutBatchingWithMessageInclusive` and
+/// `testReadMessageWithBatchingWithMessageInclusive`: an inclusive reader at the latest position starts with the last
+/// message of each partition that has one, where it took none since. It seeks to them all at once, as one seek, each on
+/// its partition.
+#[test]
+fn an_inclusive_reader_starts_with_the_last_message_of_each_partition() {
+    let last = [id_of(0, 9), EntryId::EARLIEST, id_of(2, 4), id_of(3, 10)];
+    let mut t = Parts::reading_from_the_latest(false, 4);
+    t.told_the_last_ids(&last);
+    assert_eq!(t.consumer.last_messages_to_read(), []);
+
+    let mut t = Parts::reading_from_the_latest(true, 4);
+    t.deliver(3, 1, 10);
+    assert_eq!(t.take_all(), [(3, 3, 10)]);
+    t.told_the_last_ids(&last);
+    let to_read = t.consumer.last_messages_to_read();
+    assert_eq!(to_read, [0, 2].map(|segment| (segment, SeekTo::Message(last[segment as usize]))));
+    assert!(!t.consumer.has_message());
+    t.consumer.seek_each(to_read.clone(), t.now).unwrap();
+    let sought = t.actions().into_iter().map(|action| match action {
+        Action::Ask { segment, ask: Ask::Seek(command), .. } => (segment, command.seek.message_id.entryId),
+        other => panic!("not a seek: {other:?}"),
+    });
+    assert_eq!(sought.collect::<Vec<_>>(), [(0, 9), (2, 4)]);
+    assert_eq!(t.consumer.seek_each(to_read, t.now), Err(SeekError::InProgress));
+    t.consumer.on_answer(0, 1, Answer::Sought(Ok(())), t.now);
+    assert!(!t.actions().contains(&Action::Sought(Ok(()))));
+    t.consumer.on_answer(2, 1, Answer::Sought(Ok(())), t.now);
+    assert_eq!(t.actions().last(), Some(&Action::Sought(Ok(()))));
+    assert_eq!((t.consumer.has_message(), t.consumer.last_messages_to_read()), (true, vec![]));
+    t.deliver(0, 1, 9);
+    t.deliver(2, 1, 4);
+    assert_eq!(t.take_all(), [(0, 0, 9), (2, 2, 4)]);
+    assert!(!t.consumer.has_message());
+}
+
+/// Java's `MultiTopicsConsumerImpl`, whose readers pass their start on to the partitions added later: such a partition
+/// is read from where the reader started, some time back from then, wherever it was moved since.
+#[test]
+fn a_partition_added_later_is_read_from_the_readers_start() {
+    let options = ConsumerOptions { reader_start: Some(ReaderStart::Ago { seconds: 7200 }), ..options() };
+    let mut t = Parts::new(options, 1, Some(MINUTE)).subscribe();
+    t.consumer.on_answer(0, 1, Answer::Position(Ok(id(4))), t.now);
+    t.consumer.seek(None, SeekTo::Message(EntryId::EARLIEST), t.now).unwrap();
+    t.consumer.on_answer(0, 1, Answer::Sought(Ok(())), t.now);
+    t.look_up(Some(2));
+    let connect = Action::Connect { segment: 1, generation: 1, topic: partition(1) };
+    assert_eq!(t.actions().last(), Some(&connect));
+    let start = |segment| {
+        let subscribe = t.consumer.subscribe_command(segment, 7).unwrap().subscribe;
+        (EntryId::from_proto(&subscribe.start_message_id), subscribe.start_message_rollback_duration_sec)
+    };
+    assert_eq!([start(0), start(1)], [(EntryId::EARLIEST, None), (EntryId::EARLIEST, Some(7200))]);
+    t.consumer.on_subscribed(1, 1, 7);
+    assert_eq!(asked(&t.actions(), |ask| *ask == Ask::Position), [1]);
+    t.consumer.on_answer(1, 1, Answer::Position(Ok(id(2))), t.now);
+    assert_eq!(flows(&t.actions()), [(1, 4)]);
 }
 
 // Several topics.

@@ -55,12 +55,12 @@ async fn send(client: &PulsarClient, topic: &str, values: &[String], batching: b
 
 /// Has the broker keep what `topic` gets from now on, for a subscription that reads none of it. Every two minutes, it
 /// drops the ledgers, but the last one, that no durable subscription needs, and a reader's isn't durable.
-async fn keep(client: &PulsarClient, topic: &str) {
+pub(super) async fn keep(client: &PulsarClient, topic: &str) {
     consumer(client, topic).subscribe().await.unwrap().close().await.unwrap();
 }
 
 /// The values of the next `count` messages, which come within 30 seconds each.
-async fn read(reader: &Reader<String>, count: usize) -> Vec<String> {
+pub(super) async fn read(reader: &Reader<String>, count: usize) -> Vec<String> {
     let mut messages = Vec::new();
     for _ in 0..count {
         let message = reader.read_next_timeout(Duration::from_secs(30)).await.unwrap();
@@ -70,7 +70,7 @@ async fn read(reader: &Reader<String>, count: usize) -> Vec<String> {
 }
 
 /// The values of the messages that it reads for as long as it has one.
-async fn read_to_the_end(reader: &Reader<String>) -> Vec<String> {
+pub(super) async fn read_to_the_end(reader: &Reader<String>) -> Vec<String> {
     let mut values = Vec::new();
     while reader.has_message_available().await.unwrap() {
         values.extend(read(reader, 1).await);

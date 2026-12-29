@@ -50,9 +50,11 @@
 //!   and their consumers close: as in Java.
 //! - **A reader** ([`ConsumerOptions::reader_start`]) is a consumer whose subscription isn't durable, as Java v4's
 //!   `ReaderImpl` has one. It acknowledges each message as the application gets it, with all those before
-//!   ([`Machine::deliver`]), which only tells the broker how far the reader is. Whether it has more to read
-//!   ([`ClassicConsumer::has_message`]) follows from the messages in and from the last message ids that the broker
-//!   gave.
+//!   ([`Machine::deliver`]), which only tells the broker how far the reader is. Whether it has more to read, on any
+//!   partition ([`ClassicConsumer::has_message`]), follows from the messages in and from the last message ids that the
+//!   broker gave. An inclusive one at the latest position starts with the last message of each partition, to which it
+//!   seeks at once ([`ClassicConsumer::seek_each`]). A partition added later is read from where the reader started, not
+//!   from where it was moved since.
 //! - **The last message ids** ([`ClassicConsumer::last_message_ids`]): each call asks the broker for the last message
 //!   id on every partition, where the consumer isn't subscribed once it is again, and completes once they are all in
 //!   ([`Action::LastMessageIds`]). It fails at the operation timeout, or with the first that fails: as in Java, one
@@ -549,25 +551,30 @@ impl ClassicConsumer {
     /// they have all answered, unless it is refused here: the consumer is closed, another seek is under way, or the
     /// topic of the message isn't the consumer's.
     pub fn seek(&mut self, topic: Option<&str>, to: SeekTo, now: Instant) -> Result<(), SeekError> {
-        if self.is_closed() {
-            return Err(SeekError::Closed);
-        }
-        if self.seek.is_some() {
-            return Err(SeekError::InProgress);
-        }
         let message = matches!(to, SeekTo::Message(id) if id != EntryId::EARLIEST && id != EntryId::LATEST);
         let targets = if topic.is_some() || message {
             vec![self.owner(topic).map_err(SeekError::NotOwned)?]
         } else {
             self.open()
         };
+        self.seek_each(targets.into_iter().map(|segment| (segment, to)).collect(), now)
+    }
+
+    /// Moves the subscription of each of these segments, as one seek: [`ClassicConsumer::seek`].
+    pub fn seek_each(&mut self, targets: Vec<(u64, SeekTo)>, now: Instant) -> Result<(), SeekError> {
+        if self.is_closed() {
+            return Err(SeekError::Closed);
+        }
+        if self.seek.is_some() {
+            return Err(SeekError::InProgress);
+        }
         if targets.is_empty() {
             // The pattern has no topic: there is nothing to move.
             self.actions.push_back(Action::Sought(Ok(())));
             return Ok(());
         }
         let mut started = 0;
-        for segment in targets {
+        for (segment, to) in targets {
             // Only the topic that it names can refuse it, being closed.
             self.on(segment, |consumer| started += usize::from(consumer.seek(to, now).is_ok()));
         }
@@ -638,18 +645,21 @@ impl ClassicConsumer {
         Ok(call)
     }
 
-    /// Whether a reader has a message to read: one is in, or the broker has one after its place, by the last message id
-    /// it gave. Without one, ask for that again ([`ClassicConsumer::last_message_ids`]): more may have come since.
+    /// Whether a reader has a message to read: one is in, or the broker has one after its place on a partition, by the
+    /// last message id it gave. Without one, ask for those again ([`ClassicConsumer::last_message_ids`]): more may have
+    /// come since.
     pub fn has_message(&self) -> bool {
         let behind = |partition: &Partition| partition.last_id.is_some_and(|last| partition.consumer.is_behind(&last));
         !self.ready.is_empty() || self.partitions.values().any(behind)
     }
 
-    /// The topic's last message, by the last message id that the broker gave, if a reader starts with it
-    /// ([`SegmentConsumer::starts_with_the_last_message`]): it seeks there to read it.
-    pub fn last_message_to_read(&self) -> Option<EntryId> {
-        let mut starting = self.partitions.values().filter(|p| p.consumer.starts_with_the_last_message());
-        starting.find_map(|partition| partition.last_id.filter(|last| last.entry_id >= 0))
+    /// The last message of each partition where a reader starts with it
+    /// ([`SegmentConsumer::starts_with_the_last_message`]), by the last message id that the broker gave: it seeks there
+    /// to read it ([`ClassicConsumer::seek_each`]).
+    pub fn last_messages_to_read(&self) -> Vec<(u64, SeekTo)> {
+        let starting = self.partitions.iter().filter(|(_, p)| p.consumer.starts_with_the_last_message());
+        let last = |partition: &Partition| partition.last_id.filter(|last| last.entry_id >= 0);
+        starting.filter_map(|(segment, partition)| Some((*segment, SeekTo::Message(last(partition)?)))).collect()
     }
 
     /// Asks the broker for the segment's last message id, for each call that has still to, if its consumer is

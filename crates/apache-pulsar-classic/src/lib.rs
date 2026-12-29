@@ -18,8 +18,8 @@
 //! Apache Pulsar client for regular topics, with the API of Java's v4 client (docs/9-classic-api.md).
 //!
 //! Status: the producer, the consumer of one topic or several, partitioned or not, or of the topics that match a
-//! pattern, and the reader of one topic, in the thread-safe ([`PulsarClient`]), [`local`] and [`blocking`] APIs.
-//! Readers of partitioned topics, and of several, come next. See `PLAN.md` in the repository.
+//! pattern, and the reader of one topic or several, in the thread-safe ([`PulsarClient`]), [`local`] and [`blocking`]
+//! APIs. See `PLAN.md` in the repository for what comes next.
 
 pub mod blocking;
 mod client;

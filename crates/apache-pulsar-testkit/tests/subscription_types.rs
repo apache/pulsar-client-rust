@@ -15,17 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Failover and `Key_Shared` subscriptions, a subscription changing type, and unsubscribing, with segment consumers as the
-//! client and the simulated cluster as the 4.0.14 and 5.0.1 brokers: the scenarios of the Java v4 client's
-//! `PersistentFailoverE2ETest`, `PersistentTopicE2ETest`, `KeySharedSubscriptionTest` and `BrokerClientIntegrationTest`
-//! (`tests/PORTING-classic.md`).
+//! Failover and `Key_Shared` subscriptions, a reader's key ranges, a subscription changing type, and unsubscribing,
+//! with segment consumers as the client and the simulated cluster as the 4.0.14 and 5.0.1 brokers: the scenarios of the
+//! Java v4 client's `PersistentFailoverE2ETest`, `PersistentTopicE2ETest`, `KeySharedSubscriptionTest`,
+//! `BrokerClientIntegrationTest` and `ReaderTest` (`tests/PORTING-classic.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared, StickyRanges, UnsubscribeError};
+use apache_pulsar_protocol::consumer::{ConsumerOptions, KeyShared, ReaderStart, StickyRanges, UnsubscribeError};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::hash::murmur3_32;
+use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{MessageMetadata, ServerError};
@@ -422,6 +424,56 @@ fn sticky_ranges_go_by_the_ordering_key() {
     }
     let expected = expected_by_range(keys.iter().map(String::as_str)).map(|keys| keys * 10);
     receive_and_check(&mut h, expected);
+}
+
+/// `ReaderTest.testKeyHashRangeReader`: a reader with key ranges, on its Exclusive subscription, gets the messages
+/// whose key's hash is in them, and none of the others, which cost it no permit: here with a queue of one message, and
+/// again once its topic is unloaded. On a non-persistent topic, it gets them all.
+#[test]
+fn a_reader_gets_the_messages_of_its_key_ranges() {
+    const NON_PERSISTENT: &str = "non-persistent://public/default/clicks";
+    let keys: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+    let of = |range: RangeInclusive<u32>| {
+        let of = |key: &&String| range.contains(&sticky_hash(key));
+        keys.iter().filter(of).cloned().collect::<Vec<_>>()
+    };
+    let reader = |name: &str, ranges: &[(u16, u16)]| ConsumerOptions {
+        subscription: name.into(),
+        sub_type: SubType::Exclusive,
+        reader_start: Some(ReaderStart::Message(EntryId::EARLIEST)),
+        receiver_queue_size: 1,
+        ack_timeout: Duration::ZERO,
+        ..key_shared(name, ranges)
+    };
+    let mut h = ConsumerHarness::new(world(), TOPIC, 0, reader("low", &[(0, 32768)]));
+    h.join(TOPIC, 0, reader("high", &[(32769, 50000), (50001, 65535)]));
+    let expected = [of(0..=32768), of(32769..=65535)];
+    assert!(expected.iter().all(|keys| !keys.is_empty()), "{expected:?}");
+    for unloaded in [false, true] {
+        if unloaded {
+            h.world.unload(TOPIC, 0);
+            h.pump();
+            h.advance(Duration::from_millis(200));
+        }
+        for key in &keys {
+            publish(&mut h.world, 0, Some(key), None, key);
+        }
+        for (reader, expected) in expected.iter().enumerate() {
+            for key in expected {
+                assert_eq!(h.take_values(reader), [key.as_str()]);
+            }
+            assert!(h.take(reader).is_empty());
+        }
+    }
+
+    let mut world = World::default();
+    world.create_legacy_topic(NON_PERSISTENT, 0);
+    let mut h = ConsumerHarness::new(world, NON_PERSISTENT, 0, reader("low", &[(0, 32768)]));
+    for key in &keys {
+        let metadata = MessageMetadata { partition_key: Some(key.clone()), ..Default::default() };
+        h.world.publish_raw(NON_PERSISTENT, 0, metadata, key.clone().into());
+        assert_eq!(h.take_values(0), [key.as_str()]);
+    }
 }
 
 /// `KeySharedSubscriptionTest.testHashRangeConflict`: a sticky consumer's ranges may not overlap another's.

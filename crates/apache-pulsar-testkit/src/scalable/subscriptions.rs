@@ -18,8 +18,10 @@
 //! The subscription types besides Shared, as the 4.0.14 and 5.0.1 brokers' dispatchers serve them, and the seeks and
 //! unsubscribes of all of them.
 //!
-//! - **Exclusive:** one consumer at a time; another's subscribe fails with `ConsumerBusy`. Exclusive and Failover
-//!   subscriptions take cumulative acks: the broker ignores them on the others.
+//! - **Exclusive:** one consumer at a time; another's subscribe fails with `ConsumerBusy`. If it declares hash ranges,
+//!   as a reader can, the broker reads past the entries of the other keys, by the hash that a sticky `Key_Shared`
+//!   subscription gives them, but on a non-persistent topic. Exclusive and Failover subscriptions take cumulative acks:
+//!   the broker ignores them on the others.
 //! - **Redelivery on Exclusive and Failover:** these are delivered in order, so a request for any entry has the
 //!   subscription start again from its first entry not acked, if it comes from the active consumer. Each message
 //!   carries its consumer's epoch, which the consumer gives as it subscribes and raises with such a request, and none
@@ -286,12 +288,12 @@ impl Subscription {
         }
     }
 
-    /// The next entry to dispatch and the consumer it goes to: to the active consumer on a Failover subscription, by
-    /// key or by bucket on a `Key_Shared` one, and as on a Shared one otherwise, an Exclusive subscription having a
-    /// single consumer.
+    /// The next entry to dispatch and the consumer it goes to: to the active consumer on a Failover subscription, to
+    /// the only one on an Exclusive one, by key or by bucket on a `Key_Shared` one, and in turn on a Shared one.
     pub(super) fn next(&mut self, entries: &[Stored]) -> Option<(usize, u64)> {
         let (at, entry) = match &self.kind {
-            Kind::Shared | Kind::Exclusive => return self.next_delivery(),
+            Kind::Shared => return self.next_delivery(),
+            Kind::Exclusive => return self.next_in_ranges(entries),
             Kind::Failover => return self.next_to_active(),
             Kind::ByKey { sticky, .. } => self.next_by_key(*sticky, entries)?,
             Kind::Buckets(buckets) => self.next_by_bucket(buckets, entries)?,
@@ -327,6 +329,18 @@ impl Subscription {
             }
         };
         Some(sorted[index])
+    }
+
+    /// The first entry, the ones to redeliver first, for an Exclusive subscription's consumer, if it has permits: of
+    /// those whose key's hash is in its ranges, if it declared any.
+    fn next_in_ranges(&self, entries: &[Stored]) -> Option<(usize, u64)> {
+        let consumer = self.consumers.first().filter(|consumer| consumer.permits > 0)?;
+        let takes = |entry: &u64| {
+            let hash = sticky_hash(&entries[*entry as usize], true);
+            consumer.ranges.is_empty() || consumer.ranges.iter().any(|&(start, end)| (start..=end).contains(&hash))
+        };
+        let unread = self.unacked.range(self.read..).map(|(entry, _)| *entry);
+        self.redeliver.iter().copied().chain(unread).find(takes).map(|entry| (0, entry))
     }
 
     /// The first entry, the ones to redeliver first, for a Failover subscription's active consumer, if it has

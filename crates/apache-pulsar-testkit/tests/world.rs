@@ -17,6 +17,8 @@
 
 //! The simulated cluster's own behavior, on raw frames: what the tests of the producer and the consumer rely on.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use apache_pulsar_protocol::frame::{FrameDecoder, encode_command, encode_payload_command};
 use apache_pulsar_protocol::hash::KeyHash;
 use apache_pulsar_protocol::proto::base_command::Type;
@@ -929,6 +931,34 @@ fn a_readers_subscription_waits_for_it_after_a_seek() {
         assert_eq!(types(&subscribe(&mut world, conn, reader(SUB, 1, id(2)))), [Type::SUCCESS]);
         assert_eq!(positions(&mut world, conn, 1)[1], (LEDGER, mark_delete), "unloaded: {unloaded}");
     }
+}
+
+/// A subscribe with a rollback duration starts at the first entry published since, or at the end if there is none. The
+/// broker counts back at each one, over the place that a seek gave the subscription.
+#[test]
+fn a_readers_subscription_goes_back_as_far_as_each_subscribe_says() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    for hours in [5, 3, 1] {
+        let metadata = MessageMetadata { publish_time: now - hours * 3_600_000, ..Default::default() };
+        world.publish_raw(TOPIC, 0, metadata, "a".into());
+    }
+    let back = |seconds| {
+        let earliest = MessageIdData { ledgerId: EARLIEST, entryId: EARLIEST, ..Default::default() };
+        CommandSubscribe { start_message_rollback_duration_sec: Some(seconds), ..reader(SUB, 1, earliest) }
+    };
+    for (seconds, backlog) in [(6 * 3600, 3), (4 * 3600, 2), (2 * 3600, 1), (60, 0), (0, 3), (u64::MAX, 3)] {
+        assert_eq!(types(&subscribe(&mut world, conn, back(seconds))), [Type::SUCCESS]);
+        assert_eq!(world.backlog(TOPIC, 0, SUB), backlog, "{seconds} s back");
+        close(&mut world, conn, 1);
+    }
+    subscribe(&mut world, conn, back(2 * 3600));
+    assert_eq!(types(&seek(&mut world, conn, 1, id(0))), [Type::CLOSE_CONSUMER, Type::SUCCESS]);
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 3);
+    subscribe(&mut world, conn, back(2 * 3600));
+    assert_eq!(world.backlog(TOPIC, 0, SUB), 1);
 }
 
 /// A non-persistent topic keeps no message: each entry goes, with the id 0:0, to the consumers that have permits as it

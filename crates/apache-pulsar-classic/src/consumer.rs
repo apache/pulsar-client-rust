@@ -37,7 +37,6 @@ use apache_pulsar_protocol::consumer::{
     ConsumerOptions, KeyShared, LastMessageIdsError, NotOwned, SeekError, SeekTo, StickyRanges, UnsubscribeError,
 };
 use apache_pulsar_protocol::entry::ReceivedMessage;
-use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
@@ -47,6 +46,7 @@ use futures_util::future::try_join_all;
 use crate::config::{Blocking, Local, ThreadSafe};
 use crate::pattern::TopicsPattern;
 use crate::producer::{ApiClient, invalid, millis, normalize_topic};
+use crate::reader::Reading;
 use crate::{Error, ErrorKind, MessageId, PulsarClient, Result, Schema, local};
 
 /// How the consumers of a subscription share its messages: Java's `SubscriptionType`.
@@ -166,8 +166,8 @@ struct Settings {
     key_shared_policy: Option<KeySharedPolicy>,
     read_compacted: bool,
     start_inclusive: bool,
-    /// For a reader's consumer, where the reader starts.
-    reader_start: Option<EntryId>,
+    /// For a reader's consumer, what the reader asks of it.
+    reading: Option<Reading>,
     batch_index_acks: bool,
     auto_update_partitions: bool,
     auto_update_partitions_interval: Duration,
@@ -199,7 +199,7 @@ impl Default for Settings {
             key_shared_policy: None,
             read_compacted: false,
             start_inclusive: false,
-            reader_start: None,
+            reading: None,
             batch_index_acks: true,
             auto_update_partitions: true,
             auto_update_partitions_interval: Duration::from_secs(60),
@@ -422,9 +422,9 @@ impl<T: 'static, Api> ConsumerBuilder<T, Api> {
         self
     }
 
-    /// Makes it a reader's consumer, which starts at `start`: its subscription isn't durable.
-    pub(crate) fn reading_from(mut self, start: EntryId) -> Self {
-        self.settings.reader_start = Some(start);
+    /// Makes it a reader's consumer: its subscription isn't durable, and needs no name.
+    pub(crate) fn reading(mut self, reading: Reading) -> Self {
+        self.settings.reading = Some(reading);
         self
     }
 
@@ -469,7 +469,7 @@ fn topics_pattern(pattern: &str, settings: &Settings) -> Result<Pattern> {
 /// The topics' full names, in the order given. The same name twice counts once, as in the set that Java's builder
 /// keeps. Fails if two name the same topic, as Java's consumer does, or a topic and one of its partitions, whose
 /// messages the consumer would get twice.
-fn topic_names(given: &[String]) -> Result<Vec<String>> {
+pub(crate) fn topic_names(given: &[String]) -> Result<Vec<String>> {
     if given.is_empty() {
         return Err(invalid("a topic is required, or a pattern".into()));
     }
@@ -501,11 +501,13 @@ fn consumer_options(
         Some(_) => return Err(invalid("a consumer takes topics by name or a pattern, not both".into())),
     };
     let blank = |text: &str| text.trim().is_empty();
-    let Some(subscription) = settings.subscription.clone().filter(|name| !blank(name)) else {
+    let subscription = settings.subscription.clone().filter(|name| !blank(name));
+    if subscription.is_none() && settings.reading.is_none() {
         return Err(invalid("a subscription name is required".into()));
-    };
+    }
     let kind = settings.subscription_type;
-    if settings.key_shared_policy.is_some() && kind != SubscriptionType::KeyShared {
+    // A reader's names the keys that it reads.
+    if settings.key_shared_policy.is_some() && kind != SubscriptionType::KeyShared && settings.reading.is_none() {
         return Err(invalid("a Key_Shared policy needs a Key_Shared subscription".into()));
     }
     let single_consumer = matches!(kind, SubscriptionType::Exclusive | SubscriptionType::Failover);
@@ -551,7 +553,8 @@ fn consumer_options(
         Some(ranges) => KeyShared::Sticky(StickyRanges::new(ranges).map_err(|e| invalid(e.to_string()))?),
     };
     let options = ConsumerOptions {
-        subscription,
+        // A reader without one gets it once its topics' partitions are known.
+        subscription: subscription.unwrap_or_default(),
         sub_type: match kind {
             SubscriptionType::Exclusive => SubType::Exclusive,
             SubscriptionType::Shared => SubType::Shared,
@@ -577,7 +580,7 @@ fn consumer_options(
         schema: schema.to_proto(),
         operation_timeout,
         start_inclusive: settings.start_inclusive,
-        reader_start: settings.reader_start,
+        reader_start: settings.reading.as_ref().map(|reading| reading.start),
         key_shared,
         allow_out_of_order_delivery: policy.allow_out_of_order_delivery,
         ..ConsumerOptions::default()
@@ -635,10 +638,10 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     pub async fn subscribe(mut self) -> Result<Consumer<T>> {
         let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
         let (topics, options) = self.options(client.core.operation_timeout())?;
-        let (partitioning, listener) = (self.partitioning(), self.listener.take());
+        let (partitioning, listener, reading) = (self.partitioning(), self.listener.take(), self.settings.reading);
         let (slot, index) = client.core.place();
         let subscribe = move |local: LocalClient| {
-            Box::pin(async move { subscribe_on(&local, topics, options, partitioning, listener).await }) as _
+            Box::pin(async move { subscribe_on(&local, topics, options, partitioning, listener, reading).await }) as _
         };
         let (handle, names) = client.core.run_on(index, subscribe).await?;
         Ok(Consumer::new(handle, names, self.schema, Some(slot)))
@@ -682,8 +685,8 @@ impl<T: 'static> ConsumerBuilder<T, Local> {
     pub async fn subscribe(mut self) -> Result<local::Consumer<T>> {
         let ApiClient::Local(client) = &self.client else { unreachable!() };
         let (topics, options) = self.options(client.core().operation_timeout())?;
-        let (partitioning, listener) = (self.partitioning(), self.listener.take());
-        let (handle, names) = subscribe_on(client.core(), topics, options, partitioning, listener).await?;
+        let (partitioning, listener, reading) = (self.partitioning(), self.listener.take(), self.settings.reading);
+        let (handle, names) = subscribe_on(client.core(), topics, options, partitioning, listener, reading).await?;
         Ok(Consumer::new(handle, names, self.schema, None))
     }
 }
@@ -694,19 +697,18 @@ impl<T: 'static> ConsumerBuilder<T, Local> {
 async fn subscribe_on(
     client: &LocalClient,
     topics: Topics,
-    options: ConsumerOptions,
+    mut options: ConsumerOptions,
     partitioning: Partitioning,
     listener: Option<Box<dyn ConsumerEventListener>>,
+    reading: Option<Reading>,
 ) -> Result<(Handle<ClassicConsumer>, Names)> {
     let schemas = writers::wanted(&options);
     let (names, consumer) = match topics {
         Topics::Named(topics) => {
             let partitions = try_join_all(topics.iter().map(|topic| client.partitions(topic, true))).await?;
             let topics: Vec<_> = topics.into_iter().zip(partitions).collect();
-            if options.reader_start.is_some()
-                && let Some((topic, _)) = topics.iter().find(|(_, partitions)| *partitions > 0)
-            {
-                return Err(invalid(format!("{topic} is partitioned: a reader reads one partition, by its name")));
+            if let Some(reading) = reading {
+                reading.settle(&mut options, !matches!(topics[..], [(_, 0)]))?;
             }
             let names = Names::new(&topics, &options);
             (names, ClassicConsumer::new(options, topics, partitioning, Instant::now()))
@@ -982,9 +984,12 @@ impl<T: 'static, Api> Consumer<T, Api> {
         if handle.has_message(ClassicConsumer::has_message).await? {
             return Ok(true);
         }
-        let last = handle.call(|consumer: &mut ClassicConsumer, _| consumer.last_message_to_read()).await?;
-        let Some(last) = last else { return Ok(false) };
-        self.seek_to(None, SeekTo::Message(last)).await?;
+        // An inclusive reader at the latest position moves to the last message of each topic, to read it.
+        let last = handle.call(|consumer: &mut ClassicConsumer, _| consumer.last_messages_to_read()).await?;
+        if last.is_empty() {
+            return Ok(false);
+        }
+        handle.seek(|consumer: &mut ClassicConsumer, now| consumer.seek_each(last, now)).await.map_err(seek_error)?;
         Ok(true)
     }
 
@@ -1035,7 +1040,7 @@ fn seek_error(error: SeekError) -> Error {
 }
 
 /// The error of an id whose topic the consumer doesn't have.
-pub(crate) fn not_owned(error: NotOwned) -> Error {
+fn not_owned(error: NotOwned) -> Error {
     invalid(error.to_string())
 }
 

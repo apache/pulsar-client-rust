@@ -256,14 +256,14 @@ message id, so that a checkpoint can name it. There is no seek: a restore create
 **The classic reader** ([9](9-classic-api.md) §6.4) seeks, and the classic consumer around it acknowledges what it
 gives. It keeps a position as well, with three differences:
 
-- It starts after a message, or at it, if its start is inclusive.
+- It starts after a message, or at it, if its start is inclusive; or some time back, which the broker counts.
 - It leaves out only what comes before that in the message's own entry, whatever was acknowledged. A message of a lower
   id is a new one, as on a topic that moved to another cluster.
-- At the latest position, and after a seek there or to a publish time, it asks for the subscription's mark-delete
-  position, and gets no permits until it is told. Its position is then the entry after that one, and a subscription
-  that starts there gets the same mark-delete position again. If the connection closes once the broker has taken a seek,
-  but before the reader is told, the seek goes out again. If the broker doesn't tell, the reader starts all the same,
-  but a seek fails.
+- At the latest position, some time back, and after a seek to the latest position or to a publish time, it asks for the
+  subscription's mark-delete position, and gets no permits until it is told. Its position is then the entry after that
+  one, and a subscription that starts there gets the same mark-delete position again. If the connection closes once the
+  broker has taken a seek, but before the reader is told, the seek goes out again. If the broker doesn't tell, the
+  reader starts all the same, but a seek fails.
 
 ## 5. Dead-letter (later)
 

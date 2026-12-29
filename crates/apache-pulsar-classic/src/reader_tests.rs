@@ -16,13 +16,16 @@
 // under the License.
 
 //! Classic readers over real loopback sockets, against the simulated world of `apache-pulsar-testkit`, in the three
-//! APIs, with the classic producer: Java's and Go's tests of their readers, on one topic.
+//! APIs, with the classic producer: Java's and Go's tests of their readers, on one topic, then on several.
 //!
 //! The reader's decisions are tested deterministically in the protocol crate, and what only a real broker decides in
 //! the integration suite.
 
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use apache_pulsar_protocol::hash::murmur3_32;
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_ack::AckType;
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
@@ -32,7 +35,8 @@ use apache_pulsar_testkit::server::WorldServer;
 use futures_util::FutureExt;
 
 use crate::consumer_tests::{
-    NON_PERSISTENT, PARTITIONED, RETURNS, SUBSCRIPTION, TOPIC, numbered, producer, send_batch, send_each, world,
+    NON_PERSISTENT, PARTITIONED, RETURNS, SEVERAL, SUBSCRIPTION, TOPIC, by_key, numbered, producer, send_batch,
+    send_each, send_to_several, topics_of_several, values, world,
 };
 use crate::producer_tests::{local_client, on_another_thread, run, wait_until};
 use crate::{ErrorKind, Message, MessageId, PulsarClient, Schema, blocking, local};
@@ -78,13 +82,18 @@ async fn has_message(reader: &local::Reader<String>) -> bool {
     reader.has_message_available().await.unwrap()
 }
 
-/// The values of the messages that it reads for as long as [`crate::Reader::has_message_available`] says there is one.
-async fn read_to_the_end(reader: &local::Reader<String>) -> Vec<String> {
-    let mut values = Vec::new();
+/// The messages that it reads for as long as [`crate::Reader::has_message_available`] says there is one.
+async fn messages_to_the_end(reader: &local::Reader<String>) -> Vec<Message<String>> {
+    let mut messages = Vec::new();
     while has_message(reader).await {
-        values.push(next(reader).await.value().unwrap());
+        messages.push(next(reader).await);
     }
-    values
+    messages
+}
+
+/// Their values.
+async fn read_to_the_end(reader: &local::Reader<String>) -> Vec<String> {
+    values(&messages_to_the_end(reader).await)
 }
 
 /// No message comes for 50 ms.
@@ -104,10 +113,12 @@ fn subscriptions(server: &WorldServer) -> Vec<String> {
     world.received(Type::SUBSCRIBE).iter().map(|command| command.subscribe.subscription.clone()).collect()
 }
 
-/// Java `BuildersTest.shouldSetOneStartOpt`, Go `TestReaderConfigErrors`, and Java
-/// `PulsarClientImplTest.testRejectScalableDomainOnReader`: a reader needs a topic, which isn't a scalable one, and a
-/// start. As consumers refuse an id of another topic, it refuses to start there. Then Java
-/// `PulsarClientImplTest.testShutdownClosesClient`: a closed client creates no reader.
+/// Java `BuildersTest`'s `shouldSetOneStartOpt` and `shouldNotSetTwoOptAtTheSameTime`, Go `TestReaderConfigErrors`, and
+/// Java `PulsarClientImplTest.testRejectScalableDomainOnReader`: a reader needs a topic, which isn't a scalable one,
+/// and one start, a message id or a rollback duration. As consumers refuse an id of another topic, it refuses to start
+/// there. `testKeyHashRangeReader`, in `ReaderTest` and `MultiTopicsReaderTest`: it refuses key ranges that overlap, or
+/// that end before they start. Then Java `PulsarClientImplTest.testShutdownClosesClient`: a closed client creates no
+/// reader.
 #[test]
 fn create_refuses_invalid_settings() {
     run(async {
@@ -115,15 +126,29 @@ fn create_refuses_invalid_settings() {
         let client = local_client(&server).await;
         let earliest = MessageId::earliest();
         let elsewhere = earliest.with_topic(RETURNS).unwrap();
+        let (here, day) = (earliest.with_topic(TOPIC).unwrap(), Duration::from_secs(24 * 3600));
+        let back = |start: &MessageId, back| builder(&client, start).start_message_from_rollback_duration(back);
+        let keys = |ranges: &[RangeInclusive<u16>]| builder(&client, &earliest).key_hash_range(ranges.to_vec());
         let invalid = [
             (client.new_reader(Schema::string()).topic(TOPIC), "a start message id is required"),
             (client.new_reader(Schema::string()).start_message_id(earliest.clone()), "a topic is required"),
             (builder(&client, &earliest).topic(" "), "a topic is required"),
+            (builder(&client, &earliest).topics([RETURNS, ""]), "a topic is required"),
             (builder(&client, &earliest).topic("topic://acme/sales/orders"), "a scalable topic"),
             (builder(&client, &earliest).topic("segment://acme/sales/orders/0000-ffff-0"), "not a topic name"),
+            (builder(&client, &earliest).topics(["acme/sales/orders"]), "twice"),
+            (builder(&client, &earliest).topics([format!("{TOPIC}-partition-1")]), "the topic it is a partition of"),
             (builder(&client, &elsewhere), RETURNS),
+            (builder(&client, &here).topics([RETURNS]), "isn't the reader's only topic"),
+            (back(&MessageId::latest(), day), "not both"),
+            (back(&earliest, Duration::from_millis(999)), "at least 1 s"),
+            (keys(&[]), "must not be empty"),
+            (keys(&[0..=10_000, 8_000..=12_000]), "overlap"),
+            (keys(&[RangeInclusive::new(30_000, 20_000)]), "ends before it starts"),
+            (builder(&client, &earliest).topics([NON_PERSISTENT]).read_compacted(true), "reading compacted"),
             (builder(&client, &earliest).reader_name(" "), "consumer name"),
             (builder(&client, &earliest).receiver_queue_size(0), "receiver queue size"),
+            (builder(&client, &earliest).auto_update_partitions_interval(Duration::ZERO), "partition updates"),
         ];
         for (builder, what) in invalid {
             let error = builder.create().await.unwrap_err();
@@ -132,8 +157,7 @@ fn create_refuses_invalid_settings() {
         }
         assert_eq!((server.received(Type::PARTITIONED_METADATA), server.received(Type::SUBSCRIBE)), (0, 0));
         // The topic last given is the one, as in Java.
-        let named = builder(&client, &earliest.with_topic(TOPIC).unwrap()).topic(RETURNS).topic(TOPIC);
-        assert_eq!(named.create().await.unwrap().topic(), TOPIC);
+        assert_eq!(builder(&client, &here).topics([RETURNS]).topic(TOPIC).create().await.unwrap().topic(), TOPIC);
 
         client.close().await.unwrap();
         assert_eq!(builder(&client, &earliest).create().await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
@@ -141,7 +165,8 @@ fn create_refuses_invalid_settings() {
 }
 
 /// Java's `ReaderImpl`, and Go `TestReaderConfigSubscribeName`: a reader is a consumer of an Exclusive subscription
-/// that isn't durable, with a queue of 1000 messages and random names, unless it is given others.
+/// that isn't durable, with a queue of 1000 messages and random names, unless it is given others. It reads the topic
+/// whole, unless it asks for it compacted.
 #[test]
 fn a_reader_is_created_with_java_v4s_defaults() {
     run(async {
@@ -154,7 +179,7 @@ fn a_reader_is_created_with_java_v4s_defaults() {
         assert_eq!(default.topic(), TOPIC);
         assert!(format!("{:?}", default.clone()).starts_with("Reader"));
         let given = builder(&client, &MessageId::earliest()).reader_name("auditor").subscription_name("my-sub");
-        let _given = given.receiver_queue_size(7).create().await.unwrap();
+        let _given = given.receiver_queue_size(7).read_compacted(true).create().await.unwrap();
         wait_until("both ask for messages", || server.received(Type::FLOW) == 2).await;
         let world = server.world.borrow();
         let subscribes = world.received(Type::SUBSCRIBE);
@@ -168,6 +193,7 @@ fn a_reader_is_created_with_java_v4s_defaults() {
         let name = default.consumer_name.as_deref().unwrap();
         assert!(name.len() == 5 && name.bytes().all(|b| b.is_ascii_alphanumeric()), "{name}");
         assert_eq!((given.subscription.as_str(), given.consumer_name.as_deref()), ("my-sub", Some("auditor")));
+        assert_eq!((default.read_compacted, given.read_compacted), (None, Some(true)));
         let permits: Vec<u32> = world.received(Type::FLOW).iter().map(|flow| flow.flow.messagePermits).collect();
         assert_eq!(permits, [1000, 7]);
     });
@@ -750,7 +776,7 @@ fn a_reader_reads_empty_and_null_values() {
 
 /// Java `ReaderTest.testReaderGetLastMessageIds`, its part on one topic, and Go `TestReaderGetLastMessageID`: the last
 /// message ids are the one of the topic's last message, which names the topic. Then `ReaderTest.testReadFromPartition`:
-/// a partition is a topic of its own, by its name. The whole partitioned topic isn't, yet.
+/// a partition is a topic of its own, by its name.
 #[test]
 fn a_reader_reads_one_topic_or_partition() {
     run(async {
@@ -766,9 +792,6 @@ fn a_reader_reads_one_topic_or_partition() {
             assert_eq!((last.len(), last[0].topic()), (1, Some(topic)));
             assert_eq!((last[0].0.ledger_id, last[0].0.entry_id), (ids[9].0.ledger_id, ids[9].0.entry_id));
         }
-        let whole = builder(&client, &MessageId::earliest()).topic(PARTITIONED).create().await.unwrap_err();
-        assert_eq!(whole.kind(), ErrorKind::InvalidConfiguration);
-        assert!(whole.to_string().contains("is partitioned"), "{whole}");
         client.close().await.unwrap();
     });
 }
@@ -789,6 +812,412 @@ fn a_reader_reads_a_terminated_topic_to_its_end() {
         assert_quiet(&reader).await;
         assert!(!has_message(&reader).await);
         client.close().await.unwrap();
+    });
+}
+
+// Several topics, and partitions.
+
+/// A string reader of `topics`, without a start yet.
+fn builder_on(client: &local::PulsarClient, topics: &[&str]) -> local::ReaderBuilder<String> {
+    client.new_reader(Schema::string()).topics(topics.iter().copied())
+}
+
+/// The topics that the messages of a reader of `topics` come from, each with `value`.
+fn each_of<T: Clone>(topics: &[&str], value: T) -> BTreeMap<String, T> {
+    let read = topics_of_several().into_iter().filter(|name| topics.iter().any(|topic| name.starts_with(topic)));
+    read.map(|name| (name, value.clone())).collect()
+}
+
+/// The values of the messages that it reads to the end, by topic, each topic's in the order that they came.
+async fn read_each_to_the_end(reader: &local::Reader<String>) -> BTreeMap<String, Vec<String>> {
+    let mut read: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for message in messages_to_the_end(reader).await {
+        assert_eq!(message.id().topic(), Some(message.topic()));
+        read.entry(message.topic().to_string()).or_default().push(message.value().unwrap());
+    }
+    read
+}
+
+/// Java `TopicReaderTest`'s `testSimpleMultiReader`, `testMultiReaderAfterMessagesWerePublished`,
+/// `testMultiMultipleReaders`, `testSimpleMultiReaderReachEndOfTopic`,
+/// `testMultiReaderReachEndOfTopicOnMessageWithBatches` and `testMultiReaderOnLatestMessage`, `MultiTopicsReaderTest`'s
+/// `testReadMessageWithoutBatching`, `testReadMessageWithBatching`, `testHasMessageAvailableAsync`, `testMultiTopic`,
+/// `testMultiNonPartitionedTopicWithStartMessageId` and `shouldSupportCancellingReadNextAsync`, `ReaderTest`
+/// `testReaderGetLastMessageIds`, its part on several topics, and Go `TestReaderOnPartitionedTopic`: a reader of a
+/// partitioned topic, or of several, reads every partition and topic, each in order. At the earliest position it has
+/// all their messages, as long as one of them has one left, and those that come later; at the latest, only those, even
+/// an inclusive one, unless it asks. A read that is dropped loses none.
+#[test]
+fn a_reader_reads_every_topic_and_partition() {
+    let cases: [(&[&str], bool); 4] =
+        [(&[PARTITIONED], false), (&[PARTITIONED], true), (&[TOPIC, RETURNS], false), (&SEVERAL, true)];
+    for (topics, batching) in cases {
+        run(async {
+            let server = WorldServer::start(world()).await;
+            let client = local_client(&server).await;
+            let reader = |start| builder_on(&client, topics).start_message_id(start);
+            let before = reader(MessageId::earliest()).create().await.unwrap();
+            assert!(!has_message(&before).await);
+            assert!(before.read_next().now_or_never().is_none());
+            send_to_several(&client, &numbered(0..10), batching).await;
+            let after = reader(MessageId::earliest()).create().await.unwrap();
+            let latest = reader(MessageId::latest()).create().await.unwrap();
+            let inclusive = reader(MessageId::latest()).start_message_id_inclusive().create().await.unwrap();
+            for reader in [&before, &after] {
+                assert_eq!(read_each_to_the_end(reader).await, each_of(topics, numbered(0..10)));
+                assert_quiet(reader).await;
+            }
+            assert!(!has_message(&latest).await);
+            assert_quiet(&inclusive).await;
+            send_to_several(&client, &numbered(10..20), batching).await;
+            for reader in [&before, &after, &latest, &inclusive] {
+                assert_eq!(read_each_to_the_end(reader).await, each_of(topics, numbered(10..20)));
+            }
+            let last = before.last_message_ids().await.unwrap();
+            let last = last.iter().map(|id| (id.topic().unwrap().to_string(), id.0.entry_id));
+            assert_eq!(last.collect::<BTreeMap<_, _>>(), each_of(topics, if batching { 1 } else { 19 }));
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `MultiTopicsReaderTest`'s `testReadMessageWithoutBatchingWithMessageInclusive` and
+/// `testReadMessageWithBatchingWithMessageInclusive`: an inclusive reader at the latest position has the last message
+/// of each topic and partition, where there is one, and reads those alone. Where messages were sent since it was made,
+/// it has those instead, and still the last one of the others.
+#[test]
+fn an_inclusive_reader_at_the_latest_position_has_the_last_message_of_each_topic() {
+    for batching in [false, true] {
+        run(async {
+            let server = WorldServer::start(world()).await;
+            let client = local_client(&server).await;
+            let (topics, empty) = ([TOPIC, PARTITIONED], "persistent://acme/sales/empty");
+            server.with(|w| w.create_legacy_topic(empty, 0));
+            send_to_several(&client, &numbered(0..5), batching).await;
+            let reader = || {
+                let reader = builder_on(&client, &topics).topics([empty]).start_message_id(MessageId::latest());
+                reader.start_message_id_inclusive().create()
+            };
+            let last = reader().await.unwrap();
+            assert_eq!(read_each_to_the_end(&last).await, each_of(&topics, numbered(4..5)));
+            assert_quiet(&last).await;
+            assert_eq!(server.received(Type::SEEK), 4);
+
+            let since = reader().await.unwrap();
+            send(&client, &numbered(5..7), batching).await;
+            let mut expected = each_of(&topics, numbered(4..5));
+            expected.insert(TOPIC.into(), numbered(5..7));
+            assert_eq!(read_each_to_the_end(&since).await, expected);
+            assert_eq!(server.received(Type::SEEK), 7);
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `TopicReaderTest`'s `testMultiReaderNonDurableIsAbleToSeekRelativeTime`,
+/// `testMultiReaderIsAbleToSeekWithTimeOnBeginningOfTopic` and `testMultiReaderIsAbleToSeekWithTimeOnMiddleOfTopic`: a
+/// seek by time moves a reader on every partition. Then the positions of `MultiTopicsReaderTest`
+/// `testMultiTopicSeekByFunction`, by a seek for each partition: its latest, its earliest, and a message's.
+#[test]
+fn a_seek_moves_a_reader_on_every_partition_or_one() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let topics = [PARTITIONED];
+        send_to_several(&client, &numbered(0..5), false).await;
+        compio::time::sleep(Duration::from_millis(2)).await;
+        let half = SystemTime::now();
+        let ids = send_to_several(&client, &numbered(5..10), false).await;
+        let reader = builder_on(&client, &topics).start_message_id(MessageId::earliest()).create().await.unwrap();
+        assert_eq!(read_each_to_the_end(&reader).await, each_of(&topics, numbered(0..10)));
+        for (time, first) in [(UNIX_EPOCH, 0), (half, 5), (SystemTime::now() + Duration::from_secs(1), 10)] {
+            reader.seek_by_time(time).await.unwrap();
+            let expected = if first < 10 { each_of(&topics, numbered(first..10)) } else { BTreeMap::new() };
+            assert_eq!(read_each_to_the_end(&reader).await, expected, "from {first}");
+        }
+
+        let partition = |index: usize| format!("{PARTITIONED}-partition-{index}");
+        // Of the third partition, the message 6.
+        let positions = [MessageId::latest(), MessageId::earliest(), ids[4][1].clone()];
+        for (index, position) in positions.iter().enumerate() {
+            reader.seek(&position.with_topic(&partition(index)).unwrap()).await.unwrap();
+        }
+        let expected = BTreeMap::from([(partition(1), numbered(0..10)), (partition(2), numbered(7..10))]);
+        assert_eq!(read_each_to_the_end(&reader).await, expected);
+        let unnamed = reader.seek(&ids[4][1]).await.unwrap_err();
+        assert_eq!(unnamed.kind(), ErrorKind::InvalidConfiguration, "{unnamed}");
+        client.close().await.unwrap();
+    });
+}
+
+/// No Java or Go test: a message's id is of one topic or partition, so a reader of several can't start there. Java's
+/// refuses it for a partitioned topic, and starts every topic of a list at that id. To go on where another reader
+/// stopped, it seeks each partition to the last message read of it, whose id can come from its bytes.
+#[test]
+fn a_reader_goes_on_where_another_stopped_on_each_partition() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let ids = send_to_several(&client, &numbered(0..10), false).await;
+        for topics in [&[PARTITIONED][..], &[TOPIC, RETURNS]] {
+            let refused = builder_on(&client, topics).start_message_id(ids[0][3].clone()).create().await.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidConfiguration);
+            assert!(refused.to_string().contains("not at a message"), "{refused}");
+        }
+        assert_eq!(server.received(Type::SUBSCRIBE), 0);
+
+        let reader = || builder_on(&client, &SEVERAL).start_message_id(MessageId::earliest()).create();
+        let first = reader().await.unwrap();
+        let mut stored: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut read: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for _ in 0..17 {
+            let message = next(&first).await;
+            stored.insert(message.topic().to_string(), message.id().to_bytes());
+            read.entry(message.topic().to_string()).or_default().push(message.value().unwrap());
+        }
+        first.close().await.unwrap();
+        let second = reader().await.unwrap();
+        for (topic, id) in &stored {
+            second.seek(&MessageId::from_bytes(id).unwrap().with_topic(topic).unwrap()).await.unwrap();
+        }
+        for (topic, rest) in read_each_to_the_end(&second).await {
+            read.entry(topic).or_default().extend(rest);
+        }
+        assert_eq!(read, each_of(&SEVERAL, numbered(0..10)));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ReaderTest.testReaderSubName`, `TopicReaderTest.testMultiTopicStats` and `MultiTopicsReaderTest`
+/// `testRemoveSubscriptionForReaderNeedRemoveCursor`: a reader has one subscription name on all its partitions, the one
+/// it is given, whatever the role prefix, or one of its own, which that prefix comes before. Its subscriptions go as it
+/// closes.
+#[test]
+fn a_reader_has_one_subscription_on_every_partition() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let reader = |topics| builder_on(&client, topics).start_message_id(MessageId::earliest());
+        let digits = |name: &str, prefix: &str| {
+            let digits = name.strip_prefix(prefix).unwrap_or_else(|| panic!("{name} doesn't start with {prefix}"));
+            assert!(digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        };
+        let first = reader(&[PARTITIONED]).create().await.unwrap();
+        let second = reader(&[PARTITIONED]).subscription_role_prefix(" ").create().await.unwrap();
+        assert_eq!(first.topic(), PARTITIONED);
+        let names = subscriptions(&server);
+        assert!(names[..3].iter().all(|name| *name == names[0]) && names[3..].iter().all(|name| *name == names[3]));
+        assert_ne!(names[0], names[3]);
+        digits(&names[0], "multiTopicsReader-");
+        digits(&names[3], "multiTopicsReader-");
+        let counts = || {
+            [&names[0], &names[3]]
+                .map(|name| server.with(|w| [0, 1, 2].map(|p| w.consumer_count(PARTITIONED, p, name))))
+        };
+        assert_eq!(counts(), [[1; 3]; 2]);
+        first.close().await.unwrap();
+        assert_eq!(counts(), [[0; 3], [1; 3]]);
+        second.close().await.unwrap();
+        assert_eq!(counts(), [[0; 3]; 2]);
+
+        let of_role = |topics| reader(topics).subscription_role_prefix("auditor");
+        let list = of_role(&[TOPIC, RETURNS]).create().await.unwrap();
+        assert!(list.topic().starts_with("MultiTopicsConsumer-"), "{}", list.topic());
+        of_role(&[TOPIC]).create().await.unwrap();
+        of_role(&[PARTITIONED]).subscription_name("my-sub-name").create().await.unwrap();
+        let names = subscriptions(&server).split_off(6);
+        digits(&names[0], "auditor-multiTopicsReader-");
+        digits(&names[2], "auditor-reader-");
+        assert_eq!((&names[1], &names[3..]), (&names[0], &["my-sub-name"; 3].map(String::from)[..]));
+        client.close().await.unwrap();
+    });
+}
+
+/// The segments of [`topics_of_several`], in order: each topic, and the index of its partition.
+const SEGMENTS: [(&str, u64); 5] = [(TOPIC, 0), (RETURNS, 0), (PARTITIONED, 0), (PARTITIONED, 1), (PARTITIONED, 2)];
+
+/// Stores `values` on each of [`SEGMENTS`], published `ago`.
+fn publish_ago(server: &WorldServer, ago: Duration, values: &[String]) {
+    let publish_time = (SystemTime::now() - ago).duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    for ((topic, segment), value) in SEGMENTS.iter().flat_map(|at| values.iter().map(move |value| (at, value))) {
+        let metadata = MessageMetadata { publish_time, ..Default::default() };
+        server.with(|w| w.publish_raw(topic, *segment, metadata, value.clone().into()));
+    }
+}
+
+/// Java `testReaderWithTimeLong`, in `ReaderTest` and `MultiTopicsReaderTest`, and `MultiTopicsReaderTest`
+/// `testMultiNonPartitionedTopicWithRollbackDuration`: a reader that starts two hours back reads the messages of an
+/// hour ago, and none of five hours ago, on a topic, on every partition, or on several topics. It has none left once
+/// its topics are unloaded, where Java's tests start the broker again. Then, not as in Java: one that starts after
+/// every message knows that it has none, and reads those that come.
+#[test]
+fn a_reader_starts_some_time_back() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        for topic in SEVERAL {
+            // Gives the topic its schema: a reader's is refused if there are messages without.
+            client.new_producer(Schema::string()).topic(topic).create().await.unwrap();
+        }
+        let hour = Duration::from_secs(3600);
+        publish_ago(&server, 5 * hour, &numbered(0..10));
+        publish_ago(&server, hour, &numbered(10..20));
+        let back = |topics, back| builder_on(&client, topics).start_message_from_rollback_duration(back).create();
+        for topics in [&[TOPIC][..], &[PARTITIONED], &[TOPIC, RETURNS]] {
+            let reader = back(topics, 2 * hour).await.unwrap();
+            assert_eq!(read_each_to_the_end(&reader).await, each_of(topics, numbered(10..20)));
+            server.with(|w| SEGMENTS.iter().for_each(|(topic, segment)| w.unload(topic, *segment)));
+            assert_quiet(&reader).await;
+            assert!(!has_message(&reader).await);
+        }
+        let recent = back(&SEVERAL, hour / 2).await.unwrap();
+        assert!(!has_message(&recent).await);
+        publish_ago(&server, Duration::ZERO, &numbered(20..21));
+        assert_eq!(read_each_to_the_end(&recent).await, each_of(&SEVERAL, numbered(20..21)));
+
+        // Each reader says once how long back it starts, in whole seconds.
+        back(&[TOPIC], Duration::from_millis(1999)).await.unwrap();
+        let world = server.world.borrow();
+        let said = world.received(Type::SUBSCRIBE).into_iter();
+        let said = said.filter_map(|command| command.subscribe.start_message_rollback_duration_sec);
+        assert_eq!(said.collect::<Vec<_>>(), [vec![7200; 1 + 3 + 2], vec![1800; 5], vec![1]].concat());
+    });
+}
+
+/// Java `testKeyHashRangeReader`, in `ReaderTest` and `MultiTopicsReaderTest`: a reader with key ranges reads the
+/// messages of the keys whose hash is in one of them, on a topic or on every partition. As in Java, a message that it
+/// doesn't get, the topic's last one, still counts as one available.
+#[test]
+fn a_reader_reads_the_keys_of_its_ranges() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let keys: Vec<String> = (0..10).map(|key| key.to_string()).collect();
+        let is_low = |key: &str| (murmur3_32(key.as_bytes()) & 0x7fff_ffff) % 0x1_0000 <= 0x8000;
+        let (low, high): (Vec<String>, Vec<String>) = keys.iter().cloned().partition(|key| is_low(key));
+        assert!(!low.is_empty() && !is_low("9"), "{low:?} {high:?}");
+        for (topic, partitions) in [(TOPIC, 1), (PARTITIONED, 3)] {
+            let reader =
+                |ranges| builder_on(&client, &[topic]).start_message_id(MessageId::earliest()).key_hash_range(ranges);
+            let of_low = reader([0..=0x10, 0x11..=0x8000]).create().await.unwrap();
+            let of_high = reader([0x8001..=0x9000, 0x9001..=0xffff]).create().await.unwrap();
+            for (at, key) in keys.iter().enumerate() {
+                let metadata = MessageMetadata { partition_key: Some(key.clone()), ..Default::default() };
+                server.with(|w| w.publish_raw(topic, at as u64 % partitions, metadata, key.clone().into()));
+            }
+            for (reader, expected) in [(&of_low, &low), (&of_high, &high)] {
+                let mut read = read(reader, expected.len()).await;
+                read.sort();
+                assert_eq!(&read, expected, "{topic}");
+                assert_quiet(reader).await;
+            }
+            assert!(has_message(&of_low).await);
+            assert_quiet(&of_low).await;
+        }
+        client.close().await.unwrap();
+    });
+}
+
+/// Master's Java `MultiTopicsReaderTest.testReaderAutoUpdatePartitionsDisabled`, by what comes of it: a reader reads
+/// the partitions added to its topic, from where it started, and one that doesn't follow the partition count doesn't.
+#[test]
+fn a_reader_reads_partitions_added_later() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let every = Duration::from_millis(20);
+        let reader = |name| {
+            let reader = builder_on(&client, &[PARTITIONED]).start_message_id(MessageId::earliest());
+            reader.subscription_name(name).auto_update_partitions_interval(every)
+        };
+        let follows = reader("follows").create().await.unwrap();
+        let fixed = reader("fixed").auto_update_partitions(false).create().await.unwrap();
+        server.with(|w| w.update_partitions(PARTITIONED, 5));
+        by_key(&client).await.new_message().key("4").value("new".to_string()).send().await.unwrap();
+        let message = next(&follows).await;
+        assert_eq!(message.topic(), format!("{PARTITIONED}-partition-4"));
+        assert_eq!((follows.last_message_ids().await.unwrap().len(), has_message(&follows).await), (5, false));
+        assert_quiet(&fixed).await;
+        assert_eq!(server.with(|w| ["follows", "fixed"].map(|name| w.consumer_count(PARTITIONED, 4, name))), [1, 0]);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `TopicReaderTest.testMultiReaderMessageAvailableAfterRestart`, and
+/// `ReaderTest.testReaderReconnectedFromNextEntry` for partitions: a reader has the only message of its partitions
+/// before they are unloaded and after, and goes on after the last message that it read on each, whether one is unloaded
+/// or every connection goes.
+#[test]
+fn a_reader_goes_on_after_the_last_message_it_read_of_each_partition() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let reader = || {
+            let reader = builder_on(&client, &[PARTITIONED]).start_message_id(MessageId::earliest());
+            reader.receiver_queue_size(1).create()
+        };
+        let first = reader().await.unwrap();
+        by_key(&client).await.new_message().key("1").value("msg-0".to_string()).send().await.unwrap();
+        assert!(has_message(&first).await);
+        server.with(|w| (0..3).for_each(|partition| w.unload(PARTITIONED, partition)));
+        for reader in [&first, &reader().await.unwrap()] {
+            assert_eq!(read_to_the_end(reader).await, numbered(0..1));
+        }
+        send_to_several(&client, &numbered(1..11), false).await;
+        let mut read = Vec::new();
+        for at in 0..30 {
+            read.push(next(&first).await);
+            match at {
+                4 => server.with(|w| w.unload(PARTITIONED, 1)),
+                9 => cut(&server),
+                _ => {}
+            }
+        }
+        for partition in 0..3 {
+            let of = |message: &&Message<String>| message.id().0.partition == partition;
+            assert_eq!(values(&read.iter().filter(of).cloned().collect::<Vec<_>>()), numbered(1..11), "{partition}");
+        }
+        assert!(!has_message(&first).await);
+        client.close().await.unwrap();
+    });
+}
+
+/// The thread-safe and the blocking API's readers read several topics too, as the local one's do above.
+#[test]
+fn the_other_apis_read_several_topics() {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (_server, url) = rt.block_on(async {
+        let server = WorldServer::start(world()).await;
+        let url = server.url();
+        (server, url)
+    });
+    let topics = [TOPIC, PARTITIONED];
+    on_another_thread(&rt, || {
+        let client = blocking::PulsarClient::builder().service_url(url.clone()).io_threads(1).build().unwrap();
+        for topic in topics {
+            client.new_producer(Schema::string()).topic(topic).create().unwrap().send(topic.into()).unwrap();
+        }
+        let reader = client.new_reader(Schema::string()).topics(topics).start_message_id(MessageId::earliest());
+        let reader = reader.create().unwrap();
+        let mut read = Vec::new();
+        while reader.has_message_available().unwrap() {
+            read.push(reader.read_next().unwrap().value().unwrap());
+        }
+        read.sort();
+        assert_eq!(read, topics);
+        client.close().unwrap();
+        futures_executor::block_on(async {
+            let client = PulsarClient::builder().service_url(url).io_threads(1).build().await.unwrap();
+            let reader = client.new_reader(Schema::string()).topics(topics).start_message_id(MessageId::latest());
+            let reader = reader.start_message_id_inclusive().create().await.unwrap();
+            let mut read = Vec::new();
+            while reader.has_message_available().await.unwrap() {
+                read.push(reader.read_next().await.unwrap().value().unwrap());
+            }
+            read.sort();
+            assert_eq!(read, topics);
+            client.close().await.unwrap();
+        });
     });
 }
 
