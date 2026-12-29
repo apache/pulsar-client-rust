@@ -220,7 +220,10 @@ async fn latest_with_retries(client: &local::PulsarClient, topic: &str) -> Resul
         loop {
             let asked = async { latest(client, topic, &client.lookup(topic).await?).await };
             match asked.await {
-                Err(error) if matches!(error.kind(), ErrorKind::Connect | ErrorKind::NotConnected) => {
+                // A connection that isn't ready within the connect timeout fails with `Timeout`.
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::Connect | ErrorKind::NotConnected | ErrorKind::Timeout) =>
+                {
                     let delay = backoff.next_delay(jitter());
                     tracing::debug!(%topic, %error, ?delay, "no layout, asking again");
                     last = Some(error);
