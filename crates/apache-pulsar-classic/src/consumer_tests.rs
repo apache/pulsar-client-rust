@@ -139,7 +139,7 @@ async fn receive_from(consumers: &[local::Consumer<String>], count: usize) -> Ve
     received
 }
 
-fn values(messages: &[Message<String>]) -> Vec<String> {
+pub(crate) fn values(messages: &[Message<String>]) -> Vec<String> {
     messages.iter().map(|message| message.value().unwrap()).collect()
 }
 
@@ -1471,7 +1471,7 @@ impl MessageRouter for ByKey {
 }
 
 /// A producer of [`PARTITIONED`] that sends each message as an entry of its own, to the partition its key names.
-async fn by_key(client: &local::PulsarClient) -> local::Producer<String> {
+pub(crate) async fn by_key(client: &local::PulsarClient) -> local::Producer<String> {
     let producer = client.new_producer(Schema::string()).topic(PARTITIONED).enable_batching(false);
     producer.message_router(ByKey).create().await.unwrap()
 }
@@ -1862,10 +1862,10 @@ fn the_consumer_follows_partitions_added_later() {
 // Several topics.
 
 /// Topics that aren't partitioned, of two namespaces, and one that is.
-const SEVERAL: [&str; 3] = [TOPIC, RETURNS, PARTITIONED];
+pub(crate) const SEVERAL: [&str; 3] = [TOPIC, RETURNS, PARTITIONED];
 
 /// The topics that the messages of a consumer on [`SEVERAL`] come from.
-fn topics_of_several() -> [String; 5] {
+pub(crate) fn topics_of_several() -> [String; 5] {
     let partition = |index: usize| format!("{PARTITIONED}-partition-{index}");
     [TOPIC.into(), RETURNS.into(), partition(0), partition(1), partition(2)]
 }
@@ -1878,7 +1878,11 @@ fn backlog_of_several(server: &WorldServer, subscription: &str) -> usize {
 
 /// Sends `values` to each of [`topics_of_several`], in a batch or each as an entry of its own, and returns their ids.
 /// Those of a partition don't have its index: the producer is on the partition itself.
-async fn send_to_several(client: &local::PulsarClient, values: &[String], batching: bool) -> Vec<Vec<MessageId>> {
+pub(crate) async fn send_to_several(
+    client: &local::PulsarClient,
+    values: &[String],
+    batching: bool,
+) -> Vec<Vec<MessageId>> {
     let mut ids = Vec::new();
     for topic in topics_of_several() {
         let producer = client.new_producer(Schema::string()).topic(topic).enable_batching(batching);

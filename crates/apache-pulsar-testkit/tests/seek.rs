@@ -21,7 +21,7 @@
 
 use std::time::Duration;
 
-use apache_pulsar_protocol::consumer::{ConsumerOptions, SeekError, SeekTo};
+use apache_pulsar_protocol::consumer::{ConsumerOptions, ReaderStart, SeekError, SeekTo};
 use apache_pulsar_protocol::entry::ReceivedMessage;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
@@ -296,7 +296,8 @@ fn a_reader_keeps_the_place_that_it_seeks_to() {
     for held in [false, true] {
         let mut world = world();
         let ids = publish_all(&mut world, 10);
-        let options = ConsumerOptions { reader_start: Some(EntryId::EARLIEST), ..options() };
+        let reader_start = Some(ReaderStart::Message(EntryId::EARLIEST));
+        let options = ConsumerOptions { reader_start, ..options() };
         let mut h = ConsumerHarness::new(world, TOPIC, 0, options);
         assert_eq!(h.take_values(0), names(0..10));
         let seeks = [(SeekTo::Message(ids[5]), 6), (EARLIEST, 0), (SeekTo::PublishTime(5000), 4), (latest, 10)];

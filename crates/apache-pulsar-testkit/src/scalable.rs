@@ -35,8 +35,9 @@
 //!
 //! A reader's subscription isn't durable: it starts where the broker places such a cursor (the start id's entry,
 //! which goes out again) and goes with its consumer, but for the place that a seek moved it to, which stays for the
-//! reader to come back to until the segment is unloaded. No consumer of the other kind can share its name. A Checkpoint
-//! consumer's is told the segment ended only if it starts at the end, since that doesn't acknowledge.
+//! reader to come back to until the segment is unloaded. A subscribe with a rollback duration moves it to the first
+//! entry published since, by the machine's clock, wherever it was. No consumer of the other kind can share its name. A
+//! Checkpoint consumer's is told the segment ended only if it starts at the end, since that doesn't acknowledge.
 //! `CommandGetLastMessageId` is answered with the segment's last message id, and with the subscription's mark-delete
 //! position: the entry before the first one not acknowledged whole.
 //!
@@ -65,6 +66,7 @@ pub mod controller;
 mod subscriptions;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use apache_pulsar_protocol::entry::{self, ReceivedMessage};
 use apache_pulsar_protocol::frame::{Frame, FrameDecoder, PayloadSection, encode_command, encode_payload_command};
@@ -195,7 +197,8 @@ struct Consumer {
     /// Whether its schema is `AUTO_CONSUME`'s, which the broker doesn't count as a consumer of the segment when it
     /// checks a schema.
     auto_consume: bool,
-    /// The hash ranges it declared on a `Key_Shared` subscription: on a sticky one, the hashes it takes.
+    /// The hash ranges it declared on a `Key_Shared` subscription: on a sticky one, the hashes it takes. And those of a
+    /// reader, on an Exclusive one.
     ranges: Vec<(u32, u32)>,
 }
 
@@ -1493,12 +1496,23 @@ impl World {
             Some(id) if id.ledgerId == seg.ledger_id && id.entryId <= seg.entries.len() as u64 => id.entryId as usize,
             _ => initial,
         };
-        let entries = &seg.entries[start..];
+        // With a rollback duration, at the first entry published since: the broker resets the cursor each time.
+        let rollback = subscribe.start_message_rollback_duration_sec.filter(|seconds| *seconds > 0);
+        let start = rollback.map_or(start, |seconds| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+            let since = now.saturating_sub(seconds.saturating_mul(1000));
+            seg.entries.partition_point(|e| e.metadata.publish_time < since)
+        });
+        let unacked = || seg.entries[start..].iter().map(|e| (e.entry_id, batch_indexes(e))).collect();
         let sub = seg.subscriptions.entry(subscribe.subscription.clone()).or_insert_with(|| Subscription {
             reader,
-            unacked: entries.iter().map(|e| (e.entry_id, batch_indexes(e))).collect(),
+            unacked: unacked(),
             ..Default::default()
         });
+        if rollback.is_some() {
+            sub.unacked = unacked();
+            sub.start_again();
+        }
         sub.join(subscribe);
         sub.consumers.push(Consumer {
             conn,
@@ -1510,7 +1524,12 @@ impl World {
             epoch: subscribe.consumer_epoch,
             ended: false,
             auto_consume: subscribe.schema.as_option().is_some_and(|schema| schema.r#type == SchemaKind::AutoConsume),
-            ranges: subscriptions::hash_ranges(subscribe),
+            // The broker leaves out no entry of a reader's on a non-persistent topic.
+            ranges: if subscribe.subType == SubType::Exclusive && !is_persistent(&topic) {
+                Vec::new()
+            } else {
+                subscriptions::hash_ranges(subscribe)
+            },
         });
         let place = (topic.clone(), segment, subscribe.subscription.clone());
         self.conn(conn).consumers.insert(id, place);

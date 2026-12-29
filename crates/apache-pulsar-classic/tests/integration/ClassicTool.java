@@ -69,6 +69,7 @@ import org.apache.pulsar.client.api.TypedMessageBuilder;
  * {@code produced <id> <id-text>} for each, in order. Options: {@code keys=<n>}, the key {@code key-<i % n>};
  * {@code ordering-keys}, which makes those keys ordering keys instead; {@code batch=<n>}, batches of up to {@code n}
  * messages, else none; {@code key-based}, batches of one key each; {@code delay=<ms>}, each delivered that much later;
+ * {@code hours-ago=<h>,...}, published that many hours ago, as many messages for each, in order;
  * {@code compression=<type>}, as {@code CompressionType} names it.</li>
  * <li>{@code subscribe <topic> <subscription> <type> <name> <stop-file> [<option>...]}: a consumer named {@code name}
  * of {@code subscription}, of the type {@code SubscriptionType} names, from the earliest message. Prints
@@ -209,6 +210,7 @@ public final class ClassicTool {
         int batch = 0;
         boolean keyBased = false;
         long delay = 0;
+        long[] hoursAgo = {};
         CompressionType compression = CompressionType.NONE;
         for (String option : options) {
             String[] nameValue = option.split("=", 2);
@@ -218,6 +220,8 @@ public final class ClassicTool {
                 case "batch" -> batch = Integer.parseInt(nameValue[1]);
                 case "key-based" -> keyBased = true;
                 case "delay" -> delay = Long.parseLong(nameValue[1]);
+                case "hours-ago" ->
+                        hoursAgo = Arrays.stream(nameValue[1].split(",")).mapToLong(Long::parseLong).toArray();
                 case "compression" -> compression = CompressionType.valueOf(nameValue[1]);
                 default -> throw new IllegalArgumentException("no option " + option);
             }
@@ -251,6 +255,10 @@ public final class ClassicTool {
                     if (delay > 0) {
                         message.deliverAfter(delay, TimeUnit.MILLISECONDS);
                     }
+                    if (hoursAgo.length > 0) {
+                        long hours = hoursAgo[i * hoursAgo.length / count];
+                        publishedAt(message, producer, System.currentTimeMillis() - TimeUnit.HOURS.toMillis(hours));
+                    }
                     sent.add(message.sendAsync());
                 }
                 producer.flush();
@@ -260,6 +268,18 @@ public final class ClassicTool {
                 }
             }
         }
+    }
+
+    /**
+     * Has {@code message} published at {@code time}, as Java's own tests do: a producer keeps the publish time of a
+     * message replicated from another cluster, which only the implementation of its builder can set.
+     */
+    private static void publishedAt(TypedMessageBuilder<?> message, Producer<?> producer, long time) throws Exception {
+        Object metadata = message.getClass().getMethod("getMetadataBuilder").invoke(message);
+        Class<?> type = metadata.getClass();
+        type.getMethod("setPublishTime", long.class).invoke(metadata, time);
+        type.getMethod("setProducerName", String.class).invoke(metadata, producer.getProducerName());
+        type.getMethod("setReplicatedFrom", String.class).invoke(metadata, "elsewhere");
     }
 
     private static void subscribe(String topic, String subscription, SubscriptionType type, String name, String stop,

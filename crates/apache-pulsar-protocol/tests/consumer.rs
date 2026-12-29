@@ -23,7 +23,7 @@ use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
 use apache_pulsar_protocol::consumer::{
-    Action, ConsumerOptions, InvalidRanges, KeyShared, SeekError, SeekTo, SegmentConsumer, StickyRanges,
+    Action, ConsumerOptions, InvalidRanges, KeyShared, ReaderStart, SeekError, SeekTo, SegmentConsumer, StickyRanges,
     UnsubscribeError,
 };
 use apache_pulsar_protocol::frame::PayloadSection;
@@ -1846,6 +1846,23 @@ fn a_key_shared_consumer_by_key_declares_its_policy() {
     );
 }
 
+/// Java's `ReaderImpl`: a classic reader with key ranges declares them as a sticky `Key_Shared` consumer does, on its
+/// Exclusive subscription. Without any, it declares nothing.
+#[test]
+fn a_classic_reader_declares_its_key_ranges() {
+    let subscribe = |key_shared| {
+        let options = ConsumerOptions { key_shared, ..reading_from(EntryId::EARLIEST, false) };
+        Test::new(options).consumer.subscribe_command(7).subscribe
+    };
+    let ranges = StickyRanges::new(vec![0..=20000, 40001..=65535]).unwrap();
+    let ranged = subscribe(KeyShared::Sticky(ranges));
+    let meta = ranged.keySharedMeta.as_option().expect("Key_Shared metadata");
+    let declared: Vec<(i32, i32)> = meta.hashRanges.iter().map(|r| (r.start, r.end)).collect();
+    assert_eq!((ranged.subType, meta.keySharedMode), (SubType::Exclusive, KeySharedMode::STICKY));
+    assert_eq!((declared, meta.allowOutOfOrderDelivery), (vec![(0, 20000), (40001, 65535)], Some(false)));
+    assert!(!subscribe(KeyShared::AutoSplit).keySharedMeta.is_set());
+}
+
 /// Java v4's `KeySharedPolicyTest` and `RangeTest`: sticky ranges are inclusive, at least one, none empty, and no two
 /// share a hash; a single hash is a range. Java's builder validates a policy when it takes it, so the ranges are
 /// checked when made.
@@ -2156,7 +2173,8 @@ fn a_reader_at_the_latest_position_waits_for_where_that_is() {
 
 /// The settings of a classic reader that starts after `start`, or at it.
 fn reading_from(start: EntryId, start_inclusive: bool) -> ConsumerOptions {
-    ConsumerOptions { sub_type: SubType::Exclusive, reader_start: Some(start), start_inclusive, ..options() }
+    let reader_start = Some(ReaderStart::Message(start));
+    ConsumerOptions { sub_type: SubType::Exclusive, reader_start, start_inclusive, ..options() }
 }
 
 /// Where its next subscription starts, which isn't durable.
@@ -2299,6 +2317,52 @@ fn a_classic_reader_at_the_latest_position_keeps_the_place_it_was_told() {
     t.consumer.on_sought(3, Err(unavailable()));
     let failed = Action::Sought(Err(SeekError::Failed(unavailable())));
     assert_eq!((next_start(&t), t.actions()), (EntryId::LATEST, vec![Action::Locate { generation: 4 }, failed]));
+}
+
+/// Java `ReaderTest.testReaderWithTimeLong`, as the engine has it: a classic reader that starts some time back
+/// subscribes at the earliest position, with how long back that is, and asks the broker where that led before it has
+/// subscribed. It then keeps that place, and says no more how long back it started: the broker counts back at each
+/// subscribe that does. Java's reader says it again after a seek to the earliest position or to a publish time, and
+/// when it subscribes again before its first message.
+#[test]
+fn a_classic_reader_that_starts_some_time_back_counts_back_once() {
+    let options = || ConsumerOptions {
+        reader_start: Some(ReaderStart::Ago { seconds: 7200 }),
+        ..reading_from(EntryId::EARLIEST, false)
+    };
+    let next =
+        |t: &Test| (next_start(t), t.consumer.subscribe_command(7).subscribe.start_message_rollback_duration_sec);
+    let (back, connect) = ((EntryId::EARLIEST, Some(7200)), |generation| Action::Connect { generation });
+    let mut t = Test::new(options());
+    assert_eq!((next(&t), t.actions()), (back, vec![connect(1)]));
+    t.consumer.on_subscribed(1, 7);
+    assert_eq!((next(&t), t.actions()), (back, vec![Action::Locate { generation: 1 }]));
+    // The connection goes before the answer: the broker lost the place, and it asks for it again.
+    t.reconnect();
+    assert_eq!((next(&t), t.actions()), (back, vec![connect(2), Action::Locate { generation: 2 }]));
+    t.consumer.on_located(2, Ok(id(4, -1, 0)));
+    assert_eq!((next(&t), t.actions()), ((id(5, -1, 0), None), vec![Action::Subscribed(Ok(())), granted()]));
+    // It knows that the last message is from before.
+    assert!(!t.consumer.is_behind(&id(4, -1, 0)) && t.consumer.is_behind(&id(5, -1, 0)));
+    assert!(!t.consumer.starts_with_the_last_message());
+    t.reconnect();
+    assert_eq!((next(&t), t.actions()), ((id(5, -1, 0), None), vec![connect(3), granted()]));
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    assert_eq!(next(&t), (EntryId::EARLIEST, None));
+    t.consumer.on_sought(3, Ok(()));
+    assert_eq!(next(&t), (EntryId::EARLIEST, None));
+
+    // The broker doesn't tell: it starts all the same, from there. It counts back again if it subscribes again before
+    // its first message, but not while a seek is out, nor after that message.
+    let mut t = Test::subscribed(options());
+    t.consumer.on_located(1, Err(unavailable()));
+    assert_eq!((next(&t), t.actions()), (back, vec![Action::Subscribed(Ok(())), granted()]));
+    t.consumer.seek(SeekTo::PublishTime(1234), t.now).unwrap();
+    assert_eq!(next(&t), (EntryId::EARLIEST, None));
+    t.consumer.on_sought(1, Err(unavailable()));
+    assert_eq!(next(&t), back);
+    t.deliver(1, single(6));
+    assert_eq!((t.take_all(), next(&t)), (vec![(6, -1)], (id(6, -1, 0), None)));
 }
 
 /// What Java `TopicReaderTest.testHasMessageAvailable` and `testHasMessageAvailableOnEmptyTopic` ask of a reader that
