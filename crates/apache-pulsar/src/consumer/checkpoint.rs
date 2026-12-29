@@ -259,7 +259,7 @@ async fn create_on(
             (reader, Box::pin(futures_util::stream::pending()), Some(Box::new(membership)))
         }
         None => {
-            let watch = client.watches().open(&client, &topic).await?;
+            let watch = client.watches().open_fresh(&client, &topic).await?;
             (Reader::new(options, start, watch.current(), Instant::now()), Box::pin(watch), None)
         }
     };

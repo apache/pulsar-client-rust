@@ -42,7 +42,13 @@ A **layout watch** holds a topic's current `ScalableTopicDAG` and pushes changes
   one: their segments come from the assignment (§5). Each time they register, they ask for the layout over a
   session of their own to find the controller, then close it, as Java does. The shared watch can still name the
   old controller: when the controller moves, the 5.0.1 broker pushes no layout, and the epoch stays the same.
-  A grouped Checkpoint consumer also asks for it before it registers, to know where it starts (§6.2).
+  They also ask for it before they first register, to know where they start (§5, §6.2).
+- **A new consumer asks for the layout, though the watch has one.** The shared watch can be behind, while it reconnects
+  for example, and a consumer reads the segments missing from its first layout from their start. So a Queue or
+  ungrouped Checkpoint consumer that joins a watch asks for the layout too, and the watch applies the answer by the
+  same rule as an update. That leaves the old layout in place for a topic deleted and created again, or a regular
+  topic given more partitions, while the new epoch isn't greater. If a connection fails meanwhile, the consumer asks
+  again with backoff, until the operation timeout. Java gives each of these consumers a watch of its own.
 - **Opening:** connect as described in [4](4-connections.md) §3, check `supports_scalable_topics`, and send
   `CommandScalableTopicLookup`. If the first `CommandScalableTopicUpdate` carries an `error`, the create or
   subscribe that opened the watch fails with the mapped category, `NotFound` included (*error-model* §2). An
@@ -131,14 +137,16 @@ application that wants everything published flushes first.
   and the broker creates the children with the subscriptions registered on the scalable topic, which a Queue
   consumer's subscribe doesn't register. Java subscribes it at the initial position, so a consumer at `Latest`
   (the default) loses what a producer stored in the children before the consumer heard of the layout
-  ([spec gap 20](../DESIGN.md#spec-gaps-to-raise-upstream)). A consumer created on a layout that is already stale
-  can likewise see a few messages from before it subscribed.
+  ([spec gap 20](../DESIGN.md#spec-gaps-to-raise-upstream)). A split that lands between the layout a new consumer
+  starts from and its subscribes can likewise let it see a few messages from before it subscribed.
 
   This narrows the hole without closing it. Until the consumer subscribes to a child, no subscription holds the
   child's ledgers, so a ledger rolled over and trimmed meanwhile is lost, though a rollover takes at least 10 minutes
   by default. And a subscription with no consumer running during the split is created on the children at the
-  initial position when one comes back. Only the broker can close it, by giving the children their parents'
-  subscriptions when it creates them ([J14](../DESIGN.md#java-client-and-broker-fixes-to-propose-upstream)).
+  initial position when one comes back. So is one whose running consumers haven't heard of the split yet, when a new
+  consumer that has the children in its first layout subscribes to them first. Only the broker can close it, by giving
+  the children their parents' subscriptions when it creates them
+  ([J14](../DESIGN.md#java-client-and-broker-fixes-to-propose-upstream)).
 - **Subscribe is all or nothing**, as in Java: it completes once every segment is subscribed, those of layouts
   that come meanwhile included, and fails, closing every segment's consumer, if one can't be.
 - **Retries.** A segment whose consumer gives up, because a subscribe failed for good, is subscribed again after
@@ -332,7 +340,8 @@ and digits, as in Java. It reads the segments the controller assigns it with the
 - **The latest position** applies to the segments of the topic's layout, which the member asks for before it registers.
   One of them that moves to the member later starts at its end then. A segment that a split or a merge adds after that
   layout, or that a restored checkpoint doesn't name, is read from its start each time the member gets it, also what
-  it or another member read of it before. Java does the same.
+  it or another member read of it before. Java does the same. The controller deals the segments out again when a
+  member joins or leaves, and on every layout change.
 - **Create and close.** The create completes once the controller registered the member and every reader of its
   assignment is subscribed and knows where it starts; a member assigned nothing completes too. A refused
   registration, or a connection lost before its answer, fails the create, as in Java. Closing unsubscribes, so that

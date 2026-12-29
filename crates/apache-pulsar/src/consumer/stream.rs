@@ -38,6 +38,7 @@ use crate::local;
 use crate::message_id::MessageId;
 use crate::producer::ApiClient;
 use crate::schema::Schema;
+use crate::watch;
 
 /// Builds a Stream consumer: `client.new_stream_consumer(schema)`. `Api` is [`ThreadSafe`] or [`Local`], as for the
 /// client.
@@ -231,8 +232,10 @@ async fn subscribe_on(
     name: String,
     options: ConsumerOptions,
 ) -> Result<Link> {
-    // The watch isn't held: the controller's assignments say what to consume from here.
-    let layout = client.watches().open(&client, &topic).await?.current();
+    // Not from the loop's watch, which may hold an older layout: at the latest position, the segments made since then
+    // would be read from their start, though they were there before the consumer. The controller's assignments say what
+    // to consume from here.
+    let layout = watch::latest(&client, &topic, &client.lookup(&topic).await?).await?;
     let initial: BTreeSet<u64> = layout.segments().map(|segment| segment.id).collect();
     let writers = Writers::new(client.core().clone(), writers::wanted(&options));
     let machine = Machine::new(options, layout.topic().to_string(), name, initial, Instant::now());

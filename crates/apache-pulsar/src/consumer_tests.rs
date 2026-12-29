@@ -509,6 +509,83 @@ fn a_refused_subscribe_fails_with_the_brokers_error_and_closes_the_rest() {
     });
 }
 
+/// A consumer at the latest position starts at the end of the segments the topic has as it subscribes, though a
+/// producer of the topic on the same client holds a layout watch that hasn't heard of the split that made them. It
+/// follows the layouts after that one: a segment made later is read from its start.
+#[test]
+fn a_latest_consumer_starts_from_the_layout_of_now_while_a_producer_holds_an_older_one() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        // Nothing is awaited from the split to the subscribe: the watch still has the layout from before it.
+        let (low, high) = server.with(|w| w.split(TOPIC, 0));
+        publish(&server, low, "old-low");
+        publish(&server, high, "old-high");
+        let builder = client.new_queue_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB);
+        let consumer = builder.subscribe().await.unwrap();
+        publish(&server, low, "new-low");
+        let (child, _) = server.with(|w| w.split(TOPIC, high));
+        publish(&server, child, "new-child");
+        wait_until("it has the child", || consumers(&server, child) == 1).await;
+        let mut got = values(&consumer.receive_batch(4, Duration::from_millis(200)).await.unwrap());
+        got.sort();
+        assert_eq!(got, ["new-child", "new-low"]);
+        client.close().await.unwrap();
+    });
+}
+
+/// A connection that drops while a consumer that joins a watch asks for the layout doesn't fail the subscribe: it asks
+/// again.
+#[test]
+fn a_consumer_joining_a_watch_survives_a_dropped_connection() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        joins_as_the_connection_drops(&server, &client, usize::MAX).await.unwrap();
+        client.close().await.unwrap();
+    });
+}
+
+/// It asks until the operation timeout, and then fails with what went wrong last.
+#[test]
+fn a_consumer_joining_a_watch_asks_for_the_layout_until_the_operation_timeout() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local::PulsarClient::builder().service_url(server.url());
+        let client = client.operation_timeout(Duration::from_millis(500)).build().await.unwrap();
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        let error = joins_as_the_connection_drops(&server, &client, 0).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+        assert!(error.to_string().contains("disconnected"), "{error}");
+        assert_eq!(consumers(&server, 0), 0);
+        client.close().await.unwrap();
+    });
+}
+
+/// Subscribes, and drops the connections once the consumer asks for the layout. The broker answers `then` lookups after
+/// that.
+async fn joins_as_the_connection_drops(
+    server: &WorldServer,
+    client: &local::PulsarClient,
+    then: usize,
+) -> crate::Result<local::QueueConsumer<String>> {
+    let asked = server.received(Type::SCALABLE_TOPIC_LOOKUP);
+    server.with(|w| w.lookups_to_answer = 0);
+    let subscribe = client.new_queue_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB).subscribe();
+    let drop_once = async {
+        wait_until("it asks", || server.received(Type::SCALABLE_TOPIC_LOOKUP) > asked).await;
+        server.with(|w| {
+            w.lookups_to_answer = then;
+            for conn in w.open_connections() {
+                w.kill(conn);
+            }
+        });
+    };
+    futures_util::future::join(subscribe, drop_once).await.0
+}
+
 /// A lookup of the topic the broker refuses fails the subscribe with the broker's category, before the topic's layout
 /// is asked for. Java's `V5AuthErrorTest.testLookupNotAuthorized`.
 #[test]

@@ -312,7 +312,7 @@ async fn subscribe_on(
     options: ConsumerOptions,
 ) -> Result<Link<QueueMachine>> {
     let schemas = writers::wanted(&options);
-    let watch = client.watches().open(&client, &topic).await?;
+    let watch = client.watches().open_fresh(&client, &topic).await?;
     let machine = QueueMachine::new(options, watch.current(), Instant::now());
     let topic = Arc::from(machine.topic());
     let handle = Handle::start(client.core(), machine, Box::pin(watch), None, None, schemas).await?;

@@ -22,8 +22,10 @@
 //! opens a `CommandScalableTopicLookup` session there. A layout is applied only if its epoch is greater than the
 //! last applied (*client-behavior* §1), or if it is a migrated topic's first layout, which has the epoch of the
 //! synthetic layout it replaces (spec gap 29). After a connection loss the watch reopens its session with backoff,
-//! and keeps the last layout meanwhile. Registering with the topic's controller and creating a member of a Checkpoint
-//! group don't use the watch, but ask for the layout over a session of their own ([`latest`]).
+//! and keeps the last layout meanwhile. Registering with the topic's controller, and creating a Stream consumer or a
+//! member of a Checkpoint group, don't use the watch, but ask for the layout over a session of their own ([`latest`]).
+//! A Queue consumer or a Checkpoint consumer on its own that joins a watch brings it up to date first
+//! ([`Watches::open_fresh`]).
 //!
 //! A failure before the first layout fails whoever opened the watch, as the Java client's `DagWatchClient` does:
 //! the caller of `create()` sees it, rather than a retry it can't observe.
@@ -180,6 +182,19 @@ impl Watches {
         shared.state.borrow_mut().subscribers.push(subscriber);
         Ok(LayoutWatch { shared, updates })
     }
+
+    /// As [`Watches::open`], but asks the broker for the layout if the watch is there already. That one may be behind,
+    /// and a consumer takes the segments missing from its first layout for new ones, to read from their start. The
+    /// watch applies the answer only if it supersedes its layout. The holder then gets it as an update too, which
+    /// changes nothing.
+    pub(crate) async fn open_fresh(&self, client: &local::PulsarClient, topic: &str) -> Result<LayoutWatch> {
+        let joins = self.by_topic.borrow().get(topic).is_some_and(|watch| watch.strong_count() > 0);
+        let watch = self.open(client, topic).await?;
+        if joins {
+            apply_layout(&watch.shared, latest_with_retries(client, topic).await?);
+        }
+        Ok(watch)
+    }
 }
 
 /// The layout of `topic` as the broker at `address`, found by a lookup of the topic, gives it now, over a session of
@@ -194,6 +209,31 @@ pub(crate) async fn latest(client: &local::PulsarClient, topic: &str, address: &
         Err(_) => return Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout"))),
     };
     read(topic, topic, &frame)?.ok_or_else(|| malformed("no layout in it"))
+}
+
+/// As [`latest`], looking the topic up too, and asking again with backoff if a connection fails, until the operation
+/// timeout: a consumer that joins a watch has a layout already, so a drop alone doesn't fail it.
+async fn latest_with_retries(client: &local::PulsarClient, topic: &str) -> Result<Layout> {
+    let mut last = None;
+    let asking = async {
+        let mut backoff = Backoff::default();
+        loop {
+            let asked = async { latest(client, topic, &client.lookup(topic).await?).await };
+            match asked.await {
+                Err(error) if matches!(error.kind(), ErrorKind::Connect | ErrorKind::NotConnected) => {
+                    let delay = backoff.next_delay(jitter());
+                    tracing::debug!(%topic, %error, ?delay, "no layout, asking again");
+                    last = Some(error);
+                    compio::time::sleep(delay).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    compio::time::timeout(client.operation_timeout(), asking).await.unwrap_or_else(|_| {
+        let why = last.map(|error| format!(": {error}")).unwrap_or_default();
+        Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout{why}")))
+    })
 }
 
 /// How a session ended.
@@ -306,14 +346,22 @@ async fn open_session(
 /// Applies a `CommandScalableTopicUpdate`, the only command pushed to a session: a newer layout reaches every
 /// holder; an error fails the session.
 fn apply(watch: &Shared, topic: &str, frame: &Frame) -> Result<()> {
+    let known = watch.state.borrow().layout.clone();
+    if let Some(layout) = read(topic, known.as_ref().map_or(topic, |layout| layout.topic()), frame)? {
+        apply_layout(watch, layout);
+    }
+    Ok(())
+}
+
+/// Applies `layout` if it supersedes the watch's.
+fn apply_layout(watch: &Shared, layout: Layout) {
+    let topic = &watch.topic;
     let mut state = watch.state.borrow_mut();
-    let known = state.layout.as_ref().map_or(topic, |layout| layout.topic());
-    let Some(layout) = read(topic, known, frame)? else { return Ok(()) };
     if let Some(current) = &state.layout
         && !layout.supersedes(current)
     {
         tracing::debug!(%topic, epoch = layout.epoch(), current = current.epoch(), "stale layout ignored");
-        return Ok(());
+        return;
     }
     tracing::info!(topic = %layout.topic(), epoch = layout.epoch(), active = layout.active().count(), "layout applied");
     let layout = Rc::new(layout);
@@ -322,7 +370,6 @@ fn apply(watch: &Shared, topic: &str, frame: &Frame) -> Result<()> {
     for waiter in state.waiters.drain(..) {
         let _ = waiter.send(Ok(()));
     }
-    Ok(())
 }
 
 /// The layout in a `CommandScalableTopicUpdate` for `topic`, if it has one, or the broker's error. It has the name the

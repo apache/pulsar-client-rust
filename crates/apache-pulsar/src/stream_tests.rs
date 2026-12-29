@@ -150,6 +150,34 @@ fn a_consumer_without_a_name_gets_one() {
     });
 }
 
+/// A consumer at the latest position starts at the end of the segments the topic has as it subscribes, though a
+/// producer of the topic on the same client holds a layout watch that hasn't heard of the split that made them.
+#[test]
+fn a_latest_consumer_starts_from_the_layout_of_now_while_a_producer_holds_an_older_one() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local_client(&server).await;
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        // Nothing is awaited from the split to the subscribe: the watch still has the layout from before it.
+        let (low, high) = server.with(|w| w.split(TOPIC, 0));
+        publish(&server, low, "k", "old-low");
+        publish(&server, high, "k", "old-high");
+        let builder = client.new_stream_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB);
+        let consumer = builder.subscribe().await.unwrap();
+        wait_until("it has the children", || {
+            let world = server.world.borrow();
+            [low, high].iter().all(|id| world.consumer_count(TOPIC, *id, SUB) == 1)
+        })
+        .await;
+        publish(&server, low, "k", "new-low");
+        publish(&server, high, "k", "new-high");
+        let mut got = values(&consumer.receive_batch(4, Duration::from_millis(200)).await.unwrap());
+        got.sort();
+        assert_eq!(got, ["new-high", "new-low"]);
+        client.close().await.unwrap();
+    });
+}
+
 /// A consumer subscribing at the latest position gets none of the messages stored before, and the ones stored after.
 /// Java's `V5SubscriptionInitialPositionTest.testStreamConsumerLatestSkipsPriorMessages`.
 #[test]
@@ -309,27 +337,31 @@ fn a_new_consumer_finds_the_controller_that_moved_while_a_producer_held_the_layo
         let consumer = consumer(&client, "solo").await;
         let registered = [&server, &leader, &follower].map(|broker| broker.received(Type::SCALABLE_TOPIC_SUBSCRIBE));
         assert_eq!(registered, [0, 0, 1]);
-        // The producer's session stays open.
-        wait_until("the lookup's session closes", || server.received(Type::SCALABLE_TOPIC_CLOSE) == 1).await;
+        // One session for the consumer's first layout and one for its registration. The producer's stays open.
+        wait_until("the lookups' sessions close", || server.received(Type::SCALABLE_TOPIC_CLOSE) == 2).await;
         publish(&server, 0, "k", "a");
         assert_eq!(consumer.receive().await.unwrap().value().unwrap(), "a");
         client.close().await.unwrap();
     });
 }
 
-/// The broker doesn't answer for the layout that a first registration asks for: the subscribe fails at the operation
-/// timeout, or as soon as the connection drops.
+/// The broker doesn't answer for the layout that a new consumer starts from, or for the one that its registration asks
+/// for next: the subscribe fails at the operation timeout, or as soon as the connection drops.
 #[test]
 fn a_new_consumer_fails_without_an_answer_for_the_layout() {
     run(async {
         let server = WorldServer::start(world(1)).await;
-        for (timeout, dropped) in [(Duration::from_millis(500), false), (Duration::from_secs(30), true)] {
-            server.with(|w| w.silent_lookups = false);
+        for (answered, dropped, kind) in [
+            (0, false, ErrorKind::Timeout),
+            (0, true, ErrorKind::Connect),
+            (1, false, ErrorKind::Timeout),
+            (1, true, ErrorKind::Timeout),
+        ] {
+            let timeout = if dropped { Duration::from_secs(30) } else { Duration::from_millis(500) };
             let client = local::PulsarClient::builder().service_url(server.url()).operation_timeout(timeout);
             let client = client.build().await.unwrap();
-            let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
-            server.with(|w| w.silent_lookups = true);
-            let asked = server.received(Type::SCALABLE_TOPIC_LOOKUP) + 1;
+            server.with(|w| w.lookups_to_answer = answered);
+            let asked = server.received(Type::SCALABLE_TOPIC_LOOKUP) + answered + 1;
             let builder = client.new_stream_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB);
             let drop_connections = async {
                 if dropped {
@@ -343,7 +375,7 @@ fn a_new_consumer_fails_without_an_answer_for_the_layout() {
             };
             let (subscribed, ()) = futures_util::future::join(builder.subscribe(), drop_connections).await;
             let error = subscribed.unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+            assert_eq!(error.kind(), kind, "{error}");
             assert_eq!(error.to_string().contains("disconnected"), dropped, "{error}");
             assert_eq!(server.received(Type::SCALABLE_TOPIC_SUBSCRIBE), 0);
             client.close().await.unwrap();
