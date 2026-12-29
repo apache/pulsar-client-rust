@@ -257,8 +257,8 @@ message id, so that a checkpoint can name it. There is no seek: a restore create
 gives. It keeps a position as well, with three differences:
 
 - It starts after a message, or at it, if its start is inclusive.
-- It leaves out only what comes before that in the message's own entry. A message of a lower id is a new one, as on a
-  topic that moved to another cluster.
+- It leaves out only what comes before that in the message's own entry, whatever was acknowledged. A message of a lower
+  id is a new one, as on a topic that moved to another cluster.
 - At the latest position, and after a seek there or to a publish time, it asks for the subscription's mark-delete
   position, and gets no permits until it is told. Its position is then the entry after that one, and a subscription
   that starts there gets the same mark-delete position again. If the connection closes once the broker has taken a seek,

@@ -2233,6 +2233,33 @@ fn a_classic_reader_goes_on_after_the_last_message_it_gave() {
     }
 }
 
+/// Java `ClusterMigrationTest.testMigrationWithReader`, as master has it, without the migration: a classic reader that
+/// subscribes again on another cluster takes the messages that the broker there gives it, though their ids are lower
+/// than the last one it read. What it acknowledged hides none of them: neither an ack that still waits as the
+/// connection goes, nor that of a message which reaches the application only once the reader has subscribed again.
+#[test]
+fn a_classic_readers_acks_hide_no_message() {
+    for acknowledged_before in [true, false] {
+        let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
+        t.deliver(1, single(5));
+        t.take(1);
+        if acknowledged_before {
+            t.consumer.acknowledge_cumulative(&id(5, -1, 0), t.now);
+        }
+        t.reconnect();
+        // The ack that waited goes out all the same.
+        assert_eq!(acks(&t.actions()).len(), usize::from(acknowledged_before));
+        if !acknowledged_before {
+            t.consumer.acknowledge_cumulative(&id(5, -1, 0), t.now);
+        }
+        t.deliver(2, single(1));
+        assert_eq!(t.take_all(), [(1, -1)], "acknowledged before: {acknowledged_before}");
+        t.consumer.acknowledge_cumulative(&id(1, -1, 0), t.now);
+        t.advance(Duration::from_millis(100));
+        assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![])], None)]);
+    }
+}
+
 /// Only the broker knows where the latest position is. A classic reader that starts there asks it, and has neither
 /// subscribed nor permits until it knows. It then keeps that place: if it has to subscribe again before its first
 /// message, it starts from there, where Java's v4 reader starts at the latest position again, without what came

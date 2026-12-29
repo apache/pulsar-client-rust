@@ -80,10 +80,10 @@
 //! - **Classic readers**, Java v4's ([`ConsumerOptions::reader_start`]), have such a subscription too, but they seek,
 //!   and the layer above acknowledges what they give, so the broker can tell how far they are. They start after a
 //!   message or at it ([`ConsumerOptions::start_inclusive`]), and leave out only what comes before that in its own
-//!   entry: a message of a lower id is a new one, as on a topic that moved to another cluster. Only the broker knows
-//!   where the latest position is, or that of a publish time. A classic reader that starts or seeks there asks it first
-//!   ([`Action::Locate`]), then waits for the messages: if it has to subscribe again before the first one, it goes on
-//!   from the same place.
+//!   entry, whatever was acknowledged: a message of a lower id is a new one, as on a topic that moved to another
+//!   cluster. Only the broker knows where the latest position is, or that of a publish time. A classic reader that
+//!   starts or seeks there asks it first ([`Action::Locate`]), then waits for the messages: if it has to subscribe
+//!   again before the first one, it goes on from the same place.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
@@ -954,7 +954,8 @@ impl SegmentConsumer {
     }
 
     /// Acknowledges every message up to and including `position` (*client-behavior* §6). On an Exclusive or Failover
-    /// subscription, one cumulative ack carries it, unless one at or after it went out already on this registration.
+    /// subscription, one cumulative ack carries it, unless one at or after it went out already on this registration. A
+    /// classic reader's goes out in any case.
     ///
     /// A `Key_Shared` subscription by entry bucket forbids cumulative acks: every message given to the application up
     /// to the one at `position`, in the order given, is acknowledged on its own (*key-shared* §4). Not by position, as
@@ -1008,9 +1009,10 @@ impl SegmentConsumer {
         }
     }
 
-    /// Whether a cumulative ack waiting to go out, or the last one out on this registration, covers `id`.
+    /// Whether a cumulative ack waiting to go out, or the last one out on this registration, covers `id`. Never for a
+    /// classic reader, whose place tells what it read: a message of a lower id is a new one.
     fn is_covered(&self, id: &EntryId) -> bool {
-        self.cumulative.or(self.cumulative_sent).is_some_and(|ack| covers(&ack, id))
+        self.place.is_none() && self.cumulative.or(self.cumulative_sent).is_some_and(|ack| covers(&ack, id))
     }
 
     /// Asks for a message again after the negative ack delay. The broker delivers its whole entry again, and on an

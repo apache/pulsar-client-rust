@@ -1065,6 +1065,9 @@ partitions, their other settings, and what else a real broker shows are the late
   - Java `ReaderMessagingTest`'s `testReaderReconnectAndRead` and `testReaderReconnectAndReadBatchMessages`, on a
     non-persistent topic too: engine `a_classic_reader_of_a_non_persistent_topic_leaves_nothing_out`, simulated broker
     `a_non_persistent_topic_gives_each_entry_as_it_comes`, API and real `a_reader_reads_on_once_its_topic_is_unloaded`.
+  - On another cluster, where ids are lower: Java `ClusterMigrationTest.testMigrationWithReader`, as master has it
+    (partly covered: without the redirect that the broker sends for a migration, which this client doesn't follow yet):
+    engine `a_classic_readers_acks_hide_no_message`.
 - What it reads: Go `TestReaderEmptyPayloadNonemptyPropsNonBatch`, `TestReaderWithSchema` and
   `TestReaderNullValueTombstone` (partly covered: `Message` doesn't tell a null value from an empty one): API
   `a_reader_reads_empty_and_null_values`. Java `TopicTerminationTest.testSimpleTerminationReader` (partly covered:
@@ -1092,6 +1095,8 @@ Where the classic reader differs from Java:
 - An inclusive reader at the id of a message alone in its batch, the topic's last, has that one to read. Java's says
   that there is none, since it drops the last message id's batch index if that is 0.
 - An id that names another topic is refused, to start at or to seek to.
+- A reader that subscribes again on another cluster takes the messages that the broker there gives it, though their ids
+  are lower. Java's drops those up to the last one it acknowledged, unless a redirect of the broker's led it there.
 
 ## Behaviour no Java or Go test covers
 
@@ -1201,8 +1206,7 @@ New tests, in the part named:
   `TopicConsumerBuilderImplTest` (2). A seek by a function: `SubscriptionSeekTest`'s `testSeekTimeByFunction` and
   `testExceptionBySeekFunction`, and the rows of others by a function. A timeout of the lookups' own, longer than the
   operation timeout: `LookupRetryTest`'s `testTimeoutRetriesOnPartitionMetadata` and `testTimeoutOnLookup`, whose broker
-  leaves lookups unanswered, and those of `testManyFailures`. Going with a topic that moves to another cluster:
-  `ClusterMigrationTest.testMigrationWithReader`.
+  leaves lookups unanswered, and those of `testManyFailures`.
 - **Step 4's.** Readers: what else a real broker shows, and those on several topics or partitions, with their other
   settings.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference. Under a
