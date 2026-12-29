@@ -191,7 +191,7 @@ impl Watches {
         let joins = self.by_topic.borrow().get(topic).is_some_and(|watch| watch.strong_count() > 0);
         let watch = self.open(client, topic).await?;
         if joins {
-            apply_layout(&watch.shared, latest(client, topic, &client.lookup(topic).await?).await?);
+            apply_layout(&watch.shared, latest_with_retries(client, topic).await?);
         }
         Ok(watch)
     }
@@ -209,6 +209,31 @@ pub(crate) async fn latest(client: &local::PulsarClient, topic: &str, address: &
         Err(_) => return Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout"))),
     };
     read(topic, topic, &frame)?.ok_or_else(|| malformed("no layout in it"))
+}
+
+/// As [`latest`], looking the topic up too, and asking again with backoff if a connection fails, until the operation
+/// timeout: a consumer that joins a watch has a layout already, so a drop alone doesn't fail it.
+async fn latest_with_retries(client: &local::PulsarClient, topic: &str) -> Result<Layout> {
+    let mut last = None;
+    let asking = async {
+        let mut backoff = Backoff::default();
+        loop {
+            let asked = async { latest(client, topic, &client.lookup(topic).await?).await };
+            match asked.await {
+                Err(error) if matches!(error.kind(), ErrorKind::Connect | ErrorKind::NotConnected) => {
+                    let delay = backoff.next_delay(jitter());
+                    tracing::debug!(%topic, %error, ?delay, "no layout, asking again");
+                    last = Some(error);
+                    compio::time::sleep(delay).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    compio::time::timeout(client.operation_timeout(), asking).await.unwrap_or_else(|_| {
+        let why = last.map(|error| format!(": {error}")).unwrap_or_default();
+        Err(Error::new(ErrorKind::Timeout, format!("no layout for {topic} within the timeout{why}")))
+    })
 }
 
 /// How a session ended.

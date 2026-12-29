@@ -47,8 +47,8 @@ A **layout watch** holds a topic's current `ScalableTopicDAG` and pushes changes
   for example, and a consumer reads the segments missing from its first layout from their start. So a Queue or
   ungrouped Checkpoint consumer that joins a watch asks for the layout too, and the watch applies the answer by the
   same rule as an update. That leaves the old layout in place for a topic deleted and created again, or a regular
-  topic given more partitions, while the new epoch isn't greater. Java gives each of these consumers a watch of its
-  own.
+  topic given more partitions, while the new epoch isn't greater. If a connection fails meanwhile, the consumer asks
+  again with backoff, until the operation timeout. Java gives each of these consumers a watch of its own.
 - **Opening:** connect as described in [4](4-connections.md) §3, check `supports_scalable_topics`, and send
   `CommandScalableTopicLookup`. If the first `CommandScalableTopicUpdate` carries an `error`, the create or
   subscribe that opened the watch fails with the mapped category, `NotFound` included (*error-model* §2). An
@@ -143,8 +143,10 @@ application that wants everything published flushes first.
   This narrows the hole without closing it. Until the consumer subscribes to a child, no subscription holds the
   child's ledgers, so a ledger rolled over and trimmed meanwhile is lost, though a rollover takes at least 10 minutes
   by default. And a subscription with no consumer running during the split is created on the children at the
-  initial position when one comes back. Only the broker can close it, by giving the children their parents'
-  subscriptions when it creates them ([J14](../DESIGN.md#java-client-and-broker-fixes-to-propose-upstream)).
+  initial position when one comes back. So is one whose running consumers haven't heard of the split yet, when a new
+  consumer that has the children in its first layout subscribes to them first. Only the broker can close it, by giving
+  the children their parents' subscriptions when it creates them
+  ([J14](../DESIGN.md#java-client-and-broker-fixes-to-propose-upstream)).
 - **Subscribe is all or nothing**, as in Java: it completes once every segment is subscribed, those of layouts
   that come meanwhile included, and fails, closing every segment's consumer, if one can't be.
 - **Retries.** A segment whose consumer gives up, because a subscribe failed for good, is subscribed again after
