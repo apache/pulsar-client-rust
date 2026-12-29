@@ -124,6 +124,14 @@ impl Env {
         self.exec(&["curl", "-sSf", "-X", "PUT", &url]);
     }
 
+    /// Has the broker drop the ledgers of `topic` whose messages no durable subscription has left to acknowledge, as
+    /// `pulsar-admin topics trim-topic` does: every message, after an unload, which starts a new ledger. The broker
+    /// does the same by itself every two minutes.
+    pub fn trim(&self, topic: &str) {
+        let url = format!("http://localhost:8080/admin/v2/{}/trim", topic.replacen("://", "/", 1));
+        self.exec(&["curl", "-sSf", "-X", "POST", &url]);
+    }
+
     /// Compacts `topic`, and returns once the broker has: `pulsar-admin topics compact`, then `compaction-status`,
     /// which waits while the compaction runs, and fails if it did.
     pub fn compact(&self, topic: &str) {
@@ -160,6 +168,22 @@ impl Env {
     /// them.
     pub fn consume(&self, topic: &str, count: usize) -> Vec<Read> {
         self.java(&["consume", topic, &count.to_string()]).lines().filter_map(Read::parse).collect()
+    }
+
+    /// What a Java v4 reader of `topic` reads from each of `starts`, an id's bytes and whether the reader starts at
+    /// that message, not after it, for as long as it has a message available.
+    pub fn readers(&self, topic: &str, starts: &[(Vec<u8>, bool)]) -> Vec<Vec<Read>> {
+        let starts = starts.iter().map(|(id, inclusive)| hex(id) + if *inclusive { "+" } else { "" });
+        let args: Vec<String> = ["read".into(), topic.into()].into_iter().chain(starts).collect();
+        let printed = self.java(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let readers = printed.split("reader\n").skip(1);
+        readers.map(|read| read.lines().filter_map(Read::parse).collect()).collect()
+    }
+
+    /// Publishes `count` records to `topic` with a Java v4 producer with an Avro schema. The only field, `message`, is
+    /// `java-<i>` in the `i`th of them.
+    pub fn produce_records(&self, topic: &str, count: usize) {
+        self.java(&["records", topic, &count.to_string()]);
     }
 
     /// Starts a Java v4 consumer in the background, which reads `count` messages of `topic` as [`Env::consume`] does,

@@ -304,7 +304,9 @@ some time back, compacted reads and a share of the keys come next.
   this call moves it there. If messages were sent since it started, it has those instead. Java's, if none of them is in
   yet, skips all but the last. Without the call, it reads only what comes.
 - **It acknowledges what it reads,** cumulatively, as Java's does, which only tells the broker how far it is: the
-  subscription holds no data back, and frees none.
+  subscription holds no data back, and frees none. If the broker drops messages before it read them, it goes on with
+  the first one left. It may have been told of one of those by then, and `has_message_available` still says so, as
+  Java's does.
 - **Its subscription** is named `reader-` and ten random hexadecimal digits, as Java's, unless it is given a name. The
   broker refuses a second reader of that name, a reader with the name of a durable subscription, and a consumer with the
   name of a reader's.

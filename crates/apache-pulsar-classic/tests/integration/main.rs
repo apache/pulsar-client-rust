@@ -21,7 +21,7 @@
 //! treats the Rust consumer as the simulated broker of `apache-pulsar-testkit`, which the crate's own tests run
 //! against, does: Failover's pick, `Key_Shared`'s keys, the redeliveries, the batch acks and the seeks. The modules
 //! port Java's and Go's consumer and reader tests by area (tests/PORTING-classic.md §4b, §5a, §5b and step 4's parts 1
-//! to 5a). CI runs them against a broker of each supported release line (docs/9-classic-api.md §8), with
+//! to 5b). CI runs them against a broker of each supported release line (docs/9-classic-api.md §8), with
 //! `PULSAR_IMAGE`.
 //!
 //! `cargo test` skips this target; run it with `cargo test -p apache-pulsar-classic --test integration`. The broker
