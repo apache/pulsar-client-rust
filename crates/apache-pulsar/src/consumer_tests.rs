@@ -23,12 +23,14 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
+use apache_pulsar_protocol::lookup::HostPort;
 use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::{FeatureFlags, KeyValue, MessageMetadata, ServerError};
 use apache_pulsar_testkit::LookupAnswer;
 use apache_pulsar_testkit::scalable::World;
 use apache_pulsar_testkit::server::WorldServer;
 use bytes::Bytes;
+use compio::net::TcpListener;
 use futures_util::future::Either;
 use futures_util::{FutureExt, StreamExt};
 
@@ -544,6 +546,33 @@ fn a_consumer_joining_a_watch_survives_a_dropped_connection() {
         let client = local_client(&server).await;
         let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
         joins_as_the_connection_drops(&server, &client, usize::MAX).await.unwrap();
+        client.close().await.unwrap();
+    });
+}
+
+/// Nor does a broker that hangs as the consumer asks it for the layout: the connection fails at the connect timeout, and
+/// the consumer asks again, of the broker that serves the topic by then.
+#[test]
+fn a_consumer_joining_a_watch_survives_a_broker_that_hangs() {
+    run(async {
+        let server = WorldServer::start(world(1)).await;
+        let client = local::PulsarClient::builder().service_url(server.url());
+        let client = client.connect_timeout(Duration::from_millis(500)).build().await.unwrap();
+        let _producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        // It takes the connection, and never answers.
+        let hung = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = HostPort { host: "127.0.0.1".into(), port: hung.local_addr().unwrap().port() };
+        let live = server.world.borrow().lookup.clone();
+        server.with(|w| w.lookup = LookupAnswer::Connect { broker, proxy: false });
+        let subscribe = client.new_queue_consumer(Schema::string()).topic(TOPIC).subscription_name(SUB).subscribe();
+        let moves = async {
+            let connection = hung.accept().await.unwrap();
+            server.with(|w| w.lookup = live);
+            connection
+        };
+        let (subscribed, _connection) = futures_util::future::join(subscribe, moves).await;
+        subscribed.unwrap();
+        assert_eq!(consumers(&server, 0), 1);
         client.close().await.unwrap();
     });
 }
