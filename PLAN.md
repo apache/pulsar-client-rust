@@ -374,7 +374,7 @@ latest and a stored id, inclusive or not.
 In progress, in seven parts: what a consumer of one topic still lacked; a list of topics; a pattern, by listing the
 namespace's topics; the topic-list watch; the reader on one topic, and its other checks against real brokers, in two;
 and the reader on several topics, with its other settings. Each maps the Java v4 and Go tests it ports in
-`tests/PORTING-classic.md`, and ports them. Five are in. The first: the ids a consumer hands out name the topic of
+`tests/PORTING-classic.md`, and ports them. Six are in. The first: the ids a consumer hands out name the topic of
 their message, its partition's on a partitioned topic, as Java's `TopicMessageId` does, with the same bytes;
 `with_topic` names it in an id read from bytes or given by a producer. Acks, negative acks and seeks to a message now go
 to the partition that the id names, not to the one of its index, and an id that names none is refused on a partitioned
@@ -422,6 +422,11 @@ before its first message. The simulated broker keeps a reader's subscription for
 position that a seek gave it, and tells that position. The checks against 4.0.14 and 5.0.1 start readers at each kind of
 place, with batches and without; move them by id and by time; unload their topic between two reads, a non-persistent one
 too, and before the first; and look at their subscriptions and cursors, which go as they close.
+
+The sixth: the reader's other checks against 4.0.14 and 5.0.1, which found nothing to fix. The broker drops a topic's
+messages under its readers, all of them or all but those that it compacted, and loads the topic again. A reader reads
+one partition by its name, a non-persistent topic wherever it starts, and the records of a Java producer. Beside Java's
+reader, it reads the same messages, under the same ids, from each start that an id can name, inclusive or not.
 
 ### 5. Java's v4 tests
 

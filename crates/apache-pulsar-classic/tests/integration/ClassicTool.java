@@ -37,6 +37,8 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.Reader;
+import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -52,6 +54,11 @@ import org.apache.pulsar.client.api.TypedMessageBuilder;
  * {@code message <id> <id-text> <topic> <key> <value> <event-time> <sequence-id> <producer> <properties>}: the id's
  * bytes and {@code toString}, {@code -} for no key, and the properties as {@code name=value} pairs, joined by commas,
  * or {@code -}. Fails if a message takes over 30 seconds.</li>
+ * <li>{@code read <topic> <start>...}: a reader of {@code topic} from each start, one after the other. A start is an
+ * id's bytes, then {@code +} for a reader that starts at that message, not after it. Prints {@code reader} for each,
+ * then each message it reads as {@code consume} does, for as long as it has one available.</li>
+ * <li>{@code records <topic> <count>}: publishes {@code count} records with an Avro schema, whose only field,
+ * {@code message}, is {@code java-<i>} in the {@code i}th.</li>
  * <li>{@code route <topic> <hashing-scheme> <key>...}: publishes a message for each key, without batching, with a
  * producer that hashes keys with {@code hashing-scheme}. Prints {@code routed <key> <id> <id-text>} for each: the
  * text, {@code ledger:entry:partition}, names the partition.</li>
@@ -79,6 +86,8 @@ public final class ClassicTool {
         try {
             switch (args[0]) {
                 case "consume" -> consume(args[1], Integer.parseInt(args[2]));
+                case "read" -> read(args[1], Arrays.copyOfRange(args, 2, args.length));
+                case "records" -> records(args[1], Integer.parseInt(args[2]));
                 case "route" -> route(args[1], HashingScheme.valueOf(args[2]), Arrays.copyOfRange(args, 3, args.length));
                 case "ids" -> ids(Arrays.copyOfRange(args, 1, args.length));
                 case "produce" -> produce(args[1], Integer.parseInt(args[2]), Arrays.copyOfRange(args, 3, args.length));
@@ -114,6 +123,47 @@ public final class ClassicTool {
                     throw new IllegalStateException("read " + i + " of " + count + " messages");
                 }
                 print(message);
+            }
+        }
+    }
+
+    private static void read(String topic, String[] starts) throws Exception {
+        try (PulsarClient client = client()) {
+            for (String start : starts) {
+                boolean inclusive = start.endsWith("+");
+                String id = inclusive ? start.substring(0, start.length() - 1) : start;
+                ReaderBuilder<byte[]> builder = client.newReader(Schema.BYTES)
+                        .topic(topic)
+                        .startMessageId(MessageId.fromByteArray(HEX.parseHex(id)));
+                if (inclusive) {
+                    builder.startMessageIdInclusive();
+                }
+                try (Reader<byte[]> reader = builder.create()) {
+                    System.out.println("reader");
+                    while (reader.hasMessageAvailable()) {
+                        Message<byte[]> message = reader.readNext(30, TimeUnit.SECONDS);
+                        if (message == null) {
+                            throw new IllegalStateException("no message from " + start + ", though one is available");
+                        }
+                        print(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /** The records that {@code records} publishes. */
+    public static final class Pojo {
+        public String message;
+    }
+
+    private static void records(String topic, int count) throws Exception {
+        try (PulsarClient client = client();
+             Producer<Pojo> producer = client.newProducer(Schema.AVRO(Pojo.class)).topic(topic).create()) {
+            for (int i = 0; i < count; i++) {
+                Pojo record = new Pojo();
+                record.message = "java-" + i;
+                producer.send(record);
             }
         }
     }

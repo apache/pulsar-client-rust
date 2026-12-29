@@ -218,7 +218,8 @@ impl<T: 'static, Api> Reader<T, Api> {
 
     /// Whether the topic has a message for the next read: one that came already, or, as the broker tells, one after the
     /// last message read, or after where the reader started or was moved to since. Reading until there is none reads
-    /// what the topic had as the broker was last asked.
+    /// what the topic had as the broker was last asked. As in Java, a read may have to wait all the same: the broker
+    /// keeps no message for a reader, and may have dropped that one since.
     ///
     /// A reader at [`MessageId::latest`], as it started or was moved there, that starts at a message rather than after
     /// it ([`ReaderBuilder::start_message_id_inclusive`]), has the topic's last message to read, as in Java: if it read

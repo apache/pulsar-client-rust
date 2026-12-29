@@ -20,7 +20,7 @@
 //! from what the broker says of its subscription and of the topic's last message.
 
 use super::*;
-use apache_pulsar_classic::Reader;
+use apache_pulsar_classic::{GenericValue, Reader, SchemaType};
 
 pub(super) const TESTS: &[Test] = &[
     ("a_reader_has_the_messages_after_its_start", a_reader_has_the_messages_after_its_start),
@@ -30,6 +30,12 @@ pub(super) const TESTS: &[Test] = &[
     ("a_reader_that_read_nothing_yet_keeps_its_place", a_reader_that_read_nothing_yet_keeps_its_place),
     ("each_reader_has_its_own_subscription_until_it_closes", each_reader_has_its_own_subscription_until_it_closes),
     ("a_reader_reads_a_terminated_topic_to_its_end", a_reader_reads_a_terminated_topic_to_its_end),
+    ("a_reader_reads_on_once_its_topics_messages_are_gone", a_reader_reads_on_once_its_topics_messages_are_gone),
+    ("a_reader_has_no_message_that_only_compaction_kept", a_reader_has_no_message_that_only_compaction_kept),
+    ("a_non_persistent_topics_readers_leave_nothing", a_non_persistent_topics_readers_leave_nothing),
+    ("a_reader_reads_one_partition", a_reader_reads_one_partition),
+    ("a_reader_reads_the_records_of_a_java_producer", a_reader_reads_the_records_of_a_java_producer),
+    ("a_reader_reads_what_javas_does_from_each_start", a_reader_reads_what_javas_does_from_each_start),
 ];
 
 /// A string reader of `topic`, which starts after `start`, or at it.
@@ -45,6 +51,12 @@ async fn send(client: &PulsarClient, topic: &str, values: &[String], batching: b
         return send_batch(client, topic, values).await;
     }
     send_each(&producer(client, topic).await, values).await
+}
+
+/// Has the broker keep what `topic` gets from now on, for a subscription that reads none of it. Every two minutes, it
+/// drops the ledgers, but the last one, that no durable subscription needs, and a reader's isn't durable.
+async fn keep(client: &PulsarClient, topic: &str) {
+    consumer(client, topic).subscribe().await.unwrap().close().await.unwrap();
 }
 
 /// The values of the next `count` messages, which come within 30 seconds each.
@@ -66,16 +78,17 @@ async fn read_to_the_end(reader: &Reader<String>) -> Vec<String> {
     values
 }
 
-/// Java `TopicReaderTest.testHasMessageAvailableOnEmptyTopic`, and `ReaderTest`'s `testReaderHasMessageAvailable`,
-/// `testReadMessageWithoutBatching`, `testReadMessageWithBatching`, and those two `WithMessageInclusive`: a reader that
-/// starts at the earliest position has all the messages, one at the latest those sent since, and an inclusive one there
-/// the topic's last message too. An empty topic has none. Once the topic is unloaded, its last ledger is empty, and
-/// what a new reader has is the same.
+/// Java `TopicReaderTest`'s `testHasMessageAvailableOnEmptyTopic` and `testMessageAvailableAfterRestart`, and
+/// `ReaderTest`'s `testReaderHasMessageAvailable`, `testReadMessageWithoutBatching`, `testReadMessageWithBatching`, and
+/// those two `WithMessageInclusive`: a reader that starts at the earliest position has all the messages, one at the
+/// latest those sent since, and an inclusive one there the topic's last message too. An empty topic has none. Once the
+/// topic is unloaded, its last ledger is empty, and what a new reader has is the same.
 fn a_reader_has_the_messages_after_its_start(env: &Env) {
     for batching in [false, true] {
         let topic = topic(env, "reader-start", 0);
         block_on(async {
             let client = client().await;
+            keep(&client, &topic).await;
             let (earliest, latest) = (MessageId::earliest(), MessageId::latest());
             let mut readers = Vec::new();
             for (start, inclusive) in [(&earliest, false), (&latest, false), (&latest, true)] {
@@ -220,6 +233,7 @@ fn a_reader_reads_on_once_its_topic_is_unloaded(env: &Env) {
     let topic = topic(env, "reader-next", 0);
     block_on(async {
         let client = client().await;
+        keep(&client, &topic).await;
         send(&client, &topic, &numbered(0..3), false).await;
         let builder = client.new_reader(Schema::string()).topic(&topic).start_message_id(MessageId::earliest());
         let reader = builder.receiver_queue_size(1).create().await.unwrap();
@@ -322,4 +336,218 @@ fn a_reader_reads_a_terminated_topic_to_its_end(env: &Env) {
         assert!(!reader.has_message_available().await.unwrap());
         client.close().await.unwrap();
     });
+}
+
+/// Java `GetLastMessageIdCompactedTest.testGetLastMessageIdWhenNoNonEmptyLedgerExists`,
+/// `AdminApiGetLastMessageIdTest.testGetLastMessageIdWhenTopicWithoutData`, and `NonDurableSubscriptionTest`'s
+/// `testReaderInitAtDeletedPosition` and `testTrimLedgerIfNoDurableCursor`: once the broker dropped a topic's messages,
+/// its last message id is the earliest position, and a reader has no message but those it has in: not one that had read
+/// them all, nor one that was in the middle, nor one that starts then, at either end of the topic or at a message that
+/// is gone, inclusive or not. The broker has them all past the messages dropped, and each reads what is sent next.
+fn a_reader_reads_on_once_its_topics_messages_are_gone(env: &Env) {
+    for batching in [false, true] {
+        let topic = topic(env, "reader-trimmed", 0);
+        block_on(async {
+            let client = client().await;
+            let earliest = MessageId::earliest();
+            let ids = send(&client, &topic, &numbered(0..5), batching).await;
+            let done = reader(&client, &topic, &earliest, false).await;
+            assert_eq!(read_to_the_end(&done).await, numbered(0..5));
+            let builder = client.new_reader(Schema::string()).topic(&topic).start_message_id(earliest.clone());
+            let halfway = builder.receiver_queue_size(1).create().await.unwrap();
+            assert_eq!(read(&halfway, 1).await, numbered(0..1));
+
+            env.unload(&topic);
+            let backlogs = || {
+                let stats = env.stats(&topic);
+                let subscriptions = stats["subscriptions"].as_object().unwrap().values();
+                let backlogs = subscriptions.map(|one| one["msgBacklog"].as_i64().unwrap());
+                backlogs.collect::<Vec<_>>()
+            };
+            wait_for("both are back", backlogs, |backlogs| backlogs.len() == 2);
+            env.trim(&topic);
+            assert_eq!(done.last_message_ids().await.unwrap(), [MessageId::earliest()]);
+            assert!(!done.has_message_available().await.unwrap());
+            let rest = read_to_the_end(&halfway).await;
+            assert_eq!(rest, numbered(1..1 + rest.len()), "batching: {batching}");
+
+            let mut readers = vec![done, halfway];
+            let starts = [&earliest, &MessageId::latest(), &ids[3]];
+            for (start, inclusive) in starts.into_iter().flat_map(|start| [(start, false), (start, true)]) {
+                let reader = reader(&client, &topic, start, inclusive).await;
+                assert!(!reader.has_message_available().await.unwrap(), "from {start}, batching: {batching}");
+                readers.push(reader);
+            }
+            wait_for("they have nothing left", backlogs, |backlogs| *backlogs == [0; 8]);
+            let position = |position: &str| {
+                let (ledger, entry) = position.split_once(':').unwrap();
+                (ledger.parse::<i64>().unwrap(), entry.parse::<i64>().unwrap())
+            };
+            let positions = || {
+                let stats = env.internal_stats(&topic);
+                let cursors = stats["cursors"].as_object().unwrap().values();
+                cursors.map(|cursor| position(cursor["markDeletePosition"].as_str().unwrap())).collect::<Vec<_>>()
+            };
+            let gone = position(&entry(&ids[4]));
+            wait_for("they are past what is gone", positions, |positions| positions.iter().all(|at| *at >= gone));
+            send(&client, &topic, &numbered(5..8), batching).await;
+            for (at, reader) in readers.iter().enumerate() {
+                assert_eq!(read_to_the_end(reader).await, numbered(5..8), "reader {at}, batching: {batching}");
+            }
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `GetLastMessageIdCompactedTest.testReaderStuckWithCompaction`: once the broker compacted a topic, then dropped
+/// its messages, a reader has none, as it doesn't read the topic compacted. The last message is still there for a
+/// consumer that does.
+fn a_reader_has_no_message_that_only_compaction_kept(env: &Env) {
+    for batching in [false, true] {
+        let topic = topic(env, "reader-compacted", 0);
+        block_on(async {
+            let client = client().await;
+            let producer = client.new_producer(Schema::string()).topic(&topic).enable_batching(batching);
+            let producer = producer.create().await.unwrap();
+            let sent = ["v0", "v1"].map(|value| producer.new_message().key("k0").value(value.into()).send());
+            let ids: Vec<MessageId> = join_all(sent).await.into_iter().map(Result::unwrap).collect();
+            env.compact(&topic);
+            env.unload(&topic);
+            env.trim(&topic);
+            let reader = reader(&client, &topic, &MessageId::earliest(), false).await;
+            assert_eq!(read_to_the_end(&reader).await, numbered(0..0), "batching: {batching}");
+            assert_eq!(reader.last_message_ids().await.unwrap(), [MessageId::earliest()]);
+            let compacted = consumer(&client, &topic).read_compacted(true).subscribe().await.unwrap();
+            assert_eq!(compacted.last_message_ids().await.unwrap(), ids[1..], "batching: {batching}");
+            client.close().await.unwrap();
+        });
+    }
+}
+
+/// Java `ReaderTest.removeNonPersistentTopicReaderTest`: a non-persistent topic's subscriptions go as their readers and
+/// consumers close. The broker has no last message to tell of there, and nowhere to move a reader to: one reads what is
+/// sent from then on, wherever it starts or seeks to, and has a message available only once it is in.
+fn a_non_persistent_topics_readers_leave_nothing(env: &Env) {
+    let topic = format!("non-persistent://public/default/{}", unique("reader-gone"));
+    let subscriptions = || env.stats(&topic)["subscriptions"].as_object().map_or(0, |all| all.len());
+    block_on(async {
+        let client = client().await;
+        let (earliest, latest) = (MessageId::earliest(), MessageId::latest());
+        let first = reader(&client, &topic, &earliest, false).await;
+        let second = reader(&client, &topic, &latest, false).await;
+        assert_eq!(subscriptions(), 2);
+        let unknown = first.has_message_available().await.unwrap_err();
+        assert_eq!(unknown.kind(), ErrorKind::Other, "{unknown}");
+        let producer = producer(&client, &topic).await;
+        for (at, sought) in ["", "earliest", "latest", "now"].into_iter().enumerate() {
+            match sought {
+                "earliest" => first.seek(&earliest).await.unwrap(),
+                "latest" => first.seek(&latest).await.unwrap(),
+                "now" => first.seek_by_time(SystemTime::now()).await.unwrap(),
+                _ => {}
+            }
+            send_each(&producer, &numbered(at..at + 1)).await;
+            assert_eq!(read(&first, 1).await, numbered(at..at + 1), "sought {sought}");
+        }
+        assert!(second.has_message_available().await.unwrap());
+        assert_eq!(read(&second, 4).await, numbered(0..4));
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+        wait_for("the readers' subscriptions are gone", subscriptions, |count| *count == 0);
+        consumer(&client, &topic).subscribe().await.unwrap().close().await.unwrap();
+        wait_for("the consumer's subscription is gone", subscriptions, |count| *count == 0);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ReaderTest.testReadFromPartition` and `testReaderGetLastMessageIds`, its part on one topic, and Go
+/// `TestReaderGetLastMessageID`: a reader reads one partition by its name, whose last message id names it.
+fn a_reader_reads_one_partition(env: &Env) {
+    let topic = topic(env, "reader-partitioned", 4);
+    let partitions = partitions(&topic, 4);
+    block_on(async {
+        let client = client().await;
+        let mut ids = Vec::new();
+        for (at, partition) in partitions.iter().enumerate() {
+            ids.push(send(&client, partition, &numbered(10 * at..10 * at + 10), false).await);
+        }
+        for at in [0, 3] {
+            let whole = reader(&client, &partitions[at], &MessageId::earliest(), false).await;
+            assert_eq!(read_to_the_end(&whole).await, numbered(10 * at..10 * at + 10));
+            let last = whole.last_message_ids().await.unwrap();
+            assert_eq!((last.len(), last[0].topic()), (1, Some(partitions[at].as_str())));
+            assert_eq!(entry(&last[0]), entry(&ids[at][9]));
+            let rest = reader(&client, &partitions[at], &ids[at][6], false).await;
+            assert_eq!(read_to_the_end(&rest).await, numbered(10 * at + 7..10 * at + 10));
+        }
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `SimpleTypedProducerConsumerTest.testAvroProducerAndAutoSchemaReader`, with the blocking API: a reader reads
+/// the records of a Java producer with an Avro schema as generic records, in order.
+fn a_reader_reads_the_records_of_a_java_producer(env: &Env) {
+    let topic = topic(env, "reader-records", 0);
+    env.produce_records(&topic, 10);
+    let client = blocking::PulsarClient::builder().service_url(env::BROKER_URL).build().unwrap();
+    let reader = client.new_reader(Schema::auto_consume()).topic(&topic).start_message_id(MessageId::earliest());
+    let reader = reader.create().unwrap();
+    let mut read = Vec::new();
+    while reader.has_message_available().unwrap() {
+        let message = reader.read_next_timeout(Duration::from_secs(30)).unwrap().expect("a message within 30 seconds");
+        let record = message.value().unwrap();
+        assert_eq!((record.schema_type(), record.fields()), (SchemaType::Avro, &["message".to_string()][..]));
+        read.push(record.field("message").unwrap());
+    }
+    let expected: Vec<GenericValue> = (0..10).map(|i| GenericValue::Avro(format!("java-{i}").into())).collect();
+    assert_eq!(read, expected);
+    client.close().unwrap();
+}
+
+/// A reader reads the messages that Java v4's does from each start, of the same ids, byte for byte: from either end of
+/// the topic, and at each message or after it, those that the broker dropped among them. Also from ids of no message,
+/// as Java `NonDurableSubscriptionTest.testInitReaderAtSpecifiedPosition` starts at: before a ledger's first entry, at
+/// it, without an index in its batch, or past its last one, whether the topic has the ledger, had it, or never did.
+fn a_reader_reads_what_javas_does_from_each_start(env: &Env) {
+    for batching in [false, true] {
+        let topic = topic(env, "reader-java", 0);
+        block_on(async {
+            let client = client().await;
+            let mut ids = send(&client, &topic, &numbered(0..3), batching).await;
+            env.unload(&topic);
+            env.trim(&topic);
+            keep(&client, &topic).await;
+            for first in [3, 6] {
+                ids.extend(send(&client, &topic, &numbered(first..first + 3), batching).await);
+                env.unload(&topic);
+            }
+            let ledgers = ids.iter().map(|id| EntryId::from_bytes(&id.to_bytes()).unwrap().ledger_id);
+            let mut starts = BTreeSet::from([MessageId::earliest(), MessageId::latest()]);
+            for ledger_id in ledgers.chain([0, 1 << 40]) {
+                starts.extend([-1, 0, i64::MAX].map(|entry_id| {
+                    let id = EntryId { ledger_id, entry_id, partition: -1, batch_index: -1, batch_size: 0 };
+                    MessageId::from_bytes(&id.to_bytes()).unwrap()
+                }));
+            }
+            starts.extend(ids);
+            let starts: Vec<_> = starts.iter().flat_map(|start| [(start, false), (start, true)]).collect();
+            let java: Vec<_> = starts.iter().map(|(start, inclusive)| (start.to_bytes(), *inclusive)).collect();
+            let java = env.readers(&topic, &java);
+            assert_eq!(java.len(), starts.len());
+            for ((start, inclusive), java) in starts.into_iter().zip(java) {
+                let reader = reader(&client, &topic, start, inclusive).await;
+                let mut read = Vec::new();
+                while reader.has_message_available().await.unwrap() {
+                    let message = reader.read_next_timeout(Duration::from_secs(30)).await.unwrap();
+                    let message = message.expect("a message within 30 seconds");
+                    read.push((message.value().unwrap(), message.id().to_bytes()));
+                }
+                let java = java.into_iter().map(|read| (String::from_utf8(read.value).unwrap(), read.id));
+                let java: Vec<_> = java.collect();
+                assert_eq!(read, java, "from {start}, inclusive: {inclusive}, batching: {batching}");
+                reader.close().await.unwrap();
+            }
+            client.close().await.unwrap();
+        });
+    }
 }

@@ -1000,8 +1000,8 @@ says where it starts, and can move it and ask whether there is a message to read
 [p-consumer] and [p-classic], the simulated broker's in [`world.rs`][tk-world] and [`seek.rs`][tk-seek], core's in
 [core-consumer], the API's in [`reader_tests.rs`][c-reader], and the checks against 4.0.14 and 5.0.1 in `reader.rs` of
 [c-integration]. The Java tests are `ReaderTest`'s and `TopicReaderTest`'s, and the Go ones `reader_test.go`'s, but for
-those named with their class or file. All are covered, but for what a row says. Readers on several topics or
-partitions, their other settings, and what else a real broker shows are the later parts'.
+those named with their class or file. All are covered, but for what a row says. What else a real broker shows is part
+5b's. Readers on several topics or partitions, and their other settings, are the last part's.
 
 - Where a reader starts.
   - At either end: Java `testSimpleReader`, `testReaderAfterMessagesWerePublished`, `testMultipleReaders` and
@@ -1013,7 +1013,8 @@ partitions, their other settings, and what else a real broker shows are the late
     `TestReaderOnSpecificMessageWithCustomMessageID` (partly covered: an id from its bytes, for a type of the
     application's own): engine `a_classic_reader_starts_after_a_message_or_at_it`, API
     `a_reader_starts_after_a_message_or_at_it`, real `a_reader_starts_after_a_stored_id_or_at_it`.
-  - On a partition, by its name: Java `testReadFromPartition`: API `a_reader_reads_one_topic_or_partition`.
+  - On a partition, by its name: Java `testReadFromPartition`: API `a_reader_reads_one_topic_or_partition`, real
+    `a_reader_reads_one_partition`.
 - Whether there is a message to read.
   - Until the end of the topic: Java `testReadMessageWithoutBatching`, `testReadMessageWithBatching`,
     `testSimpleReaderReachEndOfTopic` and `testReaderReachEndOfTopicOnMessageWithBatches`, Go
@@ -1036,7 +1037,7 @@ partitions, their other settings, and what else a real broker shows are the late
     `a_reader_has_a_message_that_is_in_or_that_the_broker_has`, API
     `a_reader_asks_the_broker_only_if_no_message_is_in`.
   - The last message ids: Java `testReaderGetLastMessageIds` (partly covered: the reader of one topic), Go
-    `TestReaderGetLastMessageID`: API `a_reader_reads_one_topic_or_partition`.
+    `TestReaderGetLastMessageID`: API `a_reader_reads_one_topic_or_partition`, real `a_reader_reads_one_partition`.
 - Seeks.
   - To a message: Java `testReaderIsAbleToSeekWithMessageIdOnMiddleOfTopic` and `testHasMessageAvailableAfterSeek`, Go
     `TestReaderSeek` and `TestReaderWithSeekByID`: engine `a_classic_reader_seeks_to_a_message`, API and real
@@ -1098,6 +1099,29 @@ Where the classic reader differs from Java:
 - A reader that subscribes again on another cluster takes the messages that the broker there gives it, though their ids
   are lower. Java's drops those up to the last one it acknowledged, unless a redirect of the broker's led it there.
 
+## Step 4, part 5b: the reader's other checks against 4.0.14 and 5.0.1
+
+Done. The checks are in `reader.rs` of [c-integration]. They show what only a real broker does under a reader: it drops
+the messages that no durable subscription holds, compacts a topic, and loads it again. All are covered, but for what a
+row says. A topic is unloaded, then trimmed through the admin API, where Java's tests trim it from within the broker.
+
+- Its topic's messages are gone.
+  - Java `GetLastMessageIdCompactedTest.testGetLastMessageIdWhenNoNonEmptyLedgerExists`;
+    `AdminApiGetLastMessageIdTest.testGetLastMessageIdWhenTopicWithoutData` (partly covered: what the reader says, not
+    the admin API); and `NonDurableSubscriptionTest`'s `testReaderInitAtDeletedPosition` and
+    `testTrimLedgerIfNoDurableCursor` (partly covered: without the broker's count of what was consumed):
+    `a_reader_reads_on_once_its_topics_messages_are_gone`.
+  - All but what the broker compacted: Java `GetLastMessageIdCompactedTest.testReaderStuckWithCompaction`:
+    `a_reader_has_no_message_that_only_compaction_kept`.
+- Its topic is loaded again: Java `TopicReaderTest.testMessageAvailableAfterRestart`, in 5a's check:
+  `a_reader_has_the_messages_after_its_start`.
+- It starts at an id that no message has: Java `NonDurableSubscriptionTest.testInitReaderAtSpecifiedPosition`, by what
+  it reads, where Java looks at the broker's cursor: `a_reader_reads_what_javas_does_from_each_start`.
+- Its topic isn't persistent: Java `ReaderTest.removeNonPersistentTopicReaderTest`:
+  `a_non_persistent_topics_readers_leave_nothing`.
+- It reads a Java producer's records: Java `SimpleTypedProducerConsumerTest.testAvroProducerAndAutoSchemaReader`:
+  `a_reader_reads_the_records_of_a_java_producer`.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -1155,6 +1179,11 @@ New tests, in the part named:
     batch: engine `a_classic_reader_is_behind_the_topics_last_message_or_not`;
   - a message that a dropped read gave back, which is one to read: core
     `a_message_that_a_dropped_receive_gave_back_is_one_to_receive`.
+- With a reader on a real broker (step 4's part 5b):
+  - from the id of each message, or of an entry whose batch has several, the same messages as Java's reader gets, under
+    the same ids: `a_reader_reads_what_javas_does_from_each_start`;
+  - one that starts at the latest position of a non-persistent topic, or seeks there:
+    `a_non_persistent_topics_readers_leave_nothing`.
 - On many topics, of which a message or a deadline touches only its own: engine
   `receives_go_on_in_turn_as_topics_come_go_and_empty`, `each_topic_has_its_own_deadlines` and
   `a_topic_that_is_gone_leaves_no_deadline`.
@@ -1207,13 +1236,10 @@ New tests, in the part named:
   `testExceptionBySeekFunction`, and the rows of others by a function. A timeout of the lookups' own, longer than the
   operation timeout: `LookupRetryTest`'s `testTimeoutRetriesOnPartitionMetadata` and `testTimeoutOnLookup`, whose broker
   leaves lookups unanswered, and those of `testManyFailures`.
-- **Step 4's.** Readers: what else a real broker shows, and those on several topics or partitions, with their other
-  settings.
+- **Step 4's.** Readers on several topics or partitions, with their other settings.
 - **The broker's.** Its dispatcher and selector internals, which the simulated broker takes as its reference. Under a
-  reader: the state that it reports of a cursor (`ReaderTest.testReaderCursorStatsCorrect`), where it puts one that
-  starts at an id that no message has (`NonDurableSubscriptionTest.testInitReaderAtSpecifiedPosition`), and how it
-  recovers, trims and compacts a topic (`SimpleProducerConsumerTest.testFencedLedger`,
-  `NonDurableSubscriptionTest.testTrimLedgerIfNoDurableCursor`,
+  reader: the state that it reports of a cursor (`ReaderTest.testReaderCursorStatsCorrect`), and how it recovers and
+  compacts a topic (`SimpleProducerConsumerTest.testFencedLedger`,
   `GetLastMessageIdCompactedTest.testReadMsgsAfterDisableCompaction`).
 - **Settings a stock broker lacks.** Unacked-message limits, `Key_Shared` disabled, entries per ledger
   (`ConsumerRedeliveryTest.testOrderedRedelivery`, `MessageRedeliveryTest.testRedelivery`), consistent hashing for
