@@ -357,6 +357,24 @@ fn an_idle_producer_registers_again_after_its_connection_goes() {
     });
 }
 
+/// A send that the broker refuses, as it can while it unloads the topic, is written again once the producer has
+/// registered again, and the producer goes on.
+#[test]
+fn a_refused_send_is_written_again() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        producer.send("first".into()).await.unwrap();
+        server.with(|w| w.fail_sends.push_back(proto::ServerError::PersistenceError));
+        producer.send("refused once".into()).await.unwrap();
+        producer.send("last".into()).await.unwrap();
+        assert_eq!(stored_values(&server), ["first", "refused once", "last"]);
+        assert_eq!(server.received(Type::PRODUCER), 2, "registered again");
+        client.close().await.unwrap();
+    });
+}
+
 #[test]
 fn a_terminated_topic_ends_the_producer() {
     run(async {
