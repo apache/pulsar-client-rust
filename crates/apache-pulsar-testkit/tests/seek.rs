@@ -286,6 +286,37 @@ fn a_seek_answered_after_the_consumer_subscribed_again() {
     assert_eq!(h.take_values(0), names(2..4));
 }
 
+/// The seeks of a classic reader, as `ReaderTest` and `TopicReaderTest` have them: to a message, to the ends of the
+/// topic and to a publish time. Each is done once the reader knows its place, whether the broker answers before the
+/// reader subscribes again or after. The reader goes on from there, though the topic is unloaded before its first
+/// message.
+#[test]
+fn a_reader_keeps_the_place_that_it_seeks_to() {
+    let latest = SeekTo::Message(EntryId::LATEST);
+    for held in [false, true] {
+        let mut world = world();
+        let ids = publish_all(&mut world, 10);
+        let options = ConsumerOptions { reader_start: Some(EntryId::EARLIEST), ..options() };
+        let mut h = ConsumerHarness::new(world, TOPIC, 0, options);
+        assert_eq!(h.take_values(0), names(0..10));
+        let seeks = [(SeekTo::Message(ids[5]), 6), (EARLIEST, 0), (SeekTo::PublishTime(5000), 4), (latest, 10)];
+        for (count, (to, first)) in (10..).zip(seeks) {
+            h.world.hold_seeks = held;
+            h.seek(0, to).unwrap();
+            h.advance(RECONNECT);
+            assert_eq!(h.members[0].sought.len(), usize::from(!held));
+            h.world.release_seeks();
+            h.pump();
+            assert_eq!(h.members[0].sought.pop(), Some(Ok(())), "{to:?}");
+            h.world.unload(TOPIC, 0);
+            h.pump();
+            publish(&mut h.world, 1000 * (count + 1), &format!("my-message-{count}"));
+            h.advance(RECONNECT);
+            assert_eq!(h.take_values(0), names(if to == latest { count } else { first }..count + 1), "{to:?}");
+        }
+    }
+}
+
 /// A connection lost before the answer fails the seek, which the broker may have done or not. The consumer can seek
 /// again, at once: that waits until it subscribed.
 #[test]

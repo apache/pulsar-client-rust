@@ -59,7 +59,8 @@
 //! message id, or the first one after it if there is none, or to the first entry published at a time or after it. A
 //! broker that keeps track of the messages acknowledged in a batch then takes those before the message for acknowledged.
 //! It closes the consumers it delivers to with `CommandCloseConsumer` before it answers: all of them, but on a Failover
-//! subscription only the active one. No other takes its place until a consumer comes or goes.
+//! subscription only the active one. No other takes its place until a consumer comes or goes. On a non-persistent topic
+//! it only answers.
 //!
 //! An **unsubscribe** of a subscription's last consumer deletes the subscription, and the consumer with it. While there
 //! are others it fails, with `MetadataError`, as do both commands for a consumer the broker doesn't have.
@@ -94,6 +95,9 @@ impl World {
             Err(error) => return Some(error),
         };
         let subscription = self.topics[topic].segments[&segment].subscriptions.get(&subscribe.subscription)?;
+        if subscription.reader != (subscribe.durable == Some(false)) {
+            return Some(ServerError::NotAllowedError);
+        }
         if subscription.consumers.is_empty() {
             return None;
         }
@@ -156,6 +160,8 @@ impl World {
     /// Failover subscription's active consumer then.
     fn reset(&mut self, topic: &str, segment: u64, name: &str, start: usize) {
         let sub = self.subscription(topic, segment, name);
+        // A reader's stays too, for it to come back.
+        let reader = std::mem::take(&mut sub.reader);
         let active = sub.active.take();
         let served = |c: &&Consumer| sub.kind != Kind::Failover || active == Some((c.conn, c.id));
         let closed: Vec<(ConnId, u64)> = sub.consumers.iter().filter(served).map(|c| (c.conn, c.id)).collect();
@@ -167,6 +173,7 @@ impl World {
         let entries = &self.topics[topic].segments[&segment].entries[start..];
         let unacked = entries.iter().map(|e| (e.entry_id, batch_indexes(e))).collect();
         let sub = self.subscription(topic, segment, name);
+        sub.reader = reader;
         sub.unacked = unacked;
         sub.start_again();
     }
@@ -179,6 +186,9 @@ impl World {
         };
         if let Some(error) = self.fail_seeks.pop_front() {
             return self.push(conn, reply::error(seek.request_id, error, "the seek failed"));
+        }
+        if !is_persistent(&topic) {
+            return self.push(conn, reply::success(seek.request_id));
         }
         let seg = &self.topics[&topic].segments[&segment];
         let (ledger, entries) = (seg.ledger_id, &seg.entries);
@@ -256,7 +266,7 @@ impl Subscription {
     }
 
     /// Delivers everything not acked again, in order, as the broker does once it rewinds the cursor.
-    fn start_again(&mut self) {
+    pub(super) fn start_again(&mut self) {
         self.read = 0;
         self.redeliver.clear();
         for consumer in &mut self.consumers {

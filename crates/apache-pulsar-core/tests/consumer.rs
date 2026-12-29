@@ -19,8 +19,9 @@
 //!
 //! The classic consumer's decisions are tested deterministically in the protocol crate, and the task's runs of the V5
 //! consumers in `apache-pulsar`'s tests; these tests check what the task does for the classic consumer: its receives,
-//! as Java's v4 consumer answers them, its seeks and unsubscribes, the news of Failover's active consumer, the links'
-//! subscribe, as Go's tests check its own, the lists of the topics that match a pattern, and the watch on them.
+//! as Java's v4 consumer answers them, its seeks and unsubscribes, whether it has a message to read, the news of
+//! Failover's active consumer, the links' subscribe, as Go's tests check its own, the lists of the topics that match a
+//! pattern, and the watch on them.
 
 use std::cell::RefCell;
 use std::pin::Pin;
@@ -505,6 +506,30 @@ fn a_call_for_the_last_message_ids_gets_the_machines_answer() {
         }
         assert_eq!(last_ids().await, Err(LastMessageIdsError::Closed));
         consumer.close().await.unwrap();
+    });
+}
+
+/// Whether there is a message for the next receive: one that a receive dropped once answered gave back counts, as one
+/// that the consumer has in. A closed consumer can't tell.
+#[test]
+fn a_message_that_a_dropped_receive_gave_back_is_one_to_receive() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = client(&server, Duration::from_secs(5));
+        let consumer = subscribe(&client, options(SubType::Exclusive), None).await.unwrap();
+        let has_message = || consumer.has_message(ClassicConsumer::has_message);
+        assert!(!has_message().await.unwrap());
+        let mut answered = Box::pin(consumer.receive(1, None));
+        begin(&mut answered).await;
+        publish(&server, "a", 1);
+        wait_until("the receive has the message", || server.received(Type::FLOW) == 2).await;
+        assert!(!has_message().await.unwrap());
+        drop(answered);
+        assert!(has_message().await.unwrap());
+        assert_eq!(receive(&consumer, 1).await, ["a"]);
+        assert!(!has_message().await.unwrap());
+        consumer.close().await.unwrap();
+        assert_eq!(has_message().await.unwrap_err().kind(), ErrorKind::AlreadyClosed);
     });
 }
 

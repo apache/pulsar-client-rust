@@ -24,10 +24,10 @@
 //! It feeds back the outcome, the commands the brokers push for each segment's consumer, the broker's answers, the
 //! updates and the passing of time. It hands the application its messages as receives ask for them, in the order they
 //! asked, and does on the consumer what the application asks: its acks, its checkpoints, its seeks, its unsubscribes,
-//! its close. It tells the application how each seek and unsubscribe went, and the last message ids it asked for, and
-//! passes the news of Failover's active consumer to its [`Listener`]. It looks up the partition counts that a classic
-//! consumer asks for, of its partitioned topics, or the topics that match its pattern, which it has a broker watch.
-//! Everything is polled from one future.
+//! its close. It tells the application how each seek and unsubscribe went, the last message ids it asked for, and
+//! whether there is a message to read, and passes the news of Failover's active consumer to its [`Listener`]. It looks
+//! up the partition counts that a classic consumer asks for, of its partitioned topics, or the topics that match its
+//! pattern, which it has a broker watch. Everything is polled from one future.
 //!
 //! A consumer that registers with the topic's controller, a Checkpoint consumer in a group, does it through the
 //! [`Controller`] that `apache-pulsar` gives its task, as it finds the controller with the topic's layout.
@@ -78,6 +78,9 @@ pub(crate) enum Request<M> {
     /// A call for the last message ids to start on the consumer, which numbers it: answered once
     /// [`Action::LastMessageIds`] comes with that number, or at once if refused.
     LastMessageIds { call: Start<M, LastMessageIdsError, u64>, reply: oneshot::Sender<LastMessageIds> },
+    /// Whether there is a message for the next receive: one that another gave back, or one of the consumer's, as `has`
+    /// tells.
+    HasMessage { has: fn(&M) -> bool, reply: oneshot::Sender<bool> },
     /// `None` when the last handle dropped, or the client is closing: close in the background.
     Close { reply: Option<oneshot::Sender<Result<()>>> },
 }
@@ -277,6 +280,9 @@ impl<M: Machine> Task<M> {
                         let _ = reply.send(Err(error));
                     }
                 },
+                Request::HasMessage { has, reply } => {
+                    let _ = reply.send(!self.returned.is_empty() || has(&self.consumer));
+                }
                 Request::Close { reply } => {
                     self.close_replies.extend(reply);
                     self.consumer.close();
@@ -503,7 +509,7 @@ impl<M: Machine> Task<M> {
         let mut undo: Vec<(i64, u64, EntryId)> = Vec::new();
         for (message, _) in messages {
             let segment = message.id.segment_id;
-            if let Some(before) = self.consumer.deliver(message)
+            if let Some(before) = self.consumer.deliver(message, Instant::now)
                 && !undo.iter().any(|(s, _, _)| *s == segment)
             {
                 undo.push((segment, message.attachment, before));

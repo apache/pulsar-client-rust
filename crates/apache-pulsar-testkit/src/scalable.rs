@@ -34,8 +34,14 @@
 //! acked everything of a terminated segment, with `CommandReachedEndOfTopic`.
 //!
 //! A reader's subscription isn't durable: it starts where the broker places such a cursor (the start id's entry,
-//! which goes out again), goes with its consumer, and is told the segment ended only if it starts at the end, since
-//! readers don't acknowledge. `CommandGetLastMessageId` is answered with the segment's last message id.
+//! which goes out again) and goes with its consumer, but for the place that a seek moved it to, which stays for the
+//! reader to come back to until the segment is unloaded. No consumer of the other kind can share its name. A Checkpoint
+//! consumer's is told the segment ended only if it starts at the end, since that doesn't acknowledge.
+//! `CommandGetLastMessageId` is answered with the segment's last message id, and with the subscription's mark-delete
+//! position: the entry before the first one not acknowledged whole.
+//!
+//! A non-persistent topic keeps no message: a consumer gets each entry once, with the id `0:0`, if it has permits as it
+//! comes. There a seek does nothing, and there is no last message id.
 //!
 //! Schemas are a topic's, as on the broker: one history for all its segments. A producer's schema takes the version
 //! of an equal one, or becomes the next version unless its type differs from the latest's; a consumer's schema must
@@ -446,7 +452,7 @@ impl World {
     /// Creates a synthetic layout over a `persistent://` or `non-persistent://` topic: one legacy segment per
     /// partition, or one for a non-partitioned topic (`partitions == 0`). As a broker keeps no ledger for a
     /// non-persistent topic, it acknowledges the topic's messages as `0:0`; the world stores them all the same, for
-    /// tests to read.
+    /// tests to read, but delivers them as the broker does.
     pub fn create_legacy_topic(&mut self, topic: &str, partitions: u32) {
         assert!(topic.starts_with("persistent://") || topic.starts_with("non-persistent://"), "bad topic {topic}");
         let topic_state =
@@ -637,6 +643,8 @@ impl World {
             self.remove_consumer(conn, consumer_id, &place);
             self.push(conn, consumer_closed(consumer_id));
         }
+        let seg = self.topic_mut(topic).segments.get_mut(&segment).expect("no such segment");
+        seg.subscriptions.retain(|_, sub| !sub.reader);
     }
 
     /// Drops a sealed segment from the layout, in a new epoch, as the controller's garbage collection does once the
@@ -1128,19 +1136,20 @@ impl World {
 
     /// Answers `CommandGetLastMessageId` with the id of the segment's last message, as the broker does: the last
     /// entry, with the index of its last message for a batch; `-1:-1` for an empty segment. On a partition, the id
-    /// carries its index.
+    /// carries its index. The answer has the subscription's mark-delete position too.
     fn last_message_id(&mut self, conn: ConnId, command: &BaseCommand) {
         let get = &command.getLastMessageId;
         let place = self.conns.get(&conn).and_then(|c| c.consumers.get(&get.consumer_id)).cloned();
-        let refusal = match place {
+        let refusal = match &place {
             None => Some(ServerError::ConsumerNotFound),
+            Some((topic, ..)) if !is_persistent(topic) => Some(ServerError::UnknownError),
             Some(_) => self.fail_last_message_ids.pop_front(),
         };
         if let Some(error) = refusal {
             let error = reply::error(get.request_id, error, &format!("no last message id: {error:?}"));
             return self.push(conn, error);
         }
-        let (topic, segment, _) = place.expect("a consumer, for a request not refused");
+        let (topic, segment, name) = place.expect("a consumer, for a request not refused");
         let segment = &self.topic(&topic).segments[&segment];
         let (ledger, entry, batch_index) = segment.entries.last().map_or((u64::MAX, u64::MAX, -1), |stored| {
             let batch_index = stored.metadata.num_messages_in_batch.map_or(-1, |count| count - 1);
@@ -1153,9 +1162,14 @@ impl World {
             batch_index: Some(batch_index),
             ..Default::default()
         };
+        let unacked = segment.subscriptions[&name].unacked.keys().next().copied();
+        let next = unacked.unwrap_or(segment.entries.len() as u64);
+        let mark_delete =
+            MessageIdData { ledgerId: segment.ledger_id, entryId: next.wrapping_sub(1), ..Default::default() };
         let response = CommandGetLastMessageIdResponse {
             last_message_id: last.into(),
             request_id: get.request_id,
+            consumer_mark_delete_position: mark_delete.into(),
             ..Default::default()
         };
         self.push(
@@ -1382,7 +1396,7 @@ impl World {
             seg.last_sequence.insert(name, highest as i64);
             let stored = self.store(&topic, segment, send.sequence_id, metadata, section.payload.clone());
             // A non-persistent topic has no ledger: the broker acknowledges its messages as 0:0.
-            if topic.starts_with("non-persistent://") { (0, 0) } else { stored }
+            if is_persistent(&topic) { stored } else { (0, 0) }
         };
         let receipt = CommandSendReceipt {
             producer_id: send.producer_id,
@@ -1470,10 +1484,10 @@ impl World {
         };
         // A reader starts at its start id, as the broker places a cursor that isn't durable: the earliest id at the
         // first entry; the id of a message at its entry, which goes out again, the reader leaving out what it read;
-        // the latest id at the initial position.
+        // that of the next entry to come at the end; the latest id at the initial position.
         let start = match subscribe.start_message_id.as_option() {
             Some(id) if id.ledgerId == u64::MAX => 0,
-            Some(id) if id.ledgerId == seg.ledger_id && id.entryId < seg.entries.len() as u64 => id.entryId as usize,
+            Some(id) if id.ledgerId == seg.ledger_id && id.entryId <= seg.entries.len() as u64 => id.entryId as usize,
             _ => initial,
         };
         let entries = &seg.entries[start..];
@@ -1618,12 +1632,22 @@ impl World {
         let seg = topics.get_mut(topic).unwrap().segments.get_mut(&segment).unwrap();
         // The broker stamps each message with its partition's index, or -1.
         let partition = subscriptions::partition_index(&seg.name).map_or(-1, |index| index as i32);
+        let persistent = is_persistent(&seg.name);
         for sub in seg.subscriptions.values_mut() {
             while let Some((at, entry)) = sub.next(&seg.entries) {
                 let stored = &seg.entries[entry as usize];
-                let message = sub.deliver(at, stored, partition);
+                let mut message = sub.deliver(at, stored, partition);
+                if !persistent {
+                    let id =
+                        MessageIdData { ledgerId: 0, entryId: 0, partition: Some(partition), ..Default::default() };
+                    message.message.get_or_insert_default().message_id = id.into();
+                }
                 let out = &mut conns.get_mut(&sub.consumers[at].conn).expect("a consumer's connection").out;
                 encode_payload_command(&message, &stored.metadata, &stored.payload, out).unwrap();
+            }
+            if !persistent {
+                sub.unacked.clear();
+                sub.start_again();
             }
             let ended = seg.terminated && sub.unacked.is_empty();
             for consumer in sub.consumers.iter_mut().filter(|c| ended && !c.ended) {
@@ -1720,6 +1744,11 @@ impl Segment {
             subscriptions: BTreeMap::new(),
         }
     }
+}
+
+/// Whether a topic keeps its messages.
+fn is_persistent(topic: &str) -> bool {
+    !topic.starts_with("non-persistent://")
 }
 
 /// Whether two schemas are the same version, as the broker compares them: by type and definition.

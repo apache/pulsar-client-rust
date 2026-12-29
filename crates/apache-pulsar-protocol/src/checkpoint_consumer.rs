@@ -768,8 +768,11 @@ impl CheckpointConsumer {
                     return self.gave_up(segment);
                 }
             }
-            // Only the classic consumer seeks and unsubscribes.
-            consumer::Action::Seek { .. } | consumer::Action::Sought(_) | consumer::Action::Unsubscribe { .. } => {}
+            // Only the classic consumer and its readers ask for these.
+            consumer::Action::Seek { .. }
+            | consumer::Action::Sought(_)
+            | consumer::Action::Locate { .. }
+            | consumer::Action::Unsubscribe { .. } => {}
         }
         false
     }
@@ -938,7 +941,7 @@ impl Machine for CheckpointConsumer {
         self.next_message()
     }
 
-    fn deliver(&mut self, message: &ReceivedMessage) -> Option<EntryId> {
+    fn deliver(&mut self, message: &ReceivedMessage, _now: impl FnOnce() -> Instant) -> Option<EntryId> {
         self.deliver(message)
     }
 

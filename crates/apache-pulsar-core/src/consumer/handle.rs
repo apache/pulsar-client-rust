@@ -17,7 +17,7 @@
 
 //! A consumer's handle on its task, which the consumers of `apache-pulsar` wrap (docs/9-classic-api.md §7): it starts
 //! the task on its loop, and passes it the application's receives, what the application does on the consumer, its
-//! seeks and unsubscribes, its calls for the last message ids, and its close.
+//! seeks and unsubscribes, its calls for the last message ids, whether there is a message to read, and its close.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -147,6 +147,14 @@ impl<M> Handle<M> {
         let request = Request::LastMessageIds { call: Box::new(call), reply };
         self.requests.unbounded_send(request).map_err(|_| LastMessageIdsError::Closed)?;
         ids.await.unwrap_or(Err(LastMessageIdsError::Closed))
+    }
+
+    /// Whether there is a message for the next receive: one that another receive gave back, or one of the consumer's,
+    /// as `has` tells. Fails only with [`ErrorKind::AlreadyClosed`], once the consumer is closing or closed.
+    pub async fn has_message(&self, has: fn(&M) -> bool) -> Result<bool> {
+        let (reply, answer) = oneshot::channel();
+        self.requests.unbounded_send(Request::HasMessage { has, reply }).map_err(consumer_closed)?;
+        answer.await.map_err(consumer_closed)
     }
 
     /// Closes the consumer, and waits for its close. The receives waiting fail with [`ErrorKind::AlreadyClosed`].

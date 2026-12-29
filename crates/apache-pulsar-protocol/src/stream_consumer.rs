@@ -514,8 +514,11 @@ impl StreamConsumer {
             consumer::Action::CloseConsumer { generation } => {
                 self.actions.push_back(Action::CloseConsumer { segment, generation });
             }
-            // Only the classic consumer seeks and unsubscribes.
-            consumer::Action::Seek { .. } | consumer::Action::Sought(_) | consumer::Action::Unsubscribe { .. } => {}
+            // Only the classic consumer and its readers ask for these.
+            consumer::Action::Seek { .. }
+            | consumer::Action::Sought(_)
+            | consumer::Action::Locate { .. }
+            | consumer::Action::Unsubscribe { .. } => {}
         }
     }
 

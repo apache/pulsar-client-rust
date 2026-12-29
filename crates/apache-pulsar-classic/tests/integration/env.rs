@@ -118,6 +118,12 @@ impl Env {
         serde_json::from_str(&self.exec(&["curl", "-sSf", &url])).unwrap_or_else(|e| panic!("{url}: {e}"))
     }
 
+    /// Unloads a topic, as `pulsar-admin topics unload` does: the broker closes it, and the clients come back to it.
+    pub fn unload(&self, topic: &str) {
+        let url = format!("http://localhost:8080/admin/v2/{}/unload", topic.replacen("://", "/", 1));
+        self.exec(&["curl", "-sSf", "-X", "PUT", &url]);
+    }
+
     /// Compacts `topic`, and returns once the broker has: `pulsar-admin topics compact`, then `compaction-status`,
     /// which waits while the compaction runs, and fails if it did.
     pub fn compact(&self, topic: &str) {

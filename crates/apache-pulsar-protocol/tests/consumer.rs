@@ -16,8 +16,8 @@
 // under the License.
 
 //! The segment consumer's state machine, driven by hand: permits, grouped acks, whole batches, duplicates, negative
-//! acks, the ack timeout, redeliveries, reconnects, failures, close, unsubscribes and seeks. The scenarios against a
-//! simulated broker are in the testkit.
+//! acks, the ack timeout, redeliveries, reconnects, failures, close, unsubscribes, seeks, and readers. The scenarios
+//! against a simulated broker are in the testkit.
 
 use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
@@ -2150,4 +2150,399 @@ fn a_reader_at_the_latest_position_waits_for_where_that_is() {
     // Once known, it stays.
     reader.resolve(1, id(9, -1, 0));
     assert_eq!((reader.position(), reader.poll_action()), (Some(id(5, -1, 0)), None));
+}
+
+// A classic reader.
+
+/// The settings of a classic reader that starts after `start`, or at it.
+fn reading_from(start: EntryId, start_inclusive: bool) -> ConsumerOptions {
+    ConsumerOptions { sub_type: SubType::Exclusive, reader_start: Some(start), start_inclusive, ..options() }
+}
+
+/// Where its next subscription starts, which isn't durable.
+fn next_start(t: &Test) -> EntryId {
+    let subscribe = t.consumer.subscribe_command(7).subscribe;
+    assert_eq!(subscribe.durable, Some(false));
+    EntryId::from_proto(&subscribe.start_message_id)
+}
+
+/// The permits that a subscription starts with.
+fn granted() -> Action {
+    Action::Send(Box::new(permits(7, 4)))
+}
+
+fn unavailable() -> RegisterError {
+    RegisterError::Unavailable("the connection went".into())
+}
+
+/// Java `TopicReaderTest`'s `testReaderStartMessageIdAtExpectedPos` and `testReaderStartInMiddleOfBatch`, and Go
+/// `TestReaderOnSpecificMessageWithBatching`: a classic reader reads from the message after its start on, or from the
+/// start itself, wherever that is in its batch. The broker starts again at the start's entry, so the reader leaves out
+/// what that entry has before its first message, which counts as taken. It leaves out nothing else, not even a message
+/// of a lower id: a topic that moves to another cluster starts its ids again.
+#[test]
+fn a_classic_reader_starts_after_a_message_or_at_it() {
+    let read = |start, start_inclusive| {
+        let mut t = Test::new(reading_from(start, start_inclusive));
+        assert_eq!((next_start(&t), t.actions()), (start, vec![Action::Connect { generation: 1 }]));
+        t.consumer.on_subscribed(1, 7);
+        assert_eq!(t.actions(), [Action::Subscribed(Ok(())), granted()]);
+        for entry in [single(1), batch(2, 3, Vec::new()), single(3)] {
+            t.deliver(1, entry);
+        }
+        let read = t.take_all();
+        // Five messages came in, each taken or left out. A grant is for two at least, so the last one can still wait.
+        assert!((4..=5).contains(&flows(&t.actions()).iter().sum::<u32>()));
+        read
+    };
+    let all = [(1, -1), (2, 0), (2, 1), (2, 2), (3, -1)];
+    let without = |left_out: Range<usize>| [&all[..left_out.start], &all[left_out.end..]].concat();
+    for (start, exclusive, inclusive) in [
+        (EntryId::EARLIEST, 0..0, 0..0),
+        (id(1, -1, 0), 0..1, 0..0),
+        (id(2, 0, 3), 1..2, 0..0),
+        (id(2, 1, 3), 1..3, 1..2),
+        (id(2, 2, 3), 1..4, 1..3),
+        // The id of a whole entry that is a batch leaves out none of it.
+        (id(2, -1, 0), 0..0, 0..0),
+    ] {
+        assert_eq!((read(start, false), read(start, true)), (without(exclusive), without(inclusive)), "{start:?}");
+    }
+}
+
+/// Java `NonDurableSubscriptionTest.testNonDurableSubscription`: a classic reader that loses its connection goes on
+/// after the last message it gave, also when it starts at a message rather than after it. Those that it had in come
+/// again. One that gave none yet starts where it did.
+#[test]
+fn a_classic_reader_goes_on_after_the_last_message_it_gave() {
+    for start_inclusive in [false, true] {
+        let mut t = Test::subscribed(reading_from(id(1, -1, 0), start_inclusive));
+        t.deliver(1, single(1));
+        t.reconnect();
+        assert_eq!(next_start(&t), id(1, -1, 0));
+        t.deliver(2, single(1));
+        assert_eq!(t.take_all(), if start_inclusive { vec![(1, -1)] } else { vec![] });
+        t.deliver(2, batch(2, 3, Vec::new()));
+        t.deliver(2, single(3));
+        t.take(2);
+        t.reconnect();
+        assert_eq!(next_start(&t), id(2, 1, 3));
+        t.deliver(3, batch(2, 3, Vec::new()));
+        t.deliver(3, single(3));
+        assert_eq!(t.take_all(), [(2, 2), (3, -1)]);
+    }
+}
+
+/// Java `ClusterMigrationTest.testMigrationWithReader`, as master has it, without the migration: a classic reader that
+/// subscribes again on another cluster takes the messages that the broker there gives it, though their ids are lower
+/// than the last one it read. What it acknowledged hides none of them: neither an ack that still waits as the
+/// connection goes, nor that of a message which reaches the application only once the reader has subscribed again.
+#[test]
+fn a_classic_readers_acks_hide_no_message() {
+    for acknowledged_before in [true, false] {
+        let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
+        t.deliver(1, single(5));
+        t.take(1);
+        if acknowledged_before {
+            t.consumer.acknowledge_cumulative(&id(5, -1, 0), t.now);
+        }
+        t.reconnect();
+        // The ack that waited goes out all the same.
+        assert_eq!(acks(&t.actions()).len(), usize::from(acknowledged_before));
+        if !acknowledged_before {
+            t.consumer.acknowledge_cumulative(&id(5, -1, 0), t.now);
+        }
+        t.deliver(2, single(1));
+        assert_eq!(t.take_all(), [(1, -1)], "acknowledged before: {acknowledged_before}");
+        t.consumer.acknowledge_cumulative(&id(1, -1, 0), t.now);
+        t.advance(Duration::from_millis(100));
+        assert_eq!(acks(&t.actions()), [(vec![(10, 1, vec![])], None)]);
+    }
+}
+
+/// Only the broker knows where the latest position is. A classic reader that starts there asks it, and has neither
+/// subscribed nor permits until it knows. It then keeps that place: if it has to subscribe again before its first
+/// message, it starts from there, where Java's v4 reader starts at the latest position again, without what came
+/// meanwhile.
+#[test]
+fn a_classic_reader_at_the_latest_position_keeps_the_place_it_was_told() {
+    let mut t = Test::new(reading_from(EntryId::LATEST, false));
+    t.actions();
+    t.consumer.on_subscribed(1, 7);
+    assert_eq!((next_start(&t), t.actions()), (EntryId::LATEST, vec![Action::Locate { generation: 1 }]));
+    assert_eq!(t.consumer.subscription(), Some(1));
+    // An answer on another subscription is no news, and neither is a second one.
+    t.consumer.on_located(2, Ok(id(9, -1, 0)));
+    assert!(t.actions().is_empty());
+    t.consumer.on_located(1, Ok(id(4, -1, 0)));
+    assert_eq!(t.actions(), [Action::Subscribed(Ok(())), granted()]);
+    t.consumer.on_located(1, Ok(id(9, -1, 0)));
+    t.reconnect();
+    assert_eq!((next_start(&t), t.actions()), (id(5, -1, 0), vec![Action::Connect { generation: 2 }, granted()]));
+    t.deliver(2, single(5));
+    assert_eq!(t.take_all(), [(5, -1)]);
+
+    // Its connection goes before the answer: it asks again. If the broker doesn't tell, the reader starts all the same,
+    // and asks the next time it subscribes.
+    let mut t = Test::subscribed(reading_from(EntryId::LATEST, false));
+    t.reconnect();
+    assert_eq!(t.actions(), [Action::Connect { generation: 2 }, Action::Locate { generation: 2 }]);
+    t.consumer.on_located(2, Err(unavailable()));
+    assert_eq!(t.actions(), [Action::Subscribed(Ok(())), granted()]);
+    t.reconnect();
+    assert_eq!(t.actions(), [Action::Connect { generation: 3 }, Action::Locate { generation: 3 }]);
+    // Also once a seek that went out before has failed.
+    t.consumer.on_located(3, Err(unavailable()));
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    t.reconnect();
+    t.actions();
+    t.consumer.on_sought(3, Err(unavailable()));
+    let failed = Action::Sought(Err(SeekError::Failed(unavailable())));
+    assert_eq!((next_start(&t), t.actions()), (EntryId::LATEST, vec![Action::Locate { generation: 4 }, failed]));
+}
+
+/// What Java `TopicReaderTest.testHasMessageAvailable` and `testHasMessageAvailableOnEmptyTopic` ask of a reader that
+/// read nothing: whether the topic's last message comes after its start, or is its start for an inclusive one. Once it
+/// gave a message, whether it comes after that one.
+#[test]
+fn a_classic_reader_is_behind_the_topics_last_message_or_not() {
+    // As the broker names the last message of a batch, without the batch's size.
+    let (in_batch, alone) = (id(5, 2, 0), id(6, -1, 0));
+    let behind =
+        |start, start_inclusive, last| Test::subscribed(reading_from(start, start_inclusive)).consumer.is_behind(&last);
+    for (start, last, exclusive, inclusive) in [
+        (EntryId::EARLIEST, in_batch, true, true),
+        // The topic has no message.
+        (EntryId::EARLIEST, EntryId::EARLIEST, false, false),
+        (id(5, 1, 3), in_batch, true, true),
+        (id(5, 2, 3), in_batch, false, true),
+        (id(5, 2, 3), alone, true, true),
+        (alone, alone, false, true),
+        // The only message of a batch. Java's reader has none to read there, even if it is inclusive.
+        (id(6, 0, 1), id(6, 0, 0), false, true),
+        (alone, in_batch, false, false),
+        // Until the broker tells where that is.
+        (EntryId::LATEST, alone, false, false),
+    ] {
+        assert_eq!(
+            (behind(start, false, last), behind(start, true, last)),
+            (exclusive, inclusive),
+            "{start:?} {last:?}"
+        );
+    }
+    let mut t = Test::subscribed(reading_from(id(5, 1, 3), true));
+    t.deliver(1, batch(5, 3, Vec::new()));
+    t.take(1);
+    assert!(t.consumer.is_behind(&in_batch));
+    t.take(1);
+    assert!(!t.consumer.is_behind(&in_batch));
+}
+
+/// Java `ReaderTest.testReadMessageWithoutBatchingWithMessageInclusive`: a classic reader that starts at the latest
+/// position, not after it, starts with the topic's last message, until it gives one or seeks elsewhere. So does one
+/// that seeks there.
+#[test]
+fn an_inclusive_classic_reader_at_the_latest_position_starts_with_the_last_message() {
+    let starts_with_the_last = |t: &Test| t.consumer.starts_with_the_last_message();
+    assert!(!starts_with_the_last(&Test::subscribed(reading_from(EntryId::LATEST, false))));
+    assert!(!starts_with_the_last(&Test::subscribed(reading_from(EntryId::EARLIEST, true))));
+    let mut t = Test::subscribed(reading_from(EntryId::LATEST, true));
+    t.consumer.on_located(1, Ok(id(4, -1, 0)));
+    assert!(starts_with_the_last(&t));
+    t.deliver(1, single(5));
+    t.take(1);
+    assert!(!starts_with_the_last(&t));
+    for (to, expected) in [(SeekTo::Message(EntryId::LATEST), true), (SeekTo::PublishTime(1), false)] {
+        t.consumer.seek(to, t.now).unwrap();
+        t.consumer.on_sought(1, Ok(()));
+        assert_eq!(starts_with_the_last(&t), expected, "{to:?}");
+    }
+}
+
+/// A classic reader that seeks to a message goes on after it, or from it on, as one that starts there. The broker
+/// closes its consumer before it answers, and can have moved its subscription already: a subscription made meanwhile
+/// starts at the message sought. If the seek fails, the reader's place is what it was.
+#[test]
+fn a_classic_reader_seeks_to_a_message() {
+    for start_inclusive in [false, true] {
+        let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, start_inclusive));
+        t.deliver(1, single(4));
+        t.take(1);
+        let to = SeekTo::Message(id(2, 1, 3));
+        t.consumer.seek(to, t.now).unwrap();
+        assert_eq!(next_start(&t), id(2, 1, 3));
+        t.consumer.on_disconnected(1, t.now);
+        t.actions();
+        t.consumer.on_sought(1, Err(unavailable()));
+        assert_eq!(next_start(&t), id(4, -1, 0));
+        assert_eq!(t.actions(), [Action::Sought(Err(SeekError::Failed(unavailable())))]);
+
+        t.advance(Duration::from_millis(200));
+        t.consumer.on_subscribed(2, 7);
+        t.consumer.seek(to, t.now).unwrap();
+        t.consumer.on_disconnected(2, t.now);
+        t.actions();
+        t.consumer.on_sought(2, Ok(()));
+        assert_eq!((next_start(&t), t.actions()), (id(2, 1, 3), vec![Action::Sought(Ok(()))]));
+        t.advance(Duration::from_millis(200));
+        t.consumer.on_subscribed(3, 7);
+        assert_eq!(t.actions(), [Action::Connect { generation: 3 }, granted()]);
+        t.deliver(3, batch(2, 3, Vec::new()));
+        assert_eq!(t.take_all(), if start_inclusive { vec![(2, 1), (2, 2)] } else { vec![(2, 2)] });
+    }
+}
+
+/// Only the broker knows where a publish time leads, or the latest position. A classic reader that seeks there is done
+/// once it subscribed again and was told, whether it subscribes before the broker answers the seek or after. It then
+/// keeps that place, as one that starts at the latest position does.
+#[test]
+fn a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told() {
+    for (to, meanwhile) in
+        [(SeekTo::PublishTime(1234), EntryId::EARLIEST), (SeekTo::Message(EntryId::LATEST), EntryId::LATEST)]
+    {
+        for answered_first in [true, false] {
+            let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
+            t.deliver(1, single(1));
+            t.take(1);
+            t.consumer.seek(to, t.now).unwrap();
+            t.consumer.on_disconnected(1, t.now);
+            t.actions();
+            if answered_first {
+                t.consumer.on_sought(1, Ok(()));
+            }
+            t.advance(Duration::from_millis(200));
+            assert_eq!((next_start(&t), t.actions()), (meanwhile, vec![Action::Connect { generation: 2 }]));
+            t.consumer.on_subscribed(2, 7);
+            if !answered_first {
+                assert!(t.actions().is_empty());
+                t.consumer.on_sought(1, Ok(()));
+            }
+            assert_eq!((next_start(&t), t.actions()), (meanwhile, vec![Action::Locate { generation: 2 }]));
+            assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::InProgress));
+            t.consumer.on_located(2, Ok(id(6, -1, 0)));
+            assert_eq!(t.actions(), [granted(), Action::Sought(Ok(()))]);
+            t.reconnect();
+            assert_eq!(next_start(&t), id(7, -1, 0));
+        }
+    }
+}
+
+/// If a classic reader has to subscribe again before it was told where its seek led, the broker may have lost the
+/// place, with the topic: the reader seeks again. If the broker doesn't tell, or not within the operation timeout, the
+/// seek fails, and the reader goes on from wherever it is. A seek that the broker didn't answer fails at once, and the
+/// reader's place is what it was.
+#[test]
+fn a_classic_reader_seeks_again_until_it_knows_its_place() {
+    let to = SeekTo::PublishTime(1234);
+    let moved = || {
+        let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
+        t.deliver(1, single(1));
+        t.take(1);
+        t.consumer.seek(to, t.now).unwrap();
+        t.consumer.on_disconnected(1, t.now);
+        t.consumer.on_sought(1, Ok(()));
+        t.advance(Duration::from_millis(200));
+        t.consumer.on_subscribed(2, 7);
+        assert_eq!(t.actions().last(), Some(&Action::Locate { generation: 2 }));
+        t
+    };
+    let mut t = moved();
+    t.reconnect();
+    let actions = t.actions();
+    assert_eq!((next_start(&t), flows(&actions)), (EntryId::EARLIEST, vec![4]));
+    let Some(Action::Seek { generation: 3, command }) = actions.last() else { panic!("no seek: {actions:?}") };
+    assert_eq!(command.seek.message_publish_time, Some(1234));
+    t.consumer.on_disconnected(3, t.now);
+    t.consumer.on_sought(3, Ok(()));
+    t.advance(Duration::from_millis(200));
+    t.consumer.on_subscribed(4, 7);
+    t.consumer.on_located(4, Ok(id(6, -1, 0)));
+    assert_eq!((next_start(&t), t.actions().last()), (id(7, -1, 0), Some(&Action::Sought(Ok(())))));
+
+    let mut t = moved();
+    t.consumer.on_located(2, Err(unavailable()));
+    assert_eq!(t.actions(), [granted(), Action::Sought(Err(SeekError::Failed(unavailable())))]);
+    assert_eq!(next_start(&t), EntryId::EARLIEST);
+
+    let mut t = moved();
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_millis(800)));
+    t.advance(Duration::from_millis(800));
+    assert_eq!((next_start(&t), t.actions()), (EntryId::EARLIEST, vec![Action::Sought(Err(SeekError::Timeout))]));
+    // The answer still tells its place.
+    t.consumer.on_located(2, Ok(id(6, -1, 0)));
+    assert_eq!((next_start(&t), t.actions()), (id(7, -1, 0), vec![granted()]));
+
+    t.consumer.seek(to, t.now).unwrap();
+    t.consumer.on_disconnected(2, t.now);
+    t.actions();
+    t.consumer.on_sought(2, Err(unavailable()));
+    assert_eq!(t.actions(), [Action::Sought(Err(SeekError::Failed(unavailable())))]);
+    assert_eq!(next_start(&t), id(7, -1, 0));
+}
+
+/// While it waits to be told its place, a classic reader closes, or has its subscription removed, as one that is
+/// subscribed. A seek asked for meanwhile goes out once it knows.
+#[test]
+fn a_classic_reader_can_close_or_seek_before_it_knows_its_place() {
+    let locating = || Test::subscribed(reading_from(EntryId::LATEST, false));
+    let mut t = locating();
+    t.consumer.close();
+    assert_eq!(t.actions(), [Action::CloseConsumer { generation: 1 }]);
+    t.consumer.on_located(1, Ok(id(4, -1, 0)));
+    t.consumer.on_closed(1);
+    assert_eq!(t.actions(), [Action::Closed]);
+
+    let mut t = locating();
+    t.consumer.unsubscribe().unwrap();
+    assert_eq!(t.actions(), [Action::Unsubscribe { generation: 1 }]);
+
+    let mut t = locating();
+    t.consumer.seek(EARLIEST, t.now).unwrap();
+    assert!(t.actions().is_empty());
+    t.consumer.on_located(1, Ok(id(4, -1, 0)));
+    assert_eq!(seeks(&t.actions()), [1]);
+}
+
+/// Java `ReaderMessagingTest.testReaderReconnectAndRead`, of a non-persistent topic, which has no places: each of its
+/// messages has the id 0:0. A classic reader asks for none there, and leaves nothing out, whatever it started from,
+/// gave or sought.
+#[test]
+fn a_classic_reader_of_a_non_persistent_topic_leaves_nothing_out() {
+    let now = Instant::now();
+    let every_message = |start, start_inclusive| {
+        let topic = "non-persistent://t/n/x".to_string();
+        let consumer = SegmentConsumer::new(reading_from(start, start_inclusive), 0, topic, now);
+        let mut t = Test { consumer, now };
+        t.actions();
+        t.consumer.on_subscribed(1, 7);
+        assert_eq!(t.actions(), [Action::Subscribed(Ok(())), granted()]);
+        let read = |t: &mut Test, generation| {
+            t.deliver(generation, single(0));
+            t.deliver(generation, single(0));
+            assert_eq!(t.take_all(), [(0, -1), (0, -1)]);
+            assert_eq!(flows(&t.actions()), [2]);
+        };
+        read(&mut t, 1);
+        t.reconnect();
+        assert_eq!((next_start(&t), t.actions()), (start, vec![Action::Connect { generation: 2 }, granted()]));
+        read(&mut t, 2);
+        // The broker answers a seek there, and leaves the consumer as it is.
+        for to in [SeekTo::Message(id(0, -1, 0)), SeekTo::Message(EntryId::LATEST), SeekTo::PublishTime(1)] {
+            t.consumer.seek(to, t.now).unwrap();
+            t.consumer.on_sought(2, Ok(()));
+            assert_eq!(t.actions().last(), Some(&Action::Sought(Ok(()))));
+            read(&mut t, 2);
+        }
+        // Also if the topic is unloaded before the answer.
+        t.consumer.seek(SeekTo::PublishTime(1), t.now).unwrap();
+        t.reconnect();
+        t.actions();
+        t.consumer.on_sought(2, Ok(()));
+        assert_eq!(t.actions(), [granted(), Action::Sought(Ok(()))]);
+        read(&mut t, 3);
+    };
+    for start in [EntryId::EARLIEST, EntryId::LATEST, id(0, -1, 0)] {
+        every_message(start, false);
+        every_message(start, true);
+    }
 }

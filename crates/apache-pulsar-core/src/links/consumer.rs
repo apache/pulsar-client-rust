@@ -19,9 +19,9 @@
 //!
 //! For each segment consumer its task asks for, [`Links`] looks up the topic, connects, and subscribes the consumer
 //! there. It then sends the consumer's commands on that connection, asks the broker what the consumer asks (the
-//! segment's last message id, a seek, an unsubscribe), hands back what the broker pushes for it, and closes it. It
-//! knows nothing of layouts or assignments: a consumer is known by its segment and the generation of its subscription,
-//! whatever the task follows to decide on them.
+//! segment's last message id, where the subscription is, a seek, an unsubscribe), hands back what the broker pushes for
+//! it, and closes it. It knows nothing of layouts or assignments: a consumer is known by its segment and the generation
+//! of its subscription, whatever the task follows to decide on them.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -36,7 +36,9 @@ use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
-use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseConsumer, CommandGetLastMessageId, CommandUnsubscribe};
+use apache_pulsar_protocol::proto::{
+    BaseCommand, CommandCloseConsumer, CommandGetLastMessageId, CommandGetLastMessageIdResponse, CommandUnsubscribe,
+};
 use buffa::MessageView;
 use futures_channel::mpsc;
 use futures_util::stream::{FuturesUnordered, SelectAll};
@@ -258,7 +260,7 @@ fn close_command(consumer_id: u64, request_id: u64) -> BaseCommand {
 /// The request that asks the broker `ask` for the consumer `consumer_id`.
 fn ask_command(ask: Ask, consumer_id: u64, request_id: u64) -> BaseCommand {
     match ask {
-        Ask::LastMessageId { .. } => BaseCommand {
+        Ask::LastMessageId { .. } | Ask::Position => BaseCommand {
             r#type: Type::GET_LAST_MESSAGE_ID.into(),
             getLastMessageId: CommandGetLastMessageId { consumer_id, request_id, ..Default::default() }.into(),
             ..Default::default()
@@ -279,17 +281,56 @@ fn ask_command(ask: Ask, consumer_id: u64, request_id: u64) -> BaseCommand {
 fn answer(ask: &Ask, response: Result<Frame>) -> Answer {
     match ask {
         Ask::LastMessageId { call } => {
-            let id = response.map(|frame| last_message_id(&frame)).map_err(RegisterError::from);
-            Answer::LastMessageId { call: *call, id }
+            let id = response.map(|frame| EntryId::from_proto(&last_message_id(&frame).last_message_id));
+            Answer::LastMessageId { call: *call, id: id.map_err(RegisterError::from) }
         }
+        Ask::Position => Answer::Position(response.and_then(|frame| position(&frame)).map_err(RegisterError::from)),
         Ask::Seek(_) => Answer::Sought(response.map(drop).map_err(RegisterError::from)),
         Ask::Unsubscribe => Answer::Unsubscribed(response.map(drop).map_err(RegisterError::from)),
     }
 }
 
-/// The last message id of a `CommandGetLastMessageIdResponse`.
-fn last_message_id(frame: &Frame) -> EntryId {
+/// The response to a `CommandGetLastMessageId`.
+fn last_message_id(frame: &Frame) -> CommandGetLastMessageIdResponse {
     // It decoded once already, as the connection matched it to its request.
     let command = frame.command_view().ok().and_then(|view| view.to_owned_message().ok()).unwrap_or_default();
-    EntryId::from_proto(&command.getLastMessageIdResponse.last_message_id)
+    command.getLastMessageIdResponse.into_option().unwrap_or_default()
+}
+
+/// The mark-delete position of the subscription, which the brokers give for one on a persistent topic.
+fn position(frame: &Frame) -> Result<EntryId> {
+    let position = last_message_id(frame).consumer_mark_delete_position;
+    let position = position.as_option().map(EntryId::from_proto);
+    position.ok_or_else(|| Error::new(ErrorKind::Other, "the broker didn't tell where the subscription is"))
+}
+
+#[cfg(test)]
+mod tests {
+    use apache_pulsar_protocol::proto::MessageIdData;
+    use buffa::Message;
+
+    use super::*;
+
+    /// The answer for the last message id has the subscription's position too, unless the broker leaves it out, as it
+    /// can.
+    #[test]
+    fn a_broker_that_doesnt_tell_where_the_subscription_is_fails_the_ask() {
+        let answered = |position: Option<MessageIdData>| {
+            let response = CommandGetLastMessageIdResponse {
+                consumer_mark_delete_position: position.into(),
+                ..Default::default()
+            };
+            let command = BaseCommand {
+                r#type: Type::GET_LAST_MESSAGE_ID_RESPONSE.into(),
+                getLastMessageIdResponse: response.into(),
+                ..Default::default()
+            };
+            answer(&Ask::Position, Ok(Frame { command: command.encode_to_vec().into(), payload: None }))
+        };
+        let position = MessageIdData { ledgerId: 10, entryId: 4, ..Default::default() };
+        assert_eq!(answered(Some(position.clone())), Answer::Position(Ok(EntryId::from_proto(&position))));
+        let untold = answered(None);
+        let Answer::Position(Err(RegisterError::Unavailable(why))) = &untold else { panic!("{untold:?}") };
+        assert!(why.contains("didn't tell where the subscription is"), "{why}");
+    }
 }

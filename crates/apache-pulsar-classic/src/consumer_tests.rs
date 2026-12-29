@@ -44,15 +44,15 @@ use crate::{
     SubscriptionType, blocking, local,
 };
 
-const TOPIC: &str = "persistent://acme/sales/orders";
-const PARTITIONED: &str = "persistent://acme/sales/partitioned";
-const NON_PERSISTENT: &str = "non-persistent://acme/sales/clicks";
-const RETURNS: &str = "persistent://acme/billing/returns";
-const SUBSCRIPTION: &str = "audit";
+pub(crate) const TOPIC: &str = "persistent://acme/sales/orders";
+pub(crate) const PARTITIONED: &str = "persistent://acme/sales/partitioned";
+pub(crate) const NON_PERSISTENT: &str = "non-persistent://acme/sales/clicks";
+pub(crate) const RETURNS: &str = "persistent://acme/billing/returns";
+pub(crate) const SUBSCRIPTION: &str = "audit";
 
 /// A world with [`TOPIC`], [`RETURNS`] and [`NON_PERSISTENT`], which aren't partitioned, and [`PARTITIONED`], which has
 /// three partitions.
-fn world() -> World {
+pub(crate) fn world() -> World {
     let mut world = World::default();
     world.create_legacy_topic(TOPIC, 0);
     world.create_legacy_topic(RETURNS, 0);
@@ -76,17 +76,17 @@ fn builder_on<const N: usize>(
 }
 
 /// A producer of [`TOPIC`] that sends each message as an entry of its own.
-async fn producer(client: &local::PulsarClient) -> local::Producer<String> {
+pub(crate) async fn producer(client: &local::PulsarClient) -> local::Producer<String> {
     client.new_producer(Schema::string()).topic(TOPIC).enable_batching(false).create().await.unwrap()
 }
 
 /// `msg-i`, for each `i` of `range`.
-fn numbered(range: Range<usize>) -> Vec<String> {
+pub(crate) fn numbered(range: Range<usize>) -> Vec<String> {
     range.map(|i| format!("msg-{i}")).collect()
 }
 
 /// Sends `values`, one after the other, and returns their ids.
-async fn send_each(producer: &local::Producer<String>, values: &[String]) -> Vec<MessageId> {
+pub(crate) async fn send_each(producer: &local::Producer<String>, values: &[String]) -> Vec<MessageId> {
     let mut ids = Vec::new();
     for value in values {
         ids.push(producer.send(value.clone()).await.unwrap());
@@ -95,7 +95,7 @@ async fn send_each(producer: &local::Producer<String>, values: &[String]) -> Vec
 }
 
 /// Sends `values` together, which a producer that batches puts in one batch, and returns their ids.
-async fn send_batch(producer: &local::Producer<String>, values: &[String]) -> Vec<MessageId> {
+pub(crate) async fn send_batch(producer: &local::Producer<String>, values: &[String]) -> Vec<MessageId> {
     let sends = values.iter().map(|value| producer.send(value.clone()));
     let ids: Vec<MessageId> = futures_util::future::join_all(sends).await.into_iter().map(Result::unwrap).collect();
     let entry = |id: &MessageId| (id.0.ledger_id, id.0.entry_id);

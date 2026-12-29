@@ -284,9 +284,33 @@ ids come by name.
 
 ### 6.4 Reader
 
-The engine's reader ([5](5-segment-engine.md) §4), on a topic partitioned or not, plus what the classic reader adds:
-an inclusive start and seek, as the consumer has them (§6.2), and `has_message_available`, which compares where the
-reader is with the topic's last message id.
+Java's `ReaderImpl`: a consumer (§6.2) on an Exclusive subscription that isn't durable, and that lasts as long as the
+reader. It is on one topic so far, or on one partition, by its name. Topics with partitions, several topics, a start
+some time back, compacted reads and a share of the keys come next.
+
+- **Where it starts** has to be given, as in Java: the earliest position, the latest, or a message's id, after which it
+  starts, or at which, if its start is inclusive. That goes for its seeks to a message too. The broker starts at that
+  message's entry, and the reader leaves out what comes before in there. An id that names another topic is refused, as
+  the consumer refuses it, where Java's never looks at the name.
+- **Its place** is after the last message it read, or where it started, or sought since. The broker forgets it with the
+  connection, so each subscribe says it. Only the broker knows where the latest position is, or that of a publish time.
+  A reader that starts or seeks there asks it where its subscription is, which the answer to `CommandGetLastMessageId`
+  tells, before its create or its seek completes. If it then loses its connection before it reads a message, it still
+  reads what comes meanwhile. Java's goes back to the latest position, and misses that, or, after a seek to a publish
+  time, to the topic's first message.
+- **`has_message_available`** is true if a message is in. Otherwise the reader compares its place with the id of the
+  topic's last message, for which it asks the broker, unless the last one it heard of comes after its place already.
+  An inclusive reader at the latest position, which read nothing yet, has the topic's last message to read, as in Java:
+  this call moves it there. If messages were sent since it started, it has those instead. Java's, if none of them is in
+  yet, skips all but the last. Without the call, it reads only what comes.
+- **It acknowledges what it reads,** cumulatively, as Java's does, which only tells the broker how far it is: the
+  subscription holds no data back, and frees none.
+- **Its subscription** is named `reader-` and ten random hexadecimal digits, as Java's, unless it is given a name. The
+  broker refuses a second reader of that name, a reader with the name of a durable subscription, and a consumer with the
+  name of a reader's.
+- **A non-persistent topic** has no places, and gives all its messages the id `0:0`. A reader there reads what comes,
+  and leaves nothing out, and a seek does nothing. The broker names no last message, so `has_message_available` fails if
+  none is in, as in Java.
 
 ## 7. The engine, apart from the scalable layer
 
@@ -301,16 +325,18 @@ code is cut that way:
   Queue and Checkpoint consumers are both a consumer `Machine`: what the consumer task runs, which also looks up the
   partition counts a classic consumer asks for, or the topics that match its pattern, and keeps a broker's watch on
   those. So is `ClassicConsumer`, which runs one on each of its topics that isn't partitioned, as Java's v4
-  `ConsumerImpl` does, and one per partition on each that is, as `MultiTopicsConsumerImpl` does.
+  `ConsumerImpl` does, and one per partition on each that is, as `MultiTopicsConsumerImpl` does. A classic reader is a
+  `ClassicConsumer` too, whose options say where it starts.
 - In `apache-pulsar`, each task's work on one topic is apart from its following of layouts. A task's `Links`, one kind
-  for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer
-  there, write to it, ask the broker what a consumer asks (its last message id, a seek, an unsubscribe), hand back
-  what the broker pushes for it, and close it. The task keeps the layout watch, or the controller's assignments, and
-  the application's requests. The consumer task in core takes the layouts as a stream of updates, and a Checkpoint
-  consumer in a group registers with the topic's controller through the `Controller` that `apache-pulsar` gives its
-  task: the controller is found with the topic's layout. It tells the application how a seek or an unsubscribe went, and
-  the last message ids it asked for, and passes the news of Failover's active consumer to a listener. The Stream
-  consumer, which only follows the controller, keeps its own task in `apache-pulsar`.
+  for producers and one for consumers, look up a topic, connect, register its producer or subscribe its consumer there,
+  write to it, ask the broker what a consumer asks (its last message id, where its subscription is, a seek, an
+  unsubscribe), hand back what the broker pushes for it, and close it. The task keeps the layout watch, or the
+  controller's assignments, and the application's requests. The consumer task in core takes the layouts as a stream of
+  updates, and a Checkpoint consumer in a group registers with the topic's controller through the `Controller` that
+  `apache-pulsar` gives its task: the controller is found with the topic's layout. It tells the application how a seek
+  or an unsubscribe went, the last message ids it asked for, and whether there is a message to read, and passes the news
+  of Failover's active consumer to a listener. The Stream consumer, which only follows the controller, keeps its own
+  task in `apache-pulsar`.
 - `apache-pulsar-core` (§3) holds the loops and their local clients, which look up topics and their partition counts,
   and list a namespace's topics, the `Links`, the producer task, which runs either API's producer, the consumer task,
   which runs the Queue, Checkpoint and classic consumers, and the handles the APIs' producers and consumers hold on
@@ -319,8 +345,8 @@ code is cut that way:
 
 The protocol crate has some of what the scalable layer never used: Failover subscriptions, whose
 `CommandActiveConsumerChange` `SegmentConsumer` passes on for its current subscription, `Key_Shared` without
-entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes,
-`CommandGetTopicsOfNamespace` and the topic-list watch.
+entry-bucket dispatch, the ack timeout, acks without batch indexes, seeks, unsubscribes, readers that seek and
+acknowledge, `CommandGetTopicsOfNamespace` and the topic-list watch.
 
 ## 8. Brokers
 

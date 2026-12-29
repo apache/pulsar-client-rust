@@ -37,6 +37,10 @@ pub type MessageBuilder<'a, T> = crate::MessageBuilder<'a, T, Local>;
 pub type Consumer<T> = crate::Consumer<T, Local>;
 /// Builds a consumer on this loop: [`PulsarClient::new_consumer`].
 pub type ConsumerBuilder<T> = crate::ConsumerBuilder<T, Local>;
+/// A reader on this loop. See [`crate::Reader`].
+pub type Reader<T> = crate::Reader<T, Local>;
+/// Builds a reader on this loop: [`PulsarClient::new_reader`].
+pub type ReaderBuilder<T> = crate::ReaderBuilder<T, Local>;
 
 /// The client of one event loop. Cheap to clone; clones are the same client.
 #[derive(Clone)]
@@ -70,7 +74,12 @@ impl PulsarClient {
         crate::ConsumerBuilder::new_local(self.clone(), schema)
     }
 
-    /// Closes the producers and the consumers, then every connection. Later operations fail with
+    /// A reader that decodes values with `schema`, on this loop. See [`crate::ReaderBuilder`].
+    pub fn new_reader<T: 'static>(&self, schema: Schema<T>) -> ReaderBuilder<T> {
+        crate::ReaderBuilder::new_local(self.clone(), schema)
+    }
+
+    /// Closes the producers, the consumers and the readers, then every connection. Later operations fail with
     /// [`ErrorKind::AlreadyClosed`]. Can be called again. Doesn't fail.
     pub async fn close(&self) -> Result<()> {
         self.core.close().await

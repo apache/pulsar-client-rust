@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 //! The classic consumer's state machine, driven by hand: what it adds to the segment consumers it runs, which
-//! `consumer.rs` tests, on a topic that isn't partitioned, on one that is, on several topics, then on those that match
-//! a pattern. Its task runs it against a simulated broker in `apache-pulsar-core`'s tests.
+//! `consumer.rs` tests, on a topic that isn't partitioned, as a reader, on a partitioned topic, on several topics, then
+//! on those that match a pattern. Its task runs it against a simulated broker in `apache-pulsar-core`'s tests.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::base_command::Type;
+use apache_pulsar_protocol::proto::command_ack::AckType;
 use apache_pulsar_protocol::proto::command_get_topics_of_namespace::Mode;
 use apache_pulsar_protocol::proto::command_subscribe::SubType;
 use apache_pulsar_protocol::proto::{BaseCommand, CommandMessage, MessageIdData, MessageMetadata, ServerError};
@@ -289,6 +290,84 @@ fn an_id_of_another_topic_is_refused() {
     assert_eq!((t.actions(), t.consumer.poll_timeout()), (vec![], None));
     assert_eq!(t.consumer.seek(Some(TOPIC), SeekTo::Message(id(3)), t.now), Ok(()));
     assert_eq!(asked(&t.actions(), seek), [0]);
+}
+
+// A reader.
+
+/// The settings of a reader that starts after `start`, or at it.
+fn reading_from(start: EntryId, start_inclusive: bool) -> ConsumerOptions {
+    ConsumerOptions { reader_start: Some(start), start_inclusive, ..options() }
+}
+
+/// The broker answers a call for the last message ids with `last`.
+fn told_the_last_id(t: &mut Test, last: EntryId) {
+    let call = t.consumer.last_message_ids(t.now).unwrap();
+    t.consumer.on_answer(0, 1, Answer::LastMessageId { call, id: Ok(last) }, t.now);
+}
+
+/// Java's `ReaderImpl`, whose acks `ReaderTest.testReaderListenerAcknowledgement` checks: a reader acknowledges each
+/// message as the application gets it, with all those before. Not one that it never got, nor one that a seek overtook:
+/// the broker would skip the messages that the seek went back to. A consumer leaves its acks to the application.
+#[test]
+fn a_reader_acknowledges_the_messages_that_the_application_gets() {
+    let delivered = |options| {
+        let mut t = Test::subscribed(options);
+        (0..4).for_each(|entry| t.deliver(1, entry));
+        let messages: Vec<_> = std::iter::from_fn(|| t.consumer.next_message()).collect();
+        t.actions();
+        assert_eq!(t.consumer.deliver(&messages[1], || t.now), None);
+        (t, messages)
+    };
+    let (mut t, messages) = delivered(reading_from(EntryId::EARLIEST, false));
+    let sent = t.sent();
+    let [ack] = &sent[..] else { panic!("not one ack: {sent:?}") };
+    assert_eq!((ack.ack.ack_type, ack.ack.message_id[0].entryId), (AckType::Cumulative, 1));
+    t.consumer.seek(None, SeekTo::Message(EntryId::EARLIEST), t.now).unwrap();
+    t.consumer.on_answer(0, 1, Answer::Sought(Ok(())), t.now);
+    t.actions();
+    t.consumer.deliver(&messages[2], || t.now);
+    assert!(t.actions().is_empty());
+
+    let (mut t, _) = delivered(options());
+    assert!(t.actions().is_empty());
+}
+
+/// Java's `ConsumerImpl.hasMessageAvailableAsync`, without its requests: a reader has a message to read if one is in,
+/// or if the last message id that the broker gave is of one after its place.
+#[test]
+fn a_reader_has_a_message_that_is_in_or_that_the_broker_has() {
+    let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
+    assert!(!t.consumer.has_message());
+    t.deliver(1, 3);
+    assert!(t.consumer.has_message());
+    t.consumer.next_message().unwrap();
+    assert!(!t.consumer.has_message());
+    for (last, has) in [(EntryId::EARLIEST, false), (id(3), false), (id(4), true)] {
+        told_the_last_id(&mut t, last);
+        assert_eq!(t.consumer.has_message(), has, "{last:?}");
+    }
+    t.deliver(1, 4);
+    t.consumer.next_message().unwrap();
+    assert!(!t.consumer.has_message());
+}
+
+/// A reader that starts at the latest position asks the broker where that is before it is subscribed. An inclusive one
+/// starts with the topic's last message, if the topic has one.
+#[test]
+fn a_reader_at_the_latest_position_asks_where_that_is() {
+    for start_inclusive in [false, true] {
+        let mut t = Test::new(reading_from(EntryId::LATEST, start_inclusive));
+        t.actions();
+        t.consumer.on_subscribed(0, 1, 7);
+        assert_eq!(t.actions(), [Action::Ask { segment: 0, generation: 1, ask: Ask::Position }]);
+        t.consumer.on_answer(0, 1, Answer::Position(Ok(id(4))), t.now);
+        assert_eq!(t.actions()[0], Action::Subscribed(Ok(())));
+        assert_eq!(t.consumer.last_message_to_read(), None);
+        for (last, to_read) in [(EntryId::EARLIEST, None), (id(4), start_inclusive.then(|| id(4)))] {
+            told_the_last_id(&mut t, last);
+            assert_eq!((t.consumer.has_message(), t.consumer.last_message_to_read()), (false, to_read));
+        }
+    }
 }
 
 // A partitioned topic.
