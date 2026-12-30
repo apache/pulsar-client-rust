@@ -124,6 +124,19 @@ impl Env {
         self.exec(&["curl", "-sSf", "-X", "PUT", &url]);
     }
 
+    /// Creates the namespace `name`, given as `tenant/namespace`.
+    pub fn create_namespace(&self, name: &str) {
+        self.exec(&["curl", "-sSf", "-X", "PUT", &format!("http://localhost:8080/admin/v2/namespaces/{name}")]);
+    }
+
+    /// Has the broker take only producers that encrypt their messages in a namespace, as `pulsar-admin namespaces
+    /// set-encryption-required` does, or any producer again. It closes the others that are there, and refuses them.
+    pub fn require_encryption(&self, namespace: &str, required: bool) {
+        let url = format!("http://localhost:8080/admin/v2/namespaces/{namespace}/encryptionRequired");
+        let json = "Content-Type: application/json";
+        self.exec(&["curl", "-sSf", "-X", "POST", "-H", json, "-d", &required.to_string(), &url]);
+    }
+
     /// Has the broker drop the ledgers of `topic` whose messages no durable subscription has left to acknowledge, as
     /// `pulsar-admin topics trim-topic` does: every message, after an unload, which starts a new ledger. The broker
     /// does the same by itself every two minutes.

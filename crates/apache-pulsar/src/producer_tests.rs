@@ -1008,7 +1008,8 @@ fn every_message_field_reaches_the_wire() {
     });
 }
 
-/// A send the broker refuses with a checksum error is written again after the producer registers again.
+/// A send the broker refuses with a checksum error is written again after the producer registers again, on the
+/// connection that it has.
 #[test]
 fn a_refused_send_is_written_again() {
     run(async {
@@ -1016,11 +1017,45 @@ fn a_refused_send_is_written_again() {
         let client = local_client(&server).await;
         let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
         producer.send("first".to_string()).await.unwrap();
+        let connections = server.received(Type::CONNECT);
         server.with(|w| w.fail_sends.push_back(apache_pulsar_protocol::proto::ServerError::ChecksumError));
         producer.send("second".to_string()).await.unwrap();
         assert_eq!(stored_values(&server), ["first", "second"]);
         assert_eq!(server.received(Type::PRODUCER), 2, "registered again");
+        assert_eq!(server.received(Type::CONNECT), connections);
         client.close().await.unwrap();
+    });
+}
+
+/// A create that times out as its registration gets no answer, or that is dropped before it does, closes that
+/// registration: another exclusive producer can have the topic, though the broker gets to the registration later.
+#[test]
+fn an_unfinished_create_leaves_no_producer() {
+    run(async {
+        for dropped in [false, true] {
+            let server = WorldServer::start(world(1)).await;
+            // The one that is dropped doesn't wait for the timeout.
+            let timeout = Duration::from_secs(if dropped { 60 } else { 1 });
+            let client = local::PulsarClient::builder().service_url(server.url()).operation_timeout(timeout);
+            let client = client.build().await.unwrap();
+            let builder = || client.new_producer(Schema::string()).topic(TOPIC);
+            let create = || builder().access_mode(ProducerAccessMode::Exclusive).create();
+            server.with(|w| w.hold_producers = true);
+            if dropped {
+                let registers = Box::pin(wait_until("it registers", || server.received(Type::PRODUCER) == 1));
+                let creating = futures_util::future::select(Box::pin(create()), registers).await;
+                assert!(matches!(creating, futures_util::future::Either::Right(_)));
+            } else {
+                assert_eq!(create().await.unwrap_err().kind(), ErrorKind::Timeout);
+            }
+            wait_until("it is closed", || server.received(Type::CLOSE_PRODUCER) == 1).await;
+            server.with(|w| {
+                w.hold_producers = false;
+                w.release_producers();
+            });
+            create().await.unwrap();
+            client.close().await.unwrap();
+        }
     });
 }
 
@@ -1152,8 +1187,9 @@ fn debug_output() {
         assert!(format!("{watch:?}").contains(TOPIC));
         // A closed connection's handle refuses work.
         connection.close().await;
-        let refused = connection.register(apache_pulsar_protocol::connection::IdKind::Producer).await;
+        let refused = connection.register(apache_pulsar_protocol::connection::IdKind::Consumer).await;
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::NotConnected);
+        assert_eq!(connection.register_producer(0).unwrap_err().kind(), ErrorKind::NotConnected);
         assert_eq!(connection.send(Default::default()).unwrap_err().kind(), ErrorKind::NotConnected);
         drop(watch);
         client.close().await.unwrap();

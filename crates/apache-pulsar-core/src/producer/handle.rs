@@ -53,8 +53,8 @@ impl<Id> Drop for Handle<Id> {
 
 impl<Id> Handle<Id> {
     /// Starts `producer`'s task on `client`'s loop, owned by the client, which closes it as it closes, and waits for
-    /// the producer to be created. Its messages take room under the client's memory limit: at the limit, a send waits
-    /// for room with `block_if_queue_full`, and fails without.
+    /// the producer to be created: dropped before that, it closes the producer. Its messages take room under the
+    /// client's memory limit: at the limit, a send waits for room with `block_if_queue_full`, and fails without.
     pub async fn start<M>(
         client: &LocalClient,
         producer: M,
@@ -74,8 +74,11 @@ impl<Id> Handle<Id> {
             let _ = closer.unbounded_send(Request::Close { reply: None });
         };
         client.adopt(close, task.run())?;
-        let name = is_created.await.map_err(producer_closed)??;
-        Ok(Self { requests, last_sequence, name, memory: client.memory().clone(), block_if_queue_full })
+        // Dropped from here on, as by a timeout around it, a create drops the handle, which closes the producer.
+        let memory = client.memory().clone();
+        let mut handle = Self { requests, last_sequence, name: None, memory, block_if_queue_full };
+        handle.name = is_created.await.map_err(producer_closed)??;
+        Ok(handle)
     }
 
     /// The producer's name, as the broker confirmed it: the one given, or one the broker picked.

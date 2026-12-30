@@ -146,7 +146,7 @@ impl QueueConsumer {
             awaiting: BTreeSet::new(),
             retry_at: None,
             backoff: Backoff::new(RETRY_BACKOFF.0, RETRY_BACKOFF.1),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
             turn: None,
             actions: VecDeque::new(),
         };

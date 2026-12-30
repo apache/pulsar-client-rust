@@ -443,7 +443,17 @@ added; and read topics that the broker compacted, before it dropped their messag
   ported ([9](docs/9-classic-api.md) §9).
 
 The consumer's come with step 3: `tests/PORTING-classic.md` maps them, with the Go client's where Go has the cleaner
-test, to the part of step 3 that ports them.
+test, to the part of step 3 that ports them. The others come by area, a part each, which also fixes what its tests find.
+
+The first: registrations, in both crates. A producer has one id for good, by which a broker knows it as it comes back,
+and closes a registration that got no answer, which would keep its name from any other. A send that the broker refuses,
+as it does while it unloads the topic, makes its producer alone register again, where it closed the connection for all
+that share it. A create or a subscribe that is dropped leaves nothing on the broker. And while a broker is away, the
+backoff no longer goes past the send timeout: one more try comes just before. Its jitter is random now, where clients
+that lost a broker together came back together. The simulated broker has one producer of a name, by the brokers' rule,
+and can refuse registrations or leave them without an answer. The checks against 4.0.14 and 5.0.1 have the broker refuse
+a message beside another producer and a consumer on the connection, and refuse a producer for a while; unload the topic
+of a busy one; and create a second producer of a name, or beside an exclusive one.
 
 Whatever the order, the capabilities in the list above are built once, in the shared engine, for both crates. The
 bindings come after the classic API ([9](docs/9-classic-api.md) §11).

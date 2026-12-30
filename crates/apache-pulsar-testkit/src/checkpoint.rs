@@ -262,7 +262,7 @@ impl GroupHarness {
         handshake(&mut self.world, conn);
         let layout = Layout::from_dag(&self.world.dag(&self.topic), &self.topic).unwrap();
         let group = self.group.clone();
-        let consumer = CheckpointConsumer::grouped(options, start, &layout, group, name.into(), self.clock.now());
+        let consumer = CheckpointConsumer::grouped(options, start, &layout, group, name.into());
         let member = Member {
             consumer,
             wire: Wire::new(conn),

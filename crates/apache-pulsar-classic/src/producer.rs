@@ -331,7 +331,8 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
         Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
     }
 
-    /// Creates the producer, on the client's least loaded event loop, once the broker has registered it.
+    /// Creates the producer, on the client's least loaded event loop, once the broker has registered it. Dropping the
+    /// future before that, as a timeout around it does, leaves no producer behind.
     ///
     /// # Errors
     ///

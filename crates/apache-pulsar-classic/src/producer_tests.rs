@@ -30,6 +30,7 @@ use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_testkit::scalable::World;
 use apache_pulsar_testkit::server::WorldServer;
 use futures_util::FutureExt;
+use futures_util::future::{Either, join, select};
 use futures_util::stream::{FuturesOrdered, StreamExt};
 
 use crate::{
@@ -67,6 +68,12 @@ pub(crate) async fn local_client(server: &WorldServer) -> local::PulsarClient {
         .build()
         .await
         .unwrap()
+}
+
+/// A client whose operations time out after 300 ms.
+async fn quick_client(server: &WorldServer) -> local::PulsarClient {
+    let builder = local::PulsarClient::builder().service_url(server.url());
+    builder.operation_timeout(Duration::from_millis(300)).build().await.unwrap()
 }
 
 /// The values stored on [`TOPIC`], in order.
@@ -357,20 +364,327 @@ fn an_idle_producer_registers_again_after_its_connection_goes() {
     });
 }
 
-/// A send that the broker refuses, as it can while it unloads the topic, is written again once the producer has
-/// registered again, and the producer goes on.
+/// Java `ClientCnxTest.testCnxReceiveSendError` and
+/// `BrokerClientIntegrationTest.testDisconnectClientWithoutClosingConnection`: the broker refuses the sends of a
+/// producer, as it can while it unloads the topic. That producer registers again, on the connection that it has, and
+/// its messages are stored once each, in order. The producer and the consumer that share the connection go on without a
+/// new registration, and the consumer gets no message twice.
 #[test]
-fn a_refused_send_is_written_again() {
+fn a_refused_send_leaves_the_others_on_the_connection_alone() {
+    const OTHER: &str = "persistent://acme/sales/returns";
+    run(async {
+        let mut world = world();
+        world.create_legacy_topic(OTHER, 0);
+        let server = WorldServer::start(world).await;
+        let client = local_client(&server).await;
+        let producer = |topic| client.new_producer(Schema::string()).topic(topic).enable_batching(false).create();
+        let (refused, other) = (producer(TOPIC).await.unwrap(), producer(OTHER).await.unwrap());
+        let consumer = client.new_consumer(Schema::string()).topic(OTHER).subscription_name("sub").subscribe();
+        let consumer = consumer.await.unwrap();
+        other.send("a".into()).await.unwrap();
+        assert_eq!(consumer.receive().await.unwrap().value().unwrap(), "a");
+        refused.send("first".into()).await.unwrap();
+        let connections = server.received(Type::CONNECT);
+        server.with(|w| w.fail_sends.extend([proto::ServerError::PersistenceError; 2]));
+        let (second, third) = join(refused.send("second".into()), refused.send("third".into())).await;
+        assert!(second.unwrap() < third.unwrap());
+        refused.send("last".into()).await.unwrap();
+        assert_eq!(stored_values(&server), ["first", "second", "third", "last"]);
+        other.send("b".into()).await.unwrap();
+        assert_eq!(consumer.receive().await.unwrap().value().unwrap(), "b");
+        assert!(consumer.receive_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        assert_eq!((server.received(Type::PRODUCER), server.received(Type::SUBSCRIBE)), (3, 1));
+        assert_eq!(server.received(Type::CONNECT), connections);
+        client.close().await.unwrap();
+    });
+}
+
+/// A receipt for a later message than the oldest on its way tells that the broker lost one. The producer closes its
+/// connection, as Java's does, and writes its messages again on a new one.
+#[test]
+fn a_lost_receipt_closes_the_connection() {
     run(async {
         let server = WorldServer::start(world()).await;
         let client = local_client(&server).await;
         let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
-        producer.send("first".into()).await.unwrap();
+        let connections = server.received(Type::CONNECT);
+        server.with(|w| w.hold_receipts = true);
+        let stored = Box::pin(wait_until("it is stored", || stored_values(&server) == ["first"]));
+        let Either::Right(((), first)) = select(Box::pin(producer.send("first".into())), stored).await else {
+            panic!("confirmed without a receipt");
+        };
+        server.with(|w| {
+            w.hold_receipts = false;
+            w.lose_receipts();
+        });
+        let (first, second) = join(first, producer.send("second".into())).await;
+        assert!(first.unwrap() < second.unwrap());
+        assert_eq!(stored_values(&server), ["first", "second", "first", "second"]);
+        assert_eq!(server.received(Type::CONNECT), connections + 1);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ClientCnxTest.testHandleCloseProducer`: the broker closes a producer, as it unloads the topic, after it
+/// refused one of its messages or not. The producer registers again, once, on the connection that it has, and the
+/// messages sent meanwhile are stored once each, in order.
+#[test]
+fn a_producer_comes_back_to_an_unloaded_topic() {
+    run(async {
+        for refuses in [false, true] {
+            let server = WorldServer::start(world()).await;
+            let client = local_client(&server).await;
+            let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+            producer.send("before".into()).await.unwrap();
+            let connections = server.received(Type::CONNECT);
+            server.with(|w| w.fail_sends.extend(refuses.then_some(proto::ServerError::PersistenceError)));
+            let mut refused = Box::pin(producer.send("refused".into()));
+            let sent = Box::pin(wait_until("it is refused", || server.world.borrow().fail_sends.is_empty()));
+            let _ = select(&mut refused, sent).await;
+            server.with(|w| w.unload(TOPIC, 0));
+            let (refused, meanwhile) = join(refused, producer.send("meanwhile".into())).await;
+            assert!(refused.unwrap() < meanwhile.unwrap());
+            assert_eq!(stored_values(&server), ["before", "refused", "meanwhile"]);
+            assert_eq!((server.received(Type::PRODUCER), server.received(Type::CONNECT)), (2, connections));
+            client.close().await.unwrap();
+        }
+    });
+}
+
+/// Java `ClientErrorsTest.testProducerCreateSuccessAfterRetry`: create tries again while the broker isn't ready for the
+/// producer.
+#[test]
+fn create_tries_again_while_the_broker_isnt_ready() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        server.with(|w| w.fail_producers.push_back(proto::ServerError::ServiceNotReady));
+        let client = local_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        producer.send("a".into()).await.unwrap();
+        assert_eq!((server.received(Type::PRODUCER), stored_values(&server)), (2, vec!["a".to_string()]));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ClientErrorsTest.testProducerCreateFailAfterRetryTimeout`: a create whose registration gets no answer fails
+/// once the operation timeout is over, and closes that registration. The producer's name is free then, though the
+/// broker gets to the registration later.
+#[test]
+fn a_create_that_times_out_frees_its_name() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = quick_client(&server).await;
+        let create = || client.new_producer(Schema::string()).topic(TOPIC).producer_name("orders").create();
+        server.with(|w| {
+            w.fail_producers.push_back(proto::ServerError::ServiceNotReady);
+            w.hold_producers = true;
+        });
+        let error = create().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+        wait_until("its registration is closed", || server.received(Type::CLOSE_PRODUCER) == 1).await;
+        server.with(|w| {
+            w.hold_producers = false;
+            w.release_producers();
+        });
+        create().await.unwrap().send("a".into()).await.unwrap();
+        assert_eq!(server.received(Type::PRODUCER), 3);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ClientErrorsTest.testCreatedProducerSendsCloseProducerAfterTimeout`: a producer that registers again, and gets
+/// no answer, closes that registration once the operation timeout is over, and registers again. The broker, which gets
+/// to the registration later, has one producer of the name in the end, and a message sent meanwhile is stored once.
+#[test]
+fn a_registration_without_an_answer_is_closed_and_made_again() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = quick_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).producer_name("orders").create();
+        let producer = producer.await.unwrap();
+        server.with(|w| {
+            w.hold_producers = true;
+            w.unload(TOPIC, 0);
+        });
+        let closed = Box::pin(wait_until("it is closed", || server.received(Type::CLOSE_PRODUCER) == 1));
+        let Either::Right(((), sent)) = select(Box::pin(producer.send("meanwhile".into())), closed).await else {
+            panic!("stored without a registration");
+        };
+        server.with(|w| {
+            w.hold_producers = false;
+            w.release_producers();
+        });
+        sent.await.unwrap();
+        assert_eq!(stored_values(&server), ["meanwhile"]);
+        assert_eq!(server.world.borrow().producers(TOPIC, 0), ["orders"]);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ProducerConsumerInternalTest`'s `testSameProducerRegisterTwice` and
+/// `testSameProducerRegisterTwiceWithSpecifiedProducerName`: a producer comes back to a topic that has it still, though
+/// its connection lost track of it. The broker knows it by its id, which it keeps, its connection and its later epoch,
+/// where it refuses another producer of the name.
+#[test]
+fn a_producer_comes_back_to_a_topic_that_has_it_still() {
+    run(async {
+        for name in [None, Some("orders")] {
+            let server = WorldServer::start(world()).await;
+            let client = local_client(&server).await;
+            let builder = || client.new_producer(Schema::string()).topic(TOPIC);
+            let producer = name.map_or(builder(), |name| builder().producer_name(name)).create().await.unwrap();
+            server.with(|w| w.lose_producers(TOPIC, 0));
+            let another = builder().producer_name(producer.producer_name()).create().await.unwrap_err();
+            assert_eq!(another.kind(), ErrorKind::ProducerBusy, "{another}");
+            producer.send("back".into()).await.unwrap();
+            assert_eq!(server.world.borrow().producers(TOPIC, 0), [producer.producer_name()]);
+            client.close().await.unwrap();
+        }
+    });
+}
+
+/// Go `TestProducerDuplicateNameOnSameTopic`: a topic has one producer of a name. Another name is taken beside it, and
+/// the name is free again once its producer closes. Java `ClientErrorsTest.testProducerFailDoesNotFailOtherProducer`:
+/// the producer that is there goes on.
+#[test]
+fn a_topic_has_one_producer_of_a_name() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let named = |name: &str| client.new_producer(Schema::string()).topic(TOPIC).producer_name(name).create();
+        let first = named("first").await.unwrap();
+        let again = named("first").await.unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::ProducerBusy);
+        assert!(again.to_string().contains("'first' is already connected to topic"), "{again}");
+        named("second").await.unwrap();
+        first.send("a".into()).await.unwrap();
+        assert_eq!(server.received(Type::PRODUCER), 3);
+        first.close().await.unwrap();
+        named("first").await.unwrap();
+        client.close().await.unwrap();
+    });
+}
+
+/// Go `TestExclusiveProducer`: while an exclusive producer has the topic, another one is fenced out, and a shared one
+/// finds it busy; also after a send that the broker refused. Then Go `TestWaitForExclusiveProducer`: a producer that
+/// waits for the topic gets it once the exclusive one closes, though that takes longer than the operation timeout.
+#[test]
+fn an_exclusive_producer_keeps_the_others_out() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = quick_client(&server).await;
+        let create = |mode| client.new_producer(Schema::string()).topic(TOPIC).access_mode(mode).create();
+        let holder = create(ProducerAccessMode::Exclusive).await.unwrap();
+        let mut waiting = Box::pin(create(ProducerAccessMode::WaitForExclusive));
+        let in_line = compio::time::timeout(Duration::from_millis(600), &mut waiting).await;
+        assert!(in_line.is_err(), "created beside an exclusive producer");
         server.with(|w| w.fail_sends.push_back(proto::ServerError::PersistenceError));
-        producer.send("refused once".into()).await.unwrap();
-        producer.send("last".into()).await.unwrap();
-        assert_eq!(stored_values(&server), ["first", "refused once", "last"]);
-        assert_eq!(server.received(Type::PRODUCER), 2, "registered again");
+        holder.send("held".into()).await.unwrap();
+        for (mode, kind) in [
+            (ProducerAccessMode::Exclusive, ErrorKind::ProducerFenced),
+            (ProducerAccessMode::Shared, ErrorKind::ProducerBusy),
+        ] {
+            assert_eq!(create(mode).await.unwrap_err().kind(), kind);
+        }
+        holder.close().await.unwrap();
+        waiting.await.unwrap().send("mine".into()).await.unwrap();
+        assert_eq!(stored_values(&server), ["held", "mine"]);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `ClientInterruptTest.testCreateProducer` and `PulsarClientImplTest`'s
+/// `testCancelledCreationLeavesTheProducerOwnedByTheClient`: a create that is dropped, as by a timeout around it,
+/// leaves no producer that keeps the topic: neither while the broker has its registration, nor once it answered it, and
+/// nobody took the producer yet. Java's client keeps the producer of a cancelled create until the client closes.
+#[test]
+fn a_dropped_create_leaves_no_producer() {
+    run(async {
+        for answered in [false, true] {
+            let server = WorldServer::start(world()).await;
+            // It is closed long before its registration would time out.
+            let client = local::PulsarClient::builder().service_url(server.url());
+            let client = client.operation_timeout(Duration::from_secs(60)).build().await.unwrap();
+            let builder = || client.new_producer(Schema::string()).topic(TOPIC);
+            let create = || builder().access_mode(ProducerAccessMode::Exclusive).create();
+            let answer = |w: &mut World| {
+                w.hold_producers = false;
+                w.release_producers();
+            };
+            server.with(|w| w.hold_producers = true);
+            let mut dropped = Box::pin(create());
+            let registers = Box::pin(wait_until("it registers", || server.received(Type::PRODUCER) == 1));
+            assert!(matches!(select(&mut dropped, registers).await, Either::Right(_)));
+            if answered {
+                server.with(answer);
+                // The producer hears it, and its create isn't polled.
+                compio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(server.world.borrow().producers(TOPIC, 0).len(), 1);
+            }
+            drop(dropped);
+            wait_until("it is closed", || server.received(Type::CLOSE_PRODUCER) == 1).await;
+            server.with(answer);
+            create().await.unwrap();
+            client.close().await.unwrap();
+        }
+    });
+}
+
+/// A create of the thread-safe API that is dropped as it waits for exclusive access leaves the broker's line at once:
+/// the topic goes to nobody as the producer that has it closes.
+#[test]
+fn a_dropped_create_leaves_the_line() {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let (server, url) = rt.block_on(async {
+        let server = WorldServer::start(world()).await;
+        let url = server.url();
+        (server, url)
+    });
+    let (told, news) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        // Dropped if something fails here, so that the test's thread doesn't wait for it.
+        let told = told;
+        let test = scope.spawn(move || {
+            futures_executor::block_on(async {
+                let client = PulsarClient::builder().service_url(url).build().await.unwrap();
+                let builder = || client.new_producer(Schema::string()).topic(TOPIC);
+                let holder = builder().access_mode(ProducerAccessMode::Exclusive).create().await.unwrap();
+                let mut waiting = Box::pin(builder().access_mode(ProducerAccessMode::WaitForExclusive).create());
+                assert!((&mut waiting).now_or_never().is_none());
+                news.recv().expect("it is in line");
+                drop(waiting);
+                news.recv().expect("it is closed");
+                holder.close().await.unwrap();
+                builder().access_mode(ProducerAccessMode::Exclusive).create().await.unwrap();
+                client.close().await.unwrap();
+            })
+        });
+        rt.block_on(async {
+            wait_until("it is in line", || server.received(Type::PRODUCER) == 2).await;
+            told.send(()).unwrap();
+            wait_until("it is closed", || server.received(Type::CLOSE_PRODUCER) == 1).await;
+            told.send(()).unwrap();
+            wait_until("the test is over", || test.is_finished()).await;
+        });
+        test.join().unwrap();
+    });
+}
+
+/// Go `TestProducerKeepReconnectingAndThenCallClose`: a producer whose broker went keeps registering again, and closes
+/// all the same. Then Go `TestProducerConnectError`: a create whose broker can't be reached fails once the operation
+/// timeout is over, and tells why.
+#[test]
+fn a_producer_whose_broker_went_still_closes() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = quick_client(&server).await;
+        let producer = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        drop(server);
+        compio::time::sleep(Duration::from_millis(100)).await;
+        compio::time::timeout(Duration::from_secs(10), producer.close()).await.unwrap().unwrap();
+        let error = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+        assert!(error.to_string().contains("can't connect to 127.0.0.1"), "{error}");
         client.close().await.unwrap();
     });
 }

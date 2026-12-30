@@ -666,24 +666,34 @@ fn a_broker_without_scalable_topics_is_refused() {
     });
 }
 
+/// A subscribe that is dropped, as by a timeout around it, closes its consumer: before the broker answers, and once it
+/// has, where nobody took the consumer yet.
 #[test]
 fn a_dropped_subscribe_closes_the_consumer() {
     run(async {
-        let mut world = world(1);
-        world.hold_subscribes = true;
-        let server = WorldServer::start(world).await;
-        let client = local_client(&server).await;
-        let mut subscribe =
-            Box::pin(client.new_queue_consumer(Schema::bytes()).topic(TOPIC).subscription_name(SUB).subscribe());
-        let held = Box::pin(wait_until("the subscribe is held", || server.received(Type::SUBSCRIBE) == 1));
-        assert!(matches!(futures_util::future::select(&mut subscribe, held).await, Either::Right(_)));
-        drop(subscribe);
-        server.with(|w| {
-            w.hold_subscribes = false;
-            w.release_subscribes();
-        });
-        wait_until("the consumer is closed", || server.received(Type::CLOSE_CONSUMER) == 1).await;
-        client.close().await.unwrap();
+        for answered in [false, true] {
+            let mut world = world(1);
+            world.hold_subscribes = true;
+            let server = WorldServer::start(world).await;
+            let client = local_client(&server).await;
+            let mut subscribe =
+                Box::pin(client.new_queue_consumer(Schema::bytes()).topic(TOPIC).subscription_name(SUB).subscribe());
+            let held = Box::pin(wait_until("the subscribe is held", || server.received(Type::SUBSCRIBE) == 1));
+            assert!(matches!(futures_util::future::select(&mut subscribe, held).await, Either::Right(_)));
+            let answer = |w: &mut World| {
+                w.hold_subscribes = false;
+                w.release_subscribes();
+            };
+            if answered {
+                server.with(answer);
+                // The consumer hears it, and asks for messages; its subscribe isn't polled.
+                wait_until("it has subscribed", || server.received(Type::FLOW) == 1).await;
+            }
+            drop(subscribe);
+            server.with(answer);
+            wait_until("the consumer is closed", || server.received(Type::CLOSE_CONSUMER) == 1).await;
+            client.close().await.unwrap();
+        }
     });
 }
 
@@ -763,28 +773,25 @@ fn a_thread_safe_subscribe_dropped_on_its_way_closes_the_consumer() {
         let url = server.url();
         (server, url)
     });
+    let (held, is_held) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let client = futures_executor::block_on(PulsarClient::builder().service_url(url).build()).unwrap();
         let subscribe = client.new_queue_consumer(Schema::bytes()).topic(TOPIC).subscription_name(SUB).subscribe();
-        // Gone after its first poll, which sends it to a loop.
-        assert!(subscribe.now_or_never().is_none());
+        // Its first poll sends it to a loop.
+        let mut subscribe = Box::pin(subscribe);
+        assert!((&mut subscribe).now_or_never().is_none());
+        is_held.recv().unwrap();
+        drop(subscribe);
         assert_eq!(client.loads(), [0]);
         client
     });
     rt.block_on(async {
-        while !worker.is_finished() {
-            compio::time::sleep(Duration::from_millis(5)).await;
-        }
-    });
-    let client = worker.join().unwrap();
-    rt.block_on(async {
         wait_until("the subscribe is held", || server.received(Type::SUBSCRIBE) == 1).await;
-        server.with(|w| {
-            w.hold_subscribes = false;
-            w.release_subscribes();
-        });
+        held.send(()).unwrap();
+        // Without the broker's answer.
         wait_until("the consumer is closed", || server.received(Type::CLOSE_CONSUMER) == 1).await;
     });
+    let client = worker.join().unwrap();
     let close = std::thread::spawn(move || futures_executor::block_on(client.close()));
     rt.block_on(async {
         while !close.is_finished() {

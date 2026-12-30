@@ -20,7 +20,7 @@
 //! For each segment producer its task asks for, [`Links`] looks up the topic, connects, and registers the producer
 //! there. It then writes the producer's frames on that connection, hands back what the broker pushes for it, and
 //! closes it. It knows nothing of layouts: a producer is known by its segment and the generation of its registration,
-//! whatever the task follows to decide on them.
+//! whatever the task follows to decide on them. To the brokers, it has one id for good.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -40,6 +40,7 @@ use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
 use crate::conn::{ConnHandle, Push};
+use crate::error::ErrorKind;
 use crate::local::LocalClient;
 
 /// A registration under way.
@@ -47,7 +48,7 @@ type Attempt = Pin<Box<dyn Future<Output = Registered>>>;
 /// A close under way, which gives its segment and generation once done, or a disconnect, which gives none.
 type Closing = Pin<Box<dyn Future<Output = Option<(u64, u64)>>>>;
 type Pushes = Pin<Box<dyn Stream<Item = (u64, u64, Push)>>>;
-/// Where a registration in flight registered its producer id, once it did.
+/// Where a registration in flight registers its producer id, once it does.
 type Registering = Rc<RefCell<Option<(ConnHandle, u64)>>>;
 /// A registered producer: its link, the commands pushed for it, and the broker's answer.
 type Linked = (Link, mpsc::UnboundedReceiver<Push>, CommandProducerSuccess);
@@ -88,6 +89,8 @@ pub type Outcome = (u64, u64, std::result::Result<Registration, RegisterError>);
 #[allow(missing_debug_implementations, reason = "its futures and streams have no `Debug`, and nothing prints it")]
 #[derive(Default)]
 pub struct Links {
+    /// The id of each segment's producer, which it keeps for good.
+    ids: HashMap<u64, u64>,
     links: HashMap<u64, Link>,
     registrations: FuturesUnordered<Attempt>,
     /// Registrations in flight, and where they registered, once they did: to close them if the task goes before
@@ -109,11 +112,14 @@ impl Links {
         topic: String,
         command: BaseCommand,
     ) {
+        let producer_id = *self.ids.entry(segment).or_insert_with(|| client.new_producer_id());
+        // After a refused message, the registration before is linked still, under the same id.
+        self.links.remove(&segment);
         let client = client.clone();
         let registered = Rc::new(RefCell::new(None));
         self.registering.insert((segment, generation), registered.clone());
         self.registrations.push(Box::pin(async move {
-            let outcome = register(&client, &topic, generation, command, &registered).await;
+            let outcome = register(&client, &topic, generation, producer_id, command, &registered).await;
             Registered { segment, generation, outcome }
         }));
     }
@@ -209,30 +215,38 @@ impl Links {
     }
 }
 
-/// Looks up a segment's topic, connects, and registers a producer for it.
+/// Looks up a segment's topic, connects, and registers its producer there as `producer_id`.
 async fn register(
     client: &LocalClient,
     topic: &str,
     generation: u64,
+    producer_id: u64,
     mut command: BaseCommand,
     registered: &RefCell<Option<(ConnHandle, u64)>>,
 ) -> std::result::Result<Linked, RegisterError> {
     let address = client.lookup(topic).await?;
     let connection = client.connection(&address).await?;
-    let (producer_id, pushes) = connection.register(IdKind::Producer).await?;
+    let pushes = connection.register_producer(producer_id)?;
     // From here, a failure unregisters the producer id as the link drops.
     let link = Link { generation, connection, producer_id };
     command.producer.get_or_insert_default().producer_id = producer_id;
     *registered.borrow_mut() = Some((link.connection.clone(), producer_id));
-    let frame = link
+    let response = link
         .connection
         .request(move |request_id| {
             let mut command = command;
             command.producer.get_or_insert_default().request_id = request_id;
             command
         })
-        .await?;
-    let success = frame
+        .await;
+    if let Err(error) = &response
+        && error.kind() == ErrorKind::Timeout
+    {
+        // The broker may still create the producer, and one it keeps would refuse any other of its name. Java's v4
+        // producer closes it on the same connection, without waiting.
+        link.connection.send_request(move |request_id| close_command(producer_id, request_id));
+    }
+    let success = response?
         .command_view()
         .ok()
         .and_then(|c| c.producer_success.as_option().and_then(|s| s.to_owned_message().ok()))

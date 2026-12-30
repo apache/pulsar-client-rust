@@ -580,11 +580,7 @@ impl<M: Machine> Task<M> {
     /// Tells whoever waits for the subscribe how it went.
     fn subscribed(&mut self, result: std::result::Result<(), RegisterError>) {
         let subscribed = self.subscribed.take().expect("a consumer subscribes once");
-        // Nobody waits for it any more, as the subscribe was dropped: close it, before the broker gives it messages
-        // that nobody takes.
-        if subscribed.send(result.map_err(subscribe_error)).is_err() {
-            self.consumer.close();
-        }
+        let _ = subscribed.send(result.map_err(subscribe_error));
     }
 
     /// Tells whoever waits for the seek how it went. The messages it overtook go, of those that came back and those

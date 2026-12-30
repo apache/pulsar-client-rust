@@ -170,12 +170,12 @@ enum WatchState {
 }
 
 impl Watch {
-    fn new(now: Instant) -> Self {
+    fn new() -> Self {
         Self {
             state: WatchState::Closed { retry_at: None },
             opened: false,
             backoff: Backoff::default(),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
             told: None,
         }
     }
@@ -346,7 +346,7 @@ impl ClassicConsumer {
         let mut classic = Self::without_topics(options, partitioning);
         classic.next_lookup = Some(now + pattern.period);
         // The brokers watch the persistent topics only.
-        classic.watch = (pattern.listing.mode == Mode::PERSISTENT).then(|| Watch::new(now));
+        classic.watch = (pattern.listing.mode == Mode::PERSISTENT).then(Watch::new);
         let topics = pattern.pick(topics);
         classic.pattern = Some(pattern);
         classic.add_topics(topics, Some(0), now);

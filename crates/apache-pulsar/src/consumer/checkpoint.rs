@@ -254,7 +254,7 @@ async fn create_on(
             // Not from the loop's watch, which may hold an older layout: at the latest position, the segments made
             // since then would be read from their start, though they were there before the member.
             let layout = watch::latest(&client, &topic, &client.lookup(&topic).await?).await?;
-            let reader = Reader::grouped(options, start, &layout, group, name, Instant::now());
+            let reader = Reader::grouped(options, start, &layout, group, name);
             let membership = Membership::new(client.clone(), topic);
             (reader, Box::pin(futures_util::stream::pending()), Some(Box::new(membership)))
         }

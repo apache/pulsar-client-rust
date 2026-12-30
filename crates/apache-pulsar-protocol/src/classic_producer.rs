@@ -34,9 +34,10 @@
 //! - **Routing**, on a partitioned topic ([`Routing`]): a message with a key goes to its key's partition
 //!   ([`HashingScheme`]), unless the application routes messages itself; the others go to one partition, or to each in
 //!   turn.
-//! - **Once created, each producer registers again** whenever its connection goes, after its backoff, whether it has
-//!   messages to send or not, and keeps trying through the broker's refusals; its messages wait, within their send
-//!   timeout. A refusal for a backlog quota fails them first ([`ProducerOptions::classic_reconnects`]).
+//! - **Once created, each producer registers again** whenever its connection goes, or the broker refuses one of its
+//!   messages, after its backoff, whether it has messages to send or not, and keeps trying through the broker's
+//!   refusals; its messages wait, within their send timeout. A refusal for a backlog quota fails them first
+//!   ([`ProducerOptions::classic_reconnects`]).
 //! - **A terminated topic, or a newer exclusive producer that fenced it,** ends the producer on it: the messages it
 //!   holds fail, and so does every later send to it, with the same error. **A deleted topic** closes the producer on a
 //!   topic that isn't partitioned, and ends a partition's, whose later sends fail as closed. The messages it holds
@@ -441,9 +442,9 @@ impl Machine for ClassicProducer {
         self.sync(index);
     }
 
-    fn on_send_error(&mut self, segment: u64, generation: u64, error: &CommandSendError, _now: Instant) {
+    fn on_send_error(&mut self, segment: u64, generation: u64, error: &CommandSendError, now: Instant) {
         let index = segment as usize;
-        let outcome = self.partitions[index].producer.on_send_error(generation, error);
+        let outcome = self.partitions[index].producer.on_send_error(generation, error, now);
         self.sync(index);
         if let Outcome::Terminated(error) = outcome {
             self.end(index, error);

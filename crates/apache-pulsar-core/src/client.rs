@@ -29,7 +29,7 @@ use std::thread;
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
-use futures_util::future::LocalBoxFuture;
+use futures_util::future::{Either, LocalBoxFuture, select};
 use futures_util::stream::FuturesUnordered;
 
 use crate::config::ClientConfig;
@@ -165,16 +165,20 @@ impl Client {
         self.inner.loops.iter().map(|l| l.load.load(Ordering::Relaxed)).collect()
     }
 
-    /// Runs `job` on loop `index`, with that loop's local client, and returns its result.
+    /// Runs `job` on loop `index`, with that loop's local client, and returns its result. Dropped before that, as by a
+    /// timeout around it, it drops the job too: a create then closes its producer, and a subscribe its consumer.
     pub fn run_on<T, F>(&self, index: usize, job: F) -> impl Future<Output = Result<T>> + Send + 'static
     where
         T: Send + 'static,
         F: FnOnce(LocalClient) -> LocalBoxFuture<'static, Result<T>> + Send + 'static,
     {
-        let (reply, result) = oneshot::channel();
+        let (mut reply, result) = oneshot::channel();
         let job: Job = Box::new(move |client| {
             Box::pin(async move {
-                let _ = reply.send(job(client).await);
+                if let Either::Left((result, waiting)) = select(job(client), reply.cancellation()).await {
+                    drop(waiting);
+                    let _ = reply.send(result);
+                }
             })
         });
         let sent = if self.inner.closed.load(Ordering::Acquire) {

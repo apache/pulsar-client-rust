@@ -408,7 +408,7 @@ impl Machine for Producer {
     /// A `CommandSendError` for `segment`'s producer.
     fn on_send_error(&mut self, segment: u64, generation: u64, error: &CommandSendError, now: Instant) {
         let Some(slot) = self.segments.get_mut(&segment) else { return };
-        let outcome = slot.producer.on_send_error(generation, error);
+        let outcome = slot.producer.on_send_error(generation, error, now);
         self.sync(segment);
         match outcome {
             Outcome::Completed => self.after_resolution(segment, now),
@@ -569,8 +569,6 @@ impl Producer {
             None => {
                 let info = self.layout.segment(id).expect("routed to a segment of the layout");
                 let mut options = self.options.clone();
-                // Timed here, wherever the message waits (`expire`).
-                options.send_timeout = None;
                 options.name = self.options.name.as_ref().map(|name| format!("{name}-seg-{id}"));
                 if info.is_legacy() {
                     options.properties.push((V5_MANAGED_PROPERTY.0.into(), V5_MANAGED_PROPERTY.1.into()));

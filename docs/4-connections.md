@@ -66,7 +66,8 @@ scalable-topic command (C15, [3](3-protocol.md)).
 A connection that drops fails its in-flight requests with a retryable error, and tells the objects that use
 it: producers, consumers, layout watches, assignment sessions. Each object re-establishes itself (lookup,
 connect, re-register) with its own exponential backoff and jitter, and the application never sees it unless
-the operation's deadline passes (*error-model* §3, *client-behavior* §9).
+the operation's deadline passes (*error-model* §3, *client-behavior* §9). What concerns one object alone, such as a
+topic that the broker unloads or a send that it refuses, leaves the connection to the others.
 
 Concurrent reconnects to the same address share one connect attempt: the pool hands every waiter the same
 pending connection (*client-behavior* §9, coalescing).

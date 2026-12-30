@@ -618,6 +618,28 @@ fn a_partition_ends_alone() {
     assert_eq!(t.route(message("4"), 0), 4);
 }
 
+/// A partition whose broker refuses a message registers again alone, and writes the message again: the other partitions
+/// go on, and nothing asks for a disconnect.
+#[test]
+fn a_partition_registers_again_alone() {
+    let mut t = Parts::created(None, partitioning(3, by_digit()));
+    let refused = t.producer.send(message("1"), 0, t.now).unwrap();
+    t.actions();
+    let (error, message_text) = (ServerError::PersistenceError, "unloading".to_string());
+    let error = CommandSendError { sequence_id: 5, error, message: message_text, ..Default::default() };
+    t.producer.on_send_error(1, 0, &error, t.now);
+    assert!(t.actions().is_empty());
+    assert_eq!([t.route(message("0"), 0), t.route(message("2"), 0)], [0, 2]);
+    t.now = t.producer.poll_timeout().expect("a backoff");
+    t.producer.handle_timeout(t.now);
+    assert_eq!(t.actions(), [connect(1, 1)]);
+    t.register(1, 1);
+    assert_eq!(entries(&t.actions()), [(1, None)]);
+    t.receipt(1, 1, 5, 3);
+    let id = EntryId { partition: 1, ..id(3, -1, 0) };
+    assert_eq!(t.actions(), [Action::Done { send: refused, result: Ok(id) }]);
+}
+
 /// Flush writes every partition's open batch, and close closes every partition's producer: it completes once all
 /// have closed.
 #[test]

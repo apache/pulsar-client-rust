@@ -34,6 +34,7 @@ use std::time::Instant;
 
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::producer::{Action, Machine, OutgoingMessage, SendError, SendId};
+use apache_pulsar_protocol::proto::ServerError;
 use apache_pulsar_protocol::proto::base_command::Type;
 use buffa::{EnumValue, MessageView};
 use futures_channel::{mpsc, oneshot};
@@ -97,6 +98,8 @@ pub struct Task<M: Machine> {
     timer: Option<(Instant, Sleep)>,
     /// The partition count the producer asked for, being looked up.
     lookup: Option<Pin<Box<dyn Future<Output = Option<u32>>>>>,
+    /// The last registration whose sends were refused, its segment and generation: the log tells of each once.
+    refused: Option<(u64, u64)>,
 }
 
 impl<M: Machine> Task<M>
@@ -129,6 +132,7 @@ where
             closed: false,
             timer: None,
             lookup: None,
+            refused: None,
         }
     }
 
@@ -264,7 +268,16 @@ where
                 self.last_sequence.store(self.producer.last_sequence_id(), Ordering::Release);
             }
             EnumValue::Known(Type::SEND_ERROR) => {
-                self.producer.on_send_error(segment, generation, &command.send_error, now);
+                let refused = &command.send_error;
+                // A message that isn't allowed fails with the error, and a terminated topic has its own way.
+                let again = !matches!(refused.error, ServerError::NotAllowedError | ServerError::TopicTerminatedError);
+                let registration = Some((segment, generation));
+                if again && self.refused != registration {
+                    self.refused = registration;
+                    let (producer, error) = (self.producer.producer_name(), refused.error);
+                    tracing::warn!(producer, segment, ?error, "a send was refused, trying again: {}", refused.message);
+                }
+                self.producer.on_send_error(segment, generation, refused, now);
             }
             // The broker closed the producer (an unload, a terminated topic) or moved the topic: the only other
             // commands it pushes to a producer.
@@ -393,7 +406,6 @@ pub fn send_error(error: SendError) -> Error {
 #[cfg(test)]
 mod tests {
     use apache_pulsar_protocol::layout::LayoutError;
-    use apache_pulsar_protocol::proto::ServerError;
 
     use super::*;
 

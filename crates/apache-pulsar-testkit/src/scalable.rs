@@ -41,6 +41,10 @@
 //! `CommandGetLastMessageId` is answered with the segment's last message id, and with the subscription's mark-delete
 //! position: the entry before the first one not acknowledged whole.
 //!
+//! A producer's name is its own on a segment: another of that name is refused with `ProducerBusy`, but for the same one
+//! come back, of the same id, on the same connection, with a later epoch. A registration for an id that the connection
+//! has already is answered for the producer it has.
+//!
 //! A non-persistent topic keeps no message: a consumer gets each entry once, with the id `0:0`, if it has permits as it
 //! comes. There a seek does nothing, and there is no last message id.
 //!
@@ -143,15 +147,32 @@ struct Segment {
     deleted: bool,
     /// Subscriptions by name. They outlive their consumers.
     subscriptions: BTreeMap<String, Subscription>,
-    /// Producers, in registration order: `(connection, producer id, name)`.
-    producers: Vec<(ConnId, u64, String)>,
+    /// Producers, in registration order.
+    producers: Vec<Producer>,
     exclusive: bool,
-    /// Wait-for-exclusive producers queued behind the current one: `(connection, producer id, request id, name)`.
-    waiting: VecDeque<(ConnId, u64, u64, String)>,
+    /// Wait-for-exclusive producers queued behind the current one, each with its registration's request id.
+    waiting: VecDeque<(Producer, u64)>,
     /// Bumped by each exclusive producer; a producer that comes back with an older one was fenced.
     topic_epoch: u64,
     /// The highest sequence id stored per producer name, for deduplication.
     last_sequence: HashMap<String, i64>,
+}
+
+/// A producer on a segment.
+#[derive(Debug, Clone)]
+struct Producer {
+    conn: ConnId,
+    id: u64,
+    name: String,
+    /// The epoch it registered with.
+    epoch: u64,
+}
+
+impl Producer {
+    /// Whether it takes the place of `other`, which the segment has under its name (Java's `Producer.isSuccessorTo`).
+    fn succeeds(&self, other: &Self) -> bool {
+        (self.conn, self.id) == (other.conn, other.id) && self.epoch > other.epoch
+    }
 }
 
 /// A subscription on a segment, or a reader's.
@@ -264,6 +285,11 @@ pub struct World {
     pub hold_sends: bool,
     /// Errors to answer the next sends with, one each, instead of storing them.
     pub fail_sends: VecDeque<ServerError>,
+    /// While set, registrations of producers wait unanswered until [`World::release_producers`], as while the broker
+    /// creates the producer: closing the producer meanwhile discards it, and its registration never gets an answer.
+    pub hold_producers: bool,
+    /// Errors to answer the next registrations of producers with, one each, before [`World::hold_producers`].
+    pub fail_producers: VecDeque<ServerError>,
     /// While set, subscribes wait unanswered until [`World::release_subscribes`], as while the broker creates the
     /// consumer: closing the consumer meanwhile discards it, and its subscribe never gets an answer.
     pub hold_subscribes: bool,
@@ -314,6 +340,7 @@ pub struct World {
     conns: BTreeMap<ConnId, Conn>,
     held: Vec<(ConnId, BaseCommand)>,
     held_sends: Vec<(ConnId, Frame)>,
+    held_producers: Vec<(ConnId, BaseCommand)>,
     held_subscribes: Vec<(ConnId, BaseCommand)>,
     held_seeks: Vec<(ConnId, BaseCommand)>,
     held_last_message_ids: Vec<(ConnId, BaseCommand)>,
@@ -342,6 +369,8 @@ impl Default for World {
             hold_receipts: false,
             hold_sends: false,
             fail_sends: VecDeque::new(),
+            hold_producers: false,
+            fail_producers: VecDeque::new(),
             hold_subscribes: false,
             fail_subscribes: VecDeque::new(),
             fail_subscribes_to: HashMap::new(),
@@ -365,6 +394,7 @@ impl Default for World {
             conns: BTreeMap::new(),
             held: Vec::new(),
             held_sends: Vec::new(),
+            held_producers: Vec::new(),
             held_subscribes: Vec::new(),
             held_seeks: Vec::new(),
             held_last_message_ids: Vec::new(),
@@ -623,8 +653,8 @@ impl World {
             seg.waiting.clear();
             std::mem::take(&mut seg.producers)
         };
-        for (conn, producer_id, _) in producers {
-            self.close_producer(conn, producer_id);
+        for producer in producers {
+            self.close_producer(producer.conn, producer.id);
         }
         // Consumers stay, to drain it.
         self.dispatch(topic, segment);
@@ -638,8 +668,8 @@ impl World {
             seg.exclusive = false;
             std::mem::take(&mut seg.producers)
         };
-        for (conn, producer_id, _) in producers {
-            self.close_producer(conn, producer_id);
+        for producer in producers {
+            self.close_producer(producer.conn, producer.id);
         }
         for (conn, consumer_id) in self.consumers_on(topic, segment) {
             let place = self.conn(conn).consumers.remove(&consumer_id).unwrap();
@@ -648,6 +678,14 @@ impl World {
         }
         let seg = self.topic_mut(topic).segments.get_mut(&segment).expect("no such segment");
         seg.subscriptions.retain(|_, sub| !sub.reader);
+    }
+
+    /// Closes a segment's producers, with `CommandCloseProducer`, but leaves them on its topic, as a broker that lost
+    /// track of them can: each keeps its name from any other, until it comes back itself.
+    pub fn lose_producers(&mut self, topic: &str, segment: u64) {
+        for producer in self.topic(topic).segments[&segment].producers.clone() {
+            self.close_producer(producer.conn, producer.id);
+        }
     }
 
     /// Drops a sealed segment from the layout, in a new epoch, as the controller's garbage collection does once the
@@ -691,6 +729,16 @@ impl World {
         for (conn, frame) in held {
             let command = BaseCommand::decode_from_slice(&frame.command).unwrap();
             self.send(conn, &command, &frame);
+        }
+    }
+
+    /// Processes the registrations held while [`World::hold_producers`] was set, in order.
+    pub fn release_producers(&mut self) {
+        // A connection that went took its registrations with it.
+        let held: Vec<(ConnId, BaseCommand)> =
+            std::mem::take(&mut self.held_producers).into_iter().filter(|(conn, _)| self.is_open(*conn)).collect();
+        for (conn, command) in held {
+            self.add_producer(conn, &command);
         }
     }
 
@@ -740,6 +788,11 @@ impl World {
     /// The messages a subscription has not acked yet: a batch counts its indexes not acked.
     pub fn backlog(&self, topic: &str, segment: u64, subscription: &str) -> usize {
         self.topic(topic).segments[&segment].subscriptions[subscription].unacked.values().map(BTreeSet::len).sum()
+    }
+
+    /// The names of the producers on a segment, in registration order.
+    pub fn producers(&self, topic: &str, segment: u64) -> Vec<String> {
+        self.topic(topic).segments[&segment].producers.iter().map(|producer| producer.name.clone()).collect()
     }
 
     /// The consumers a subscription has: none before it exists.
@@ -811,6 +864,12 @@ impl World {
         for (conn, receipt) in std::mem::take(&mut self.held) {
             self.push(conn, receipt);
         }
+    }
+
+    /// Forgets the receipts held while [`World::hold_receipts`] was set, as if the broker lost them: the next one is
+    /// for a later message than its producer waits for.
+    pub fn lose_receipts(&mut self) {
+        self.held.clear();
     }
 
     /// The consumers on a segment: `(connection, consumer id)`.
@@ -945,7 +1004,7 @@ impl World {
         }
         for topic in self.topics.values_mut() {
             for segment in topic.segments.values_mut() {
-                segment.waiting.retain(|(c, ..)| *c != conn);
+                segment.waiting.retain(|(producer, _)| producer.conn != conn);
             }
         }
     }
@@ -986,7 +1045,7 @@ impl World {
             Type::SCALABLE_TOPIC_CLOSE => {
                 self.conn(conn).sessions.remove(&command.scalableTopicClose.session_id);
             }
-            Type::PRODUCER => self.producer(conn, &command),
+            Type::PRODUCER => self.producer(conn, command),
             Type::SEND if self.hold_sends => self.held_sends.push((conn, frame)),
             Type::SEND => self.send(conn, &command, &frame),
             Type::CLOSE_PRODUCER => {
@@ -999,12 +1058,14 @@ impl World {
                 if let Some((topic, segment)) = c.producers.remove(&close.producer_id) {
                     self.remove_producer(conn, close.producer_id, &topic, segment);
                 }
-                // Closing a queued wait-for-exclusive producer cancels it.
+                // Closing a queued wait-for-exclusive producer cancels it, and so does closing one that the broker is
+                // still creating.
                 for topic in self.topics.values_mut() {
                     for segment in topic.segments.values_mut() {
-                        segment.waiting.retain(|(c, id, ..)| (*c, *id) != (conn, close.producer_id));
+                        segment.waiting.retain(|(p, _)| (p.conn, p.id) != (conn, close.producer_id));
                     }
                 }
+                self.held_producers.retain(|(c, held)| (*c, held.producer.producer_id) != (conn, close.producer_id));
                 self.push(conn, reply::success(close.request_id));
             }
             Type::SUBSCRIBE if self.hold_subscribes || self.hold_subscribes_to.contains(&command.subscribe.topic) => {
@@ -1223,7 +1284,33 @@ impl World {
         })
     }
 
-    fn producer(&mut self, conn: ConnId, command: &BaseCommand) {
+    /// Registers a producer, or holds its registration, unless the connection has one of its id already: created, which
+    /// the broker answers for, without its last sequence id nor its topic epoch; or still being created.
+    fn producer(&mut self, conn: ConnId, command: BaseCommand) {
+        let (id, request_id) = (command.producer.producer_id, command.producer.request_id);
+        if let Some((topic, segment)) = self.conn(conn).producers.get(&id).cloned() {
+            let version = self.add_schema(&topic, command.producer.schema.as_option());
+            let producers = &self.topic(&topic).segments[&segment].producers;
+            let there = producers.iter().find(|p| (p.conn, p.id) == (conn, id)).expect("a producer of the segment");
+            let mut success = producer_success(request_id, &there.name, -1, true);
+            success.producer_success.get_or_insert_default().schema_version = version.ok();
+            return self.push(conn, success);
+        }
+        if self.held_producers.iter().any(|(c, held)| (*c, held.producer.producer_id) == (conn, id)) {
+            let message = "Producer is already present on the connection";
+            return self.push(conn, reply::error(request_id, ServerError::ServiceNotReady, message));
+        }
+        if let Some(error) = self.fail_producers.pop_front() {
+            let message = format!("the broker refused the producer: {error:?}");
+            return self.push(conn, reply::error(request_id, error, &message));
+        }
+        if self.hold_producers {
+            return self.held_producers.push((conn, command));
+        }
+        self.add_producer(conn, &command);
+    }
+
+    fn add_producer(&mut self, conn: ConnId, command: &BaseCommand) {
         let producer = &command.producer;
         let request_id = producer.request_id;
         let Some((topic, segment)) = self.find_segment(&producer.topic) else {
@@ -1260,6 +1347,7 @@ impl World {
             self.push(conn, error);
             return;
         }
+        let new = Producer { conn, id: producer.producer_id, name: name.clone(), epoch: producer.epoch.unwrap_or(0) };
         let conflict = seg.exclusive || !seg.waiting.is_empty();
         match mode {
             ProducerAccessMode::Shared if conflict => {
@@ -1273,7 +1361,7 @@ impl World {
                 return;
             }
             ProducerAccessMode::WaitForExclusive if conflict || !seg.producers.is_empty() => {
-                seg.waiting.push_back((conn, producer.producer_id, request_id, name.clone()));
+                seg.waiting.push_back((new, request_id));
                 let queued = producer_success(request_id, &name, -1, false);
                 self.push(conn, queued);
                 return;
@@ -1281,19 +1369,26 @@ impl World {
             ProducerAccessMode::ExclusiveWithFencing => {
                 let fenced = std::mem::take(&mut seg.producers);
                 seg.exclusive = false;
-                for (c, id, _) in fenced {
-                    self.close_producer(c, id);
+                for producer in fenced {
+                    self.close_producer(producer.conn, producer.id);
                 }
             }
             _ => {}
         }
         let seg = self.topics.get_mut(&topic).unwrap().segments.get_mut(&segment).unwrap();
+        if let Some(at) = seg.producers.iter().position(|there| there.name == name) {
+            if !new.succeeds(&seg.producers[at]) {
+                let message = format!("Producer with name '{name}' is already connected to topic");
+                return self.push(conn, reply::error(request_id, ServerError::ProducerBusy, &message));
+            }
+            seg.producers.remove(at);
+        }
         seg.exclusive = mode != ProducerAccessMode::Shared;
         let topic_epoch = seg.exclusive.then(|| {
             seg.topic_epoch += 1;
             seg.topic_epoch
         });
-        seg.producers.push((conn, producer.producer_id, name.clone()));
+        seg.producers.push(new);
         let last = if dedup { seg.last_sequence.get(&name).copied().unwrap_or(-1) } else { -1 };
         self.conn(conn).producers.insert(producer.producer_id, (topic, segment));
         let mut success = producer_success(request_id, &name, last, true);
@@ -1347,19 +1442,19 @@ impl World {
 
     fn remove_producer(&mut self, conn: ConnId, producer_id: u64, topic: &str, segment: u64) {
         let seg = self.topics.get_mut(topic).unwrap().segments.get_mut(&segment).unwrap();
-        seg.producers.retain(|(c, id, _)| (*c, *id) != (conn, producer_id));
+        seg.producers.retain(|p| (p.conn, p.id) != (conn, producer_id));
         let alone = seg.producers.is_empty();
         seg.exclusive &= !alone;
         // The first wait-for-exclusive producer in line gets the topic, once nobody has it.
-        let Some((c, id, request_id, name)) = (if alone { seg.waiting.pop_front() } else { None }) else { return };
+        let Some((next, request_id)) = (if alone { seg.waiting.pop_front() } else { None }) else { return };
         seg.exclusive = true;
         seg.topic_epoch += 1;
         let topic_epoch = seg.topic_epoch;
-        seg.producers.push((c, id, name.clone()));
-        self.conn(c).producers.insert(id, (topic.to_string(), segment));
-        let mut success = producer_success(request_id, &name, -1, true);
+        seg.producers.push(next.clone());
+        self.conn(next.conn).producers.insert(next.id, (topic.to_string(), segment));
+        let mut success = producer_success(request_id, &next.name, -1, true);
         success.producer_success.get_or_insert_default().topic_epoch = Some(topic_epoch);
-        self.push(c, success);
+        self.push(next.conn, success);
     }
 
     fn send(&mut self, conn: ConnId, command: &BaseCommand, frame: &Frame) {

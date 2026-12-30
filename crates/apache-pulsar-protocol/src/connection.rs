@@ -131,7 +131,7 @@ pub enum State {
 /// The kinds of id a connection allocates. Each kind has its own sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdKind {
-    /// `producer_id`.
+    /// `producer_id`. A producer keeps its own on every connection, so its client gives it one, not a connection.
     Producer,
     /// `consumer_id`, shared by segment consumers and assignment sessions so that they never collide.
     Consumer,

@@ -626,7 +626,8 @@ fn a_reader_that_keeps_failing_gets_one_retry_at_a_time() {
         h.advance(retry);
         assert_eq!(h.subscribes[&1], attempt);
     }
-    assert!(delays[0] < delays[1] && delays[1] < delays[2], "{delays:?}");
+    // About twice as long each time, though the other child's reader subscribed meanwhile.
+    assert!(delays.windows(2).all(|pair| pair[1] > pair[0].mul_f64(1.5)), "{delays:?}");
     assert_eq!(h.consumer.poll_timeout(), None);
 }
 

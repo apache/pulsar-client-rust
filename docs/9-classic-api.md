@@ -140,11 +140,12 @@ Java's v4 client is the reference wherever this document says nothing else, as J
   `ProducerImpl` has them.
 - **Registration** as in Java's v4 `ProducerImpl`. `create` completes once the broker registers the producer, and
   fails if the broker refuses it, or if it keeps failing with errors worth retrying past the operation timeout. Once
-  created, the producer registers again whenever its connection goes, after a backoff, whether it has messages to
-  send or not, and keeps trying through the broker's refusals; its messages wait, within their send timeout, unless
-  the refusal is for a backlog quota, which fails them. A terminated topic, or a newer exclusive producer that fences
-  it out, ends it: what it holds fails, and so does every later send, with that error. A deleted topic closes it, and
-  what it holds fails with the broker's error, where Java's fails as closed.
+  created, the producer registers again whenever its connection goes, or the broker refuses a send
+  ([5](5-segment-engine.md) §2), after a backoff, whether it has messages to send or not, and keeps trying through the
+  broker's refusals; its messages wait, within their send timeout, unless the refusal is for a backlog quota, which
+  fails them. A terminated topic, or a newer exclusive producer that fences it out, ends it: what it holds fails, and
+  so does every later send, with that error. A deleted topic closes it, and what it holds fails with the broker's
+  error, where Java's fails as closed.
   `apache-pulsar`'s segment producers differ: one with nothing to send registers again with its next message, and
   a refusal fails the messages waiting ([5](5-segment-engine.md) §1).
 - **Entries as Java v4 writes them** (§12, question 8). A lone message is a plain entry, with batch index -1 in its
