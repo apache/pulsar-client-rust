@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use apache_pulsar_protocol::connection::IdKind;
 use apache_pulsar_protocol::producer::RegisterError;
@@ -44,7 +44,8 @@ use crate::local::LocalClient;
 
 /// A registration under way.
 type Attempt = Pin<Box<dyn Future<Output = Registered>>>;
-type Closing = Pin<Box<dyn Future<Output = (u64, u64)>>>;
+/// A close under way, which gives its segment and generation once done, or a disconnect, which gives none.
+type Closing = Pin<Box<dyn Future<Output = Option<(u64, u64)>>>>;
 type Pushes = Pin<Box<dyn Stream<Item = (u64, u64, Push)>>>;
 /// Where a registration in flight registered its producer id, once it did.
 type Registering = Rc<RefCell<Option<(ConnHandle, u64)>>>;
@@ -144,7 +145,13 @@ impl Links {
 
     /// A close that the broker answered, or whose connection went, with its segment and generation.
     pub fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, u64)>> {
-        self.closes.poll_next_unpin(cx)
+        loop {
+            let Some(closed) = ready!(self.closes.poll_next_unpin(cx)) else { return Poll::Ready(None) };
+            // The producers of a connection that ended with a disconnect hear about it from their pushes.
+            if closed.is_some() {
+                return Poll::Ready(closed);
+            }
+        }
     }
 
     /// Whether a close or a disconnect is still under way.
@@ -174,7 +181,7 @@ impl Links {
             // Its receipts keep coming until the answer: the broker answers once its pending writes are done.
             let producer_id = link.producer_id;
             let _ = link.connection.request(move |request_id| close_command(producer_id, request_id)).await;
-            (segment, generation)
+            Some((segment, generation))
         }));
     }
 
@@ -186,7 +193,7 @@ impl Links {
         let connection = link.connection.clone();
         self.closes.push(Box::pin(async move {
             connection.close().await;
-            (u64::MAX, u64::MAX)
+            None
         }));
     }
 
