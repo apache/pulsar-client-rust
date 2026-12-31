@@ -1394,6 +1394,30 @@ fn the_thread_safe_client_subscribes_on_its_loops() {
     assert_eq!(server.received(Type::CLOSE_CONSUMER), 1);
 }
 
+/// The thread-safe client's builders, and the futures of their `create` and `subscribe`, can move to another thread, as
+/// `tokio::spawn` asks.
+#[allow(dead_code)]
+fn builders_and_their_futures_are_send(client: &PulsarClient) {
+    fn send<T: Send + 'static>(_: T) {}
+    send(client.new_producer(Schema::string()));
+    send(client.new_producer(Schema::string()).create());
+    send(client.new_consumer(Schema::string()));
+    send(client.new_consumer(Schema::string()).subscribe());
+    send(client.new_reader(Schema::string()));
+    send(client.new_reader(Schema::string()).create());
+}
+
+/// The local API's producers, consumers, readers and client builder can move to another thread too. Only its client,
+/// and that client's builders of producers, consumers and readers, stay on one.
+#[test]
+fn local_handles_are_send_and_sync() {
+    fn check<T: Send + Sync + 'static>() {}
+    check::<local::Producer<String>>();
+    check::<local::Consumer<String>>();
+    check::<local::Reader<String>>();
+    check::<crate::ClientBuilder<crate::Local>>();
+}
+
 /// The blocking API's consumer does all the thread-safe one does, blocking.
 #[test]
 fn the_blocking_api_consumes() {

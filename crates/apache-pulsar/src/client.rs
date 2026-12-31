@@ -37,6 +37,20 @@ use crate::producer::ProducerBuilder;
 use crate::schema::Schema;
 
 /// A Pulsar client. `Send + Sync`, and cheap to clone: clones are the same client.
+///
+/// Its futures, and those of its producers and consumers, run on any executor and are `Send`, as its builders are: a
+/// task that the application spawns can create producers and consumers, and use them, with a clone of the client.
+///
+/// ```no_run
+/// # use apache_pulsar::{PulsarClient, Schema};
+/// # async fn publish(client: &PulsarClient) {
+/// let client = client.clone();
+/// let stored = tokio::spawn(async move {
+///     let producer = client.new_producer(Schema::string()).topic("topic://acme/orders/events").create().await?;
+///     producer.send("hello".to_string()).await
+/// });
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct PulsarClient {
     core: Client,

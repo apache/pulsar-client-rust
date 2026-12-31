@@ -41,7 +41,7 @@ use compio::runtime::JoinHandle;
 use compio::tls::TlsAcceptor;
 
 use crate::error::ErrorKind;
-use crate::{PulsarClient, TlsPolicy, Token, local};
+use crate::{PulsarClient, Schema, TlsPolicy, Token, local};
 
 mod clients;
 mod driver;
@@ -549,6 +549,33 @@ fn thread_safe_client_runs_on_its_loops_from_any_executor() {
 fn client_is_send_and_sync() {
     fn check<T: Send + Sync + Clone + 'static>() {}
     check::<PulsarClient>();
+}
+
+/// The thread-safe client's builders, and the futures of their `create` and `subscribe`, can move to another thread, as
+/// `tokio::spawn` asks.
+#[allow(dead_code)]
+fn builders_and_their_futures_are_send(client: &PulsarClient) {
+    fn send<T: Send + 'static>(_: T) {}
+    send(client.new_producer(Schema::string()));
+    send(client.new_producer(Schema::string()).create());
+    send(client.new_queue_consumer(Schema::string()));
+    send(client.new_queue_consumer(Schema::string()).subscribe());
+    send(client.new_stream_consumer(Schema::string()));
+    send(client.new_stream_consumer(Schema::string()).subscribe());
+    send(client.new_checkpoint_consumer(Schema::string()));
+    send(client.new_checkpoint_consumer(Schema::string()).create());
+}
+
+/// The local API's producers, consumers and client builder can move to another thread too. Only its client, and that
+/// client's builders of producers and consumers, stay on one.
+#[test]
+fn local_handles_are_send_and_sync() {
+    fn check<T: Send + Sync + 'static>() {}
+    check::<local::Producer<String>>();
+    check::<local::QueueConsumer<String>>();
+    check::<local::StreamConsumer<String>>();
+    check::<local::CheckpointConsumer<String>>();
+    check::<crate::ClientBuilder<crate::Local>>();
 }
 
 /// A TLS acceptor with a certificate for `localhost` and `127.0.0.1`, and a file with that certificate to trust.

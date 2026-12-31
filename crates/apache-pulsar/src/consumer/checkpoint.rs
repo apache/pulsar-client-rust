@@ -37,7 +37,7 @@ use crate::client::{LoopSlot, PulsarClient};
 use crate::config::{Blocking, Local, ThreadSafe};
 use crate::error::Result;
 use crate::local;
-use crate::producer::{ApiClient, normalize_topic};
+use crate::producer::normalize_topic;
 use crate::schema::{Schema, SchemaInfo};
 use crate::watch;
 
@@ -45,10 +45,9 @@ use crate::watch;
 /// for the client.
 #[must_use = "a builder does nothing until `create` is awaited"]
 pub struct CheckpointConsumerBuilder<T, Api = ThreadSafe> {
-    client: ApiClient,
+    client: Api,
     schema: Schema<T>,
     settings: Settings,
-    _api: PhantomData<Api>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +163,7 @@ fn reader_subscription() -> String {
 
 impl<T: 'static> CheckpointConsumerBuilder<T, ThreadSafe> {
     pub(crate) fn new(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: ThreadSafe(client), schema, settings: Settings::default() }
     }
 
     /// Creates the consumer, on the client's least loaded event loop, with a reader on every segment of the topic, or,
@@ -185,8 +184,7 @@ impl<T: 'static> CheckpointConsumerBuilder<T, ThreadSafe> {
     ///   regular `persistent://` topic until the topic migrates.
     /// - [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed): the client is closed.
     pub async fn create(mut self) -> Result<CheckpointConsumer<T>> {
-        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
-        let client = client.clone();
+        let ThreadSafe(client) = self.client.clone();
         let (topic, options, start, member) = self.options(client.operation_timeout())?;
         let (slot, index) = client.place();
         let link = client
@@ -198,7 +196,7 @@ impl<T: 'static> CheckpointConsumerBuilder<T, ThreadSafe> {
 
 impl<T: 'static> CheckpointConsumerBuilder<T, Blocking> {
     pub(crate) fn new_blocking(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: Blocking(client), schema, settings: Settings::default() }
     }
 
     /// Creates the consumer, on the client's least loaded event loop, and blocks until every segment's reader is
@@ -209,10 +207,9 @@ impl<T: 'static> CheckpointConsumerBuilder<T, Blocking> {
     /// As the thread-safe API's `create`, above.
     pub fn create(self) -> Result<crate::blocking::CheckpointConsumer<T>> {
         let builder = CheckpointConsumerBuilder::<T, ThreadSafe> {
-            client: self.client,
+            client: ThreadSafe(self.client.0),
             schema: self.schema,
             settings: self.settings,
-            _api: PhantomData,
         };
         futures_executor::block_on(builder.create()).map(crate::blocking::CheckpointConsumer::new)
     }
@@ -220,7 +217,7 @@ impl<T: 'static> CheckpointConsumerBuilder<T, Blocking> {
 
 impl<T: 'static> CheckpointConsumerBuilder<T, Local> {
     pub(crate) fn new_local(client: local::PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::Local(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: Local(client), schema, settings: Settings::default() }
     }
 
     /// Creates the consumer, on the local client's loop, with a reader on every segment of the topic, or, in a group,
@@ -230,8 +227,7 @@ impl<T: 'static> CheckpointConsumerBuilder<T, Local> {
     ///
     /// As the thread-safe API's `create`, above.
     pub async fn create(mut self) -> Result<CheckpointConsumer<T, Local>> {
-        let ApiClient::Local(client) = &self.client else { unreachable!() };
-        let client = client.clone();
+        let Local(client) = self.client.clone();
         let (topic, options, start, member) = self.options(client.operation_timeout())?;
         let link = create_on(client, topic, options, start, member).await?;
         Ok(CheckpointConsumer::from_link(link, self.schema, self.settings.consumer_name, None))
@@ -279,7 +275,7 @@ async fn create_on(
 pub struct CheckpointConsumer<T, Api = ThreadSafe> {
     shared: Arc<Shared>,
     schema: Schema<T>,
-    _api: PhantomData<Api>,
+    _api: PhantomData<fn() -> Api>,
 }
 
 struct Shared {

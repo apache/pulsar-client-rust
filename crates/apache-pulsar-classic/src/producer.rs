@@ -39,17 +39,10 @@ use crate::{CompressionType, Error, ErrorKind, MessageId, ProducerAccessMode, Pu
 /// client. The settings and their defaults are Java's v4 `ProducerBuilder`'s.
 #[must_use = "a builder does nothing until `create` is called"]
 pub struct ProducerBuilder<T, Api = ThreadSafe> {
-    client: ApiClient,
+    client: Api,
     schema: Schema<T>,
     settings: Settings,
     router: Option<Box<dyn MessageRouter>>,
-    _api: PhantomData<Api>,
-}
-
-/// The client a builder creates its producer or its consumer with.
-pub(crate) enum ApiClient {
-    ThreadSafe(PulsarClient),
-    Local(local::PulsarClient),
 }
 
 #[derive(Debug, Clone)]
@@ -327,8 +320,7 @@ impl RoutingSettings {
 
 impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     pub(crate) fn new(client: PulsarClient, schema: Schema<T>) -> Self {
-        let client = ApiClient::ThreadSafe(client);
-        Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
+        Self { client: ThreadSafe(client), schema, settings: Settings::default(), router: None }
     }
 
     /// Creates the producer, on the client's least loaded event loop, once the broker has registered it. Dropping the
@@ -351,7 +343,7 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     pub async fn create(mut self) -> Result<Producer<T>> {
         let topic = normalize_topic(self.settings.topic.as_deref())?;
         let routing = self.routing()?;
-        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
+        let ThreadSafe(client) = &self.client;
         let options = self.options(client.core.operation_timeout())?;
         let block = self.settings.block_if_queue_full;
         let (slot, index) = client.core.place();
@@ -366,8 +358,7 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
 
 impl<T: 'static> ProducerBuilder<T, Blocking> {
     pub(crate) fn new_blocking(client: PulsarClient, schema: Schema<T>) -> Self {
-        let client = ApiClient::ThreadSafe(client);
-        Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
+        Self { client: Blocking(client), schema, settings: Settings::default(), router: None }
     }
 
     /// Creates the producer, on the client's least loaded event loop, and blocks until the broker has registered it.
@@ -377,11 +368,10 @@ impl<T: 'static> ProducerBuilder<T, Blocking> {
     /// As the thread-safe API's `create`, above.
     pub fn create(self) -> Result<crate::blocking::Producer<T>> {
         let builder = ProducerBuilder::<T, ThreadSafe> {
-            client: self.client,
+            client: ThreadSafe(self.client.0),
             schema: self.schema,
             settings: self.settings,
             router: self.router,
-            _api: PhantomData,
         };
         futures_executor::block_on(builder.create()).map(crate::blocking::Producer::new)
     }
@@ -389,8 +379,7 @@ impl<T: 'static> ProducerBuilder<T, Blocking> {
 
 impl<T: 'static> ProducerBuilder<T, Local> {
     pub(crate) fn new_local(client: local::PulsarClient, schema: Schema<T>) -> Self {
-        let client = ApiClient::Local(client);
-        Self { client, schema, settings: Settings::default(), router: None, _api: PhantomData }
+        Self { client: Local(client), schema, settings: Settings::default(), router: None }
     }
 
     /// Creates the producer, on the local client's loop, once the broker has registered it.
@@ -401,7 +390,7 @@ impl<T: 'static> ProducerBuilder<T, Local> {
     pub async fn create(mut self) -> Result<local::Producer<T>> {
         let topic = normalize_topic(self.settings.topic.as_deref())?;
         let routing = self.routing()?;
-        let ApiClient::Local(client) = &self.client else { unreachable!() };
+        let Local(client) = &self.client;
         let options = self.options(client.core().operation_timeout())?;
         let block = self.settings.block_if_queue_full;
         let handle = create_on(client.core(), topic.clone(), options, routing, block).await?;
@@ -433,7 +422,7 @@ async fn create_on(
 pub struct Producer<T, Api = ThreadSafe> {
     shared: Arc<Shared>,
     schema: Schema<T>,
-    _api: PhantomData<Api>,
+    _api: PhantomData<fn() -> Api>,
 }
 
 struct Shared {

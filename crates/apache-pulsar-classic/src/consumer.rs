@@ -45,7 +45,7 @@ use futures_util::future::try_join_all;
 
 use crate::config::{Blocking, Local, ThreadSafe};
 use crate::pattern::TopicsPattern;
-use crate::producer::{ApiClient, invalid, millis, normalize_topic};
+use crate::producer::{invalid, millis, normalize_topic};
 use crate::reader::Reading;
 use crate::{Error, ErrorKind, MessageId, PulsarClient, Result, Schema, local};
 
@@ -136,11 +136,10 @@ pub trait ConsumerEventListener: Send + 'static {
 /// client. The settings and their defaults are Java's v4 `ConsumerBuilder`'s; `subscribe` checks them.
 #[must_use = "a builder does nothing until `subscribe` is called"]
 pub struct ConsumerBuilder<T, Api = ThreadSafe> {
-    client: ApiClient,
+    client: Api,
     schema: Schema<T>,
     settings: Settings,
     listener: Option<Box<dyn ConsumerEventListener>>,
-    _api: PhantomData<Api>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,8 +213,8 @@ impl<T, Api> std::fmt::Debug for ConsumerBuilder<T, Api> {
 }
 
 impl<T: 'static, Api> ConsumerBuilder<T, Api> {
-    fn with(client: ApiClient, schema: Schema<T>) -> Self {
-        Self { client, schema, settings: Settings::default(), listener: None, _api: PhantomData }
+    fn with(client: Api, schema: Schema<T>) -> Self {
+        Self { client, schema, settings: Settings::default(), listener: None }
     }
 
     /// A topic to consume: `persistent://tenant/namespace/name` or `non-persistent://tenant/namespace/name`. The short
@@ -609,7 +608,7 @@ fn random_name() -> String {
 
 impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     pub(crate) fn new(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self::with(ApiClient::ThreadSafe(client), schema)
+        Self::with(ThreadSafe(client), schema)
     }
 
     /// Subscribes, on the client's least loaded event loop, and completes once the brokers have taken the consumer: on
@@ -636,7 +635,7 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     ///   failing with errors worth retrying.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.
     pub async fn subscribe(mut self) -> Result<Consumer<T>> {
-        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
+        let ThreadSafe(client) = &self.client;
         let (topics, options) = self.options(client.core.operation_timeout())?;
         let (partitioning, listener, reading) = (self.partitioning(), self.listener.take(), self.settings.reading);
         let (slot, index) = client.core.place();
@@ -650,7 +649,7 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
 
 impl<T: 'static> ConsumerBuilder<T, Blocking> {
     pub(crate) fn new_blocking(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self::with(ApiClient::ThreadSafe(client), schema)
+        Self::with(Blocking(client), schema)
     }
 
     /// Subscribes, on the client's least loaded event loop, and blocks until the brokers have taken the consumer: on
@@ -661,11 +660,10 @@ impl<T: 'static> ConsumerBuilder<T, Blocking> {
     /// As the thread-safe API's `subscribe`, above.
     pub fn subscribe(self) -> Result<crate::blocking::Consumer<T>> {
         let builder = ConsumerBuilder::<T, ThreadSafe> {
-            client: self.client,
+            client: ThreadSafe(self.client.0),
             schema: self.schema,
             settings: self.settings,
             listener: self.listener,
-            _api: PhantomData,
         };
         futures_executor::block_on(builder.subscribe()).map(crate::blocking::Consumer::new)
     }
@@ -673,7 +671,7 @@ impl<T: 'static> ConsumerBuilder<T, Blocking> {
 
 impl<T: 'static> ConsumerBuilder<T, Local> {
     pub(crate) fn new_local(client: local::PulsarClient, schema: Schema<T>) -> Self {
-        Self::with(ApiClient::Local(client), schema)
+        Self::with(Local(client), schema)
     }
 
     /// Subscribes, on the local client's loop, and completes once the brokers have taken the consumer: on every topic,
@@ -683,7 +681,7 @@ impl<T: 'static> ConsumerBuilder<T, Local> {
     ///
     /// As the thread-safe API's `subscribe`, above.
     pub async fn subscribe(mut self) -> Result<local::Consumer<T>> {
-        let ApiClient::Local(client) = &self.client else { unreachable!() };
+        let Local(client) = &self.client;
         let (topics, options) = self.options(client.core().operation_timeout())?;
         let (partitioning, listener, reading) = (self.partitioning(), self.listener.take(), self.settings.reading);
         let (handle, names) = subscribe_on(client.core(), topics, options, partitioning, listener, reading).await?;
@@ -769,7 +767,7 @@ impl Names {
 pub struct Consumer<T, Api = ThreadSafe> {
     shared: Arc<Shared>,
     schema: Schema<T>,
-    _api: PhantomData<Api>,
+    _api: PhantomData<fn() -> Api>,
 }
 
 struct Shared {

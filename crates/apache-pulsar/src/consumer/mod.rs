@@ -42,7 +42,7 @@ use crate::config::{Blocking, Local, ThreadSafe, bounded};
 use crate::error::{Error, ErrorKind, Result};
 use crate::local;
 use crate::message_id::MessageId;
-use crate::producer::{ApiClient, normalize_topic};
+use crate::producer::normalize_topic;
 use crate::schema::{Schema, SchemaInfo};
 
 /// Where a new subscription starts on each segment (*client-api* §4).
@@ -60,10 +60,9 @@ pub enum SubscriptionInitialPosition {
 /// client.
 #[must_use = "a builder does nothing until `subscribe` is awaited"]
 pub struct QueueConsumerBuilder<T, Api = ThreadSafe> {
-    client: ApiClient,
+    client: Api,
     schema: Schema<T>,
     settings: Settings,
-    _api: PhantomData<Api>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +226,7 @@ fn invalid(message: &str) -> Error {
 
 impl<T: 'static> QueueConsumerBuilder<T, ThreadSafe> {
     pub(crate) fn new(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: ThreadSafe(client), schema, settings: Settings::default() }
     }
 
     /// Subscribes, on the client's least loaded event loop, to every segment of the topic.
@@ -247,7 +246,7 @@ impl<T: 'static> QueueConsumerBuilder<T, ThreadSafe> {
     ///   [`Connect`](ErrorKind::Connect): the broker that serves the topic can't be reached.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.
     pub async fn subscribe(self) -> Result<QueueConsumer<T>> {
-        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
+        let ThreadSafe(client) = &self.client;
         let (topic, options) = self.options(client.operation_timeout())?;
         let (slot, index) = client.place();
         let link = client
@@ -259,7 +258,7 @@ impl<T: 'static> QueueConsumerBuilder<T, ThreadSafe> {
 
 impl<T: 'static> QueueConsumerBuilder<T, Blocking> {
     pub(crate) fn new_blocking(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: Blocking(client), schema, settings: Settings::default() }
     }
 
     /// Subscribes, on the client's least loaded event loop, and blocks until every segment is subscribed.
@@ -269,10 +268,9 @@ impl<T: 'static> QueueConsumerBuilder<T, Blocking> {
     /// As the thread-safe API's `subscribe`, above.
     pub fn subscribe(self) -> Result<crate::blocking::QueueConsumer<T>> {
         let builder = QueueConsumerBuilder::<T, ThreadSafe> {
-            client: self.client,
+            client: ThreadSafe(self.client.0),
             schema: self.schema,
             settings: self.settings,
-            _api: PhantomData,
         };
         futures_executor::block_on(builder.subscribe()).map(crate::blocking::QueueConsumer::new)
     }
@@ -280,7 +278,7 @@ impl<T: 'static> QueueConsumerBuilder<T, Blocking> {
 
 impl<T: 'static> QueueConsumerBuilder<T, Local> {
     pub(crate) fn new_local(client: local::PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::Local(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: Local(client), schema, settings: Settings::default() }
     }
 
     /// Subscribes, on the local client's loop, to every segment of the topic.
@@ -289,7 +287,7 @@ impl<T: 'static> QueueConsumerBuilder<T, Local> {
     ///
     /// As the thread-safe API's `subscribe`, above.
     pub async fn subscribe(self) -> Result<QueueConsumer<T, Local>> {
-        let ApiClient::Local(client) = &self.client else { unreachable!() };
+        let Local(client) = &self.client;
         let (topic, options) = self.options(client.operation_timeout())?;
         let link = subscribe_on(client.clone(), topic, options).await?;
         Ok(QueueConsumer::from_link(link, self.schema, self.settings, None))
@@ -327,7 +325,7 @@ async fn subscribe_on(
 pub struct QueueConsumer<T, Api = ThreadSafe> {
     shared: Arc<Shared>,
     schema: Schema<T>,
-    _api: PhantomData<Api>,
+    _api: PhantomData<fn() -> Api>,
 }
 
 struct Shared {

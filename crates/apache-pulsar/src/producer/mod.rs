@@ -112,16 +112,9 @@ impl CompressionPolicy {
 /// Builds a producer: `client.new_producer(schema)`. `Api` is [`ThreadSafe`] or [`Local`], as for the client.
 #[must_use = "a builder does nothing until `create` is awaited"]
 pub struct ProducerBuilder<T, Api = ThreadSafe> {
-    client: ApiClient,
+    client: Api,
     schema: Schema<T>,
     settings: Settings,
-    _api: PhantomData<Api>,
-}
-
-/// The client a builder creates its producer or consumer with.
-pub(crate) enum ApiClient {
-    ThreadSafe(PulsarClient),
-    Local(local::PulsarClient),
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +241,7 @@ impl<T: 'static, Api> ProducerBuilder<T, Api> {
 
 impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     pub(crate) fn new(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: ThreadSafe(client), schema, settings: Settings::default() }
     }
 
     /// Creates the producer, on the client's least loaded event loop, once the topic's layout is known. A Shared
@@ -269,7 +262,7 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     ///   operation timeout; [`Connect`](ErrorKind::Connect): the broker that serves the topic can't be reached.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.
     pub async fn create(self) -> Result<Producer<T>> {
-        let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };
+        let ThreadSafe(client) = &self.client;
         let topic = normalize_topic(self.settings.topic.as_deref())?;
         let (slot, index) = client.place();
         let options = self.options(client.operation_timeout())?;
@@ -283,7 +276,7 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
 
 impl<T: 'static> ProducerBuilder<T, Blocking> {
     pub(crate) fn new_blocking(client: PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::ThreadSafe(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: Blocking(client), schema, settings: Settings::default() }
     }
 
     /// Creates the producer, on the client's least loaded event loop, and blocks until it is ready.
@@ -293,10 +286,9 @@ impl<T: 'static> ProducerBuilder<T, Blocking> {
     /// As the thread-safe API's `create`, above.
     pub fn create(self) -> Result<crate::blocking::Producer<T>> {
         let builder = ProducerBuilder::<T, ThreadSafe> {
-            client: self.client,
+            client: ThreadSafe(self.client.0),
             schema: self.schema,
             settings: self.settings,
-            _api: PhantomData,
         };
         futures_executor::block_on(builder.create()).map(crate::blocking::Producer::new)
     }
@@ -304,7 +296,7 @@ impl<T: 'static> ProducerBuilder<T, Blocking> {
 
 impl<T: 'static> ProducerBuilder<T, Local> {
     pub(crate) fn new_local(client: local::PulsarClient, schema: Schema<T>) -> Self {
-        Self { client: ApiClient::Local(client), schema, settings: Settings::default(), _api: PhantomData }
+        Self { client: Local(client), schema, settings: Settings::default() }
     }
 
     /// Creates the producer, on the local client's loop.
@@ -313,7 +305,7 @@ impl<T: 'static> ProducerBuilder<T, Local> {
     ///
     /// As the thread-safe API's `create`, above.
     pub async fn create(self) -> Result<Producer<T, Local>> {
-        let ApiClient::Local(client) = &self.client else { unreachable!() };
+        let Local(client) = &self.client;
         let topic = normalize_topic(self.settings.topic.as_deref())?;
         let options = self.options(client.operation_timeout())?;
         let (handle, topic) = create_on(client.clone(), topic, options, self.settings.block_if_queue_full).await?;
@@ -343,7 +335,7 @@ async fn create_on(
 pub struct Producer<T, Api = ThreadSafe> {
     shared: Arc<Shared>,
     schema: Schema<T>,
-    _api: PhantomData<Api>,
+    _api: PhantomData<fn() -> Api>,
 }
 
 struct Shared {
