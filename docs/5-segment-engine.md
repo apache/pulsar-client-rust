@@ -246,6 +246,11 @@ the messages it has in and the acks waiting to go out, which are from before.
 - Until the answer, the acks wait: after a seek that the broker did, they would acknowledge messages it delivers again.
   If the seek fails, they go out. A 5.0.1 broker can answer the consumer's next subscribe before the seek. That
   subscription then gets neither acks nor permits until the answer.
+- A broker under load can answer a seek to a publish time before it closes the consumer, as 4.0.14 and 5.0.1 do: it
+  looks for that position on another thread, which leaves the close for the connection's thread to send, and that thread
+  can come to the answer first. A consumer goes on from the new position all the same, as the broker has it. Only what
+  it asks of the broker before the close comes, such as its last message ids, can fail, as in Java. A classic reader
+  (§4) has to learn its position from its next subscription, so its seek waits for the close.
 - The broker starts again at the entry of the message that the seek names. So the consumer leaves out what that entry
   has up to the message, or before it if its start is inclusive, as Java's does: it counts as taken, and isn't
   acknowledged. Only the consumer that seeks does: another one of the subscription gets those messages.

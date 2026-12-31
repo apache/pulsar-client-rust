@@ -170,7 +170,11 @@ impl World {
         for (conn, id) in closed {
             let place = self.conn(conn).consumers.remove(&id).expect("a consumer of the connection");
             self.take_off(conn, id, &place);
-            self.push(conn, consumer_closed(id));
+            if self.hold_closes {
+                self.held_closes.push((conn, consumer_closed(id)));
+            } else {
+                self.push(conn, consumer_closed(id));
+            }
         }
         let entries = &self.topics[topic].segments[&segment].entries[start..];
         let unacked = entries.iter().map(|e| (e.entry_id, batch_indexes(e))).collect();

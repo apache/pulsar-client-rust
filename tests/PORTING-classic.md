@@ -1315,6 +1315,9 @@ New tests, in the part named:
     `a_broker_that_doesnt_tell_where_the_subscription_is_fails_the_ask`, API
     `a_seek_ends_once_the_broker_tells_where_it_led`; or that closes or seeks before: engine
     `a_classic_reader_can_close_or_seek_before_it_knows_its_place`;
+  - a seek that the broker answers before it closes the reader's consumer: engine
+    `a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told`, API
+    `a_seek_waits_for_the_close_that_its_answer_overtook`;
   - the place that the broker keeps for one that seeks: simulated broker
     `a_readers_subscription_waits_for_it_after_a_seek`;
   - an inclusive one at the latest position, for which messages were sent since: API
