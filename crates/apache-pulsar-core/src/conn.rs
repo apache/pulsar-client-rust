@@ -65,6 +65,11 @@ enum Command {
         sink: mpsc::UnboundedSender<Push>,
         reply: oneshot::Sender<u64>,
     },
+    /// Routes the commands pushed for the producer `id`, which its client gave it, to `sink`.
+    RegisterProducer {
+        id: u64,
+        sink: mpsc::UnboundedSender<Push>,
+    },
     Unregister {
         kind: IdKind,
         id: u64,
@@ -133,7 +138,8 @@ impl ConnHandle {
 
     /// Allocates an id of `kind` on this connection, and returns it with the commands the broker pushes for it.
     /// After the connection closes, the receiver gets [`Push::Closed`] and ends. Ids are per connection: an owner
-    /// that moves to another connection registers again there.
+    /// that moves to another connection registers again there. A producer has its id from its client instead
+    /// ([`ConnHandle::register_producer`]).
     pub async fn register(&self, kind: IdKind) -> Result<(u64, mpsc::UnboundedReceiver<Push>)> {
         let (sink, pushes) = mpsc::unbounded();
         let (reply, id) = oneshot::channel();
@@ -142,7 +148,16 @@ impl ConnHandle {
         Ok((id, pushes))
     }
 
-    /// Stops routing the commands pushed for `id`. The id is not reused.
+    /// Returns the commands the broker pushes on this connection for the producer `id`, as [`ConnHandle::register`]
+    /// does. A producer keeps its id, on each connection that it registers on
+    /// ([`LocalClient::new_producer_id`](crate::local::LocalClient::new_producer_id)).
+    pub fn register_producer(&self, id: u64) -> Result<mpsc::UnboundedReceiver<Push>> {
+        let (sink, pushes) = mpsc::unbounded();
+        self.inner.commands.unbounded_send(Command::RegisterProducer { id, sink }).map_err(not_connected)?;
+        Ok(pushes)
+    }
+
+    /// Stops routing the commands pushed for `id`. Only a producer uses its id again, once it registers again.
     pub fn unregister(&self, kind: IdKind, id: u64) {
         let _ = self.inner.commands.unbounded_send(Command::Unregister { kind, id });
     }
@@ -314,6 +329,9 @@ impl Driver {
                     let id = self.connection.allocate_id(kind);
                     self.owners.insert((kind, id), sink);
                     let _ = reply.send(id);
+                }
+                Some(Command::RegisterProducer { id, sink }) => {
+                    self.owners.insert((IdKind::Producer, id), sink);
                 }
                 Some(Command::Unregister { kind, id }) => {
                     self.owners.remove(&(kind, id));

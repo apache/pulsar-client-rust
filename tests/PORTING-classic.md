@@ -22,8 +22,8 @@ under the License.
 The classic crate's tests port the scenarios of the Java v4 client's tests, as [`PORTING.md`](PORTING.md) ports the V5
 client's ([9](../docs/9-classic-api.md) §9), and the Go client's where Go has the cleaner test of the same behaviour.
 This file maps the consumer's, which step 3 of [PLAN.md](../PLAN.md) ports in nine parts, each porting its own rows,
-and those of several topics and of the reader, which step 4 ports in seven. The rest of Java's v4 tests are mapped with
-step 5.
+and those of several topics and of the reader, which step 4 ports in seven. Step 5 ports the rest of Java's v4 tests
+that are in scope, by area, and maps each area's here with its part.
 
 The Java tests are those of [apache/pulsar](https://github.com/apache/pulsar) at `v4.0.14` and `v5.0.1`, the Go tests
 those of [apache/pulsar-client-go](https://github.com/apache/pulsar-client-go) at `27e4313`, after v0.20.0. Ports keep
@@ -36,10 +36,11 @@ lack. Rows marked *(by name)* were classified from their names; each is read whe
 `PORTING.md`'s: *covered*, *partly covered*, *not ported*, *Java-only*, *the broker's* and *out of scope*, with
 *Go-only* for what only the Go client does. The rows of the parts to come are in scope and not ported yet.
 
-The layers: the *engine*, the sans-IO consumer against the simulated broker, for Java's unit tests over mocks and Go's
-tracker tests; the *API*, the classic crate's consumer against the simulated broker over loopback; and *real* brokers,
-4.0.14 and 5.0.1, beside the Java v4 client of each image. The real brokers run stock, as users run them: a test that
-needs a setting a stock broker lacks runs on the line that has it, asserts each line's behaviour, or isn't ported.
+The layers: the *engine*, the sans-IO consumer or producer against the simulated broker, for Java's unit tests over
+mocks and Go's tracker tests; the *API*, the classic crate against the simulated broker over loopback; and *real*
+brokers, 4.0.14 and 5.0.1, beside the Java v4 client of each image. The real brokers run stock, as users run them: a
+test that needs a setting a stock broker lacks runs on the line that has it, asserts each line's behaviour, or isn't
+ported.
 
 ## 1. Failover and `Key_Shared` by key, in the engine
 
@@ -1195,6 +1196,75 @@ Where the classic reader differs from Java, beside what part 5a says:
 - On a partitioned topic, `topic()` is that topic. Java's reader makes up a name there, as for several topics.
 - One told not to follow the partition count doesn't, as on master. Java's reader ignores that at 4.0.14 and 5.0.1.
 
+## Step 5, part 1: registrations
+
+Done, in both crates. A producer has one id for good, as Java's has, and registers with a later epoch each time. By
+these and its connection, a broker knows a producer that comes back, and refuses another of its name. The simulated
+broker does the same now, and can refuse registrations, leave them without an answer, or lose track of a producer that
+its topic still has. The engine's tests are in [p-segment] and [p-producer], the simulated broker's in
+[`world.rs`][tk-world], the API's in [`producer_tests.rs`][c-producer], and the checks against 4.0.14 and 5.0.1 in
+`producers.rs` of [c-integration]. All are covered, but for what a row says.
+
+- A send that the broker refuses.
+  - Its producer registers again alone, on the connection that it has: Java `ClientCnxTest.testCnxReceiveSendError` and
+    `BrokerClientIntegrationTest.testDisconnectClientWithoutClosingConnection`: engine
+    `a_refused_message_makes_it_register_again` and `a_partition_registers_again_alone`, API and real
+    `a_refused_send_leaves_the_others_on_the_connection_alone`. The real broker refuses a message that a proxy spoils on
+    its way, since its checksum is wrong.
+  - Its message is stored in the end: Java `BrokerClientIntegrationTest.testAddEntryOperationTimeout` and
+    `SequenceIdWithErrorTest.testCheckSequenceId`: engine `a_refused_send_is_written_again_after_registering_again`, in
+    [`producer.rs`][tk-producer]. Java `ClientErrorsTest.testProducerContinuousRetryAfterSendFail`, whose broker refuses
+    the registrations too: engine `it_registers_again_through_refusals`, real
+    `a_producer_goes_on_through_the_brokers_refusals`.
+- The broker closes the producer, as it unloads the topic: Java `ClientCnxTest.testHandleCloseProducer`: API
+  `a_producer_comes_back_to_an_unloaded_topic`, real `a_busy_producer_goes_on_as_its_topic_is_unloaded`. Java
+  `ProducerCloseTest.brokerCloseTopicTest`: engine `it_registers_again_through_refusals`.
+- Its connection goes: Java `ClientErrorsTest.testProducerReconnect`: API
+  `an_idle_producer_registers_again_after_its_connection_goes`. Java
+  `ProducerCreationTest.testGeneratedNameProducerReconnect`: engine `it_registers_again_under_the_name_the_broker_gave`.
+- The broker refuses the registration.
+  - It isn't ready: Java `ClientErrorsTest.testProducerCreateSuccessAfterRetry` and
+    `SimpleProduceConsumeIoTest.testUnstableNetWorkForProducer`: engine `create_retries_until_the_operation_timeout`,
+    API `create_tries_again_while_the_broker_isnt_ready`.
+  - For good: Java `ClientErrorsTest`'s `testProducerCreateFailWithoutRetry` and
+    `testOneProducerFailShouldCloseAllProducersInPartitionedProducer`: engine `a_refused_registration_fails_create` and
+    `a_partition_refused_fails_create`. Java `ClientErrorsTest.testProducerFailDoesNotFailOtherProducer`,
+    `ProducerCreationTest.testExactlyOnceWithProducerNameSpecified` and Go `TestProducerDuplicateNameOnSameTopic`: API
+    and real `a_topic_has_one_producer_of_a_name`. Java `BrokerClientIntegrationTest.testCleanProducer` and
+    `TopicDoesNotExistsTest.testCreateProducerOnNotExistsTopic`: API `the_thread_safe_client_creates_on_its_loops`.
+  - For its access mode: Go `TestExclusiveProducer` and `TestWaitForExclusiveProducer`: API and real
+    `an_exclusive_producer_keeps_the_others_out`.
+- The broker doesn't answer the registration: Java `ClientErrorsTest.testProducerCreateFailAfterRetryTimeout` and
+  `BrokerClientIntegrationTest.testOperationTimeout`: API `a_create_that_times_out_frees_its_name`. Java
+  `ClientErrorsTest.testCreatedProducerSendsCloseProducerAfterTimeout`: API
+  `a_registration_without_an_answer_is_closed_and_made_again`.
+- The topic has the producer still: Java `ProducerConsumerInternalTest`'s `testSameProducerRegisterTwice` and
+  `testSameProducerRegisterTwiceWithSpecifiedProducerName`: API `a_producer_comes_back_to_a_topic_that_has_it_still`.
+- The create is dropped: Java `ClientInterruptTest.testCreateProducer`, and
+  `PulsarClientImplTest.testCancelledCreationLeavesTheProducerOwnedByTheClient`, only on master (partly covered: no
+  producer is left, but it goes at once, not as the client closes): API `a_dropped_create_leaves_no_producer`.
+- The broker is away: Go `TestProducerConnectError` and `TestProducerKeepReconnectingAndThenCallClose`: API
+  `a_producer_whose_broker_went_still_closes`. Java `ProducerReconnectionTest.testConcurrencyReconnectAndClose` and
+  `ProducerCloseTest.testProducerCloseFailsPendingBatchWhenPreviousStateNotReadyCallback`: engine
+  `closed_as_it_is_created`, and `close_while_reconnecting_fails_what_waits_to_be_written_again`, in
+  [`producer_edges.rs`][tk-producer-edges].
+- A receipt for a producer that is gone: Java `ClientCnxTest.testSendReceiptForRemovedProducerIsIgnored`: engine
+  `events_from_an_older_registration_are_ignored`, in [`producer_edges.rs`][tk-producer-edges].
+
+Where the producer differs from Java:
+
+- A `create` that is dropped closes its producer at once. Java's client keeps the producer of a cancelled `createAsync`
+  until the client closes.
+- Closed after a refused send, and before it registers again, it closes the registration that the broker may still have.
+  Java's leaves it there until its connection closes.
+- After a refused send, a receipt for a message that the broker took after that one is ignored, and all are written
+  again. Java's closes the connection. After a checksum error, it registers again, as after any other refusal, where
+  Java's writes its messages again on the registration that it has.
+- An exclusive producer keeps its topic epoch as it comes back to a broker that has it still, and doesn't say it. Java's
+  forgets it, so that later the broker no longer tells it that another producer took the topic meanwhile.
+- The last try before the send timeout comes 100 to 500 ms before. Java's is meant for 100 ms before, and comes up to
+  5% of its last delay sooner or later, so that it can come too late.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -1262,6 +1332,16 @@ New tests, in the part named:
     `a_reader_goes_on_where_another_stopped_on_each_partition`, real `a_seek_moves_a_reader_on_every_partition_or_one`;
   - where it starts on a partition added later: engine `a_partition_added_later_is_read_from_the_readers_start`;
   - one that starts back past every message: API and real `a_reader_starts_some_time_back`.
+- With a producer that registers again (step 5's part 1):
+  - the message after a refused one, which the broker took: engine `what_follows_a_refused_message_is_written_again`;
+  - a receipt that the broker lost: engine `a_receipt_out_of_order_disconnects`, API
+    `a_lost_receipt_closes_the_connection`;
+  - closed, or let go of, after a refused message: engine `it_closes_the_registration_of_a_refused_message`;
+  - its topic epoch, where the broker doesn't say it again: engine `it_keeps_its_topic_epoch`;
+  - its last try before the send timeout: engine `it_tries_once_more_before_the_send_timeout`;
+  - a create that is dropped as it waits for exclusive access: API `a_dropped_create_leaves_the_line`;
+  - a subscribe that is dropped once the broker answered it, as a create: V5's
+    `a_dropped_subscribe_closes_the_consumer`, in [`consumer_tests.rs`][d-consumer].
 - On many topics, of which a message or a deadline touches only its own: engine
   `receives_go_on_in_turn_as_topics_come_go_and_empty`, `each_topic_has_its_own_deadlines` and
   `a_topic_that_is_gone_leaves_no_deadline`.
@@ -1352,14 +1432,20 @@ is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`, 
 [c-integration]: ../crates/apache-pulsar-classic/tests/integration/main.rs
 [c-message-id]: ../crates/apache-pulsar-classic/src/message_id.rs
 [c-pattern]: ../crates/apache-pulsar-classic/src/pattern.rs
+[c-producer]: ../crates/apache-pulsar-classic/src/producer_tests.rs
 [c-reader]: ../crates/apache-pulsar-classic/src/reader_tests.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
 [core-links]: ../crates/apache-pulsar-core/src/links/consumer.rs
 [core-topic-watch]: ../crates/apache-pulsar-core/src/consumer/topic_watch.rs
+[d-consumer]: ../crates/apache-pulsar/src/consumer_tests.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
+[p-producer]: ../crates/apache-pulsar-protocol/tests/classic_producer.rs
+[p-segment]: ../crates/apache-pulsar-protocol/tests/segment_producer.rs
 [p-topic-list]: ../crates/apache-pulsar-protocol/src/topic_list.rs
 [tk-consumer]: ../crates/apache-pulsar-testkit/tests/consumer.rs
+[tk-producer]: ../crates/apache-pulsar-testkit/tests/producer.rs
+[tk-producer-edges]: ../crates/apache-pulsar-testkit/tests/producer_edges.rs
 [tk-seek]: ../crates/apache-pulsar-testkit/tests/seek.rs
 [tk-types]: ../crates/apache-pulsar-testkit/tests/subscription_types.rs
 [tk-world]: ../crates/apache-pulsar-testkit/tests/world.rs

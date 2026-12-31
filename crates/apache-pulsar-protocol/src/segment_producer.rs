@@ -28,6 +28,9 @@
 //!   up, or that the broker refuses for good, fails the messages it holds, and a later message tries again. A Shared
 //!   producer with nothing to send registers again with its next message. The classic producer's registers again as
 //!   Java v4's does instead ([`ProducerOptions::classic_reconnects`]).
+//! - **A refused message**, as while the broker unloads the topic, makes it register again too, and write everything
+//!   again. Its connection stays, for those who share it, and until it registers again, receipts for what it wrote
+//!   before the refusal still count.
 //! - **Sequence ids.** A message gets its sequence id when it goes into a batch, once the producer is registered, and
 //!   keeps it, and its entry's bytes, when the entry is written again after a reconnect. They start after the
 //!   configured initial id, or, without one, after the broker's last id for the producer's name.
@@ -63,6 +66,9 @@ use crate::proto::{
 };
 
 const RECONNECT_BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(60));
+/// How long before the send timeout a producer that can't register tries once more: Java's 100 ms, and up to four times
+/// that on top, at random, so that the producers that lost a broker together don't all come back together.
+const LAST_TRY: Duration = Duration::from_millis(100);
 
 /// The producer's configuration.
 #[derive(Debug, Clone)]
@@ -72,8 +78,8 @@ pub struct ProducerOptions {
     pub name: Option<String>,
     pub access_mode: ProducerAccessMode,
     /// How long a message may wait to be stored; `None` for no limit. The scalable producer times its messages itself,
-    /// from the send. A [`SegmentProducer`] given a timeout, a classic producer's, times a message from when it gets
-    /// it, or from its first registration if that comes later, as Java v4's does.
+    /// from the send. The classic producer's [`SegmentProducer`]s time them: from when they get a message, or from
+    /// their first registration if that comes later, as Java v4's do.
     pub send_timeout: Option<Duration>,
     /// The sequence id before the first message's: the first is this plus one.
     pub initial_sequence_id: Option<i64>,
@@ -95,8 +101,8 @@ pub struct ProducerOptions {
     pub classic_entries: bool,
     /// Whether it registers again as Java v4's producer does, for the classic producer: once its backoff is over,
     /// whether it has messages to send or not, and, once registered, after the broker refuses it too, but for a fence
-    /// or a deleted topic. Its messages wait for it, within their send timeout, unless the refusal is for a backlog
-    /// quota, which fails them.
+    /// or a deleted topic. Its messages wait for it, within their send timeout, which it times itself, unless the
+    /// refusal is for a backlog quota, which fails them.
     pub classic_reconnects: bool,
 }
 
@@ -234,6 +240,12 @@ enum Link {
     Ready {
         generation: u64,
         producer_id: u64,
+    },
+    /// The broker refused a message: nothing more is written on this registration, and it registers again at
+    /// `retry_at`. Until then the broker may still have it, to close, and confirm what it took.
+    Stale {
+        generation: u64,
+        retry_at: Instant,
     },
     /// Our `CommandCloseProducer` is out.
     Closing {
@@ -374,6 +386,9 @@ pub struct SegmentProducer {
     first_deadline: Instant,
     backoff: Backoff,
     jitter: Jitter,
+    /// Once its registration is gone: when to try to register at the latest, once, so that what is sent as it goes can
+    /// still make its send timeout.
+    last_try: Option<Instant>,
     /// Its messages, oldest first: entries, then the open batches, then those waiting for a registration.
     entries: VecDeque<Entry>,
     batches: Batches,
@@ -412,7 +427,8 @@ impl SegmentProducer {
             registration_failure: None,
             first_deadline,
             backoff: Backoff::new(RECONNECT_BACKOFF.0, RECONNECT_BACKOFF.1),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
+            last_try: None,
             entries: VecDeque::new(),
             batches: Batches::default(),
             waiting: VecDeque::new(),
@@ -500,7 +516,7 @@ impl SegmentProducer {
 
     /// Queues a message. `flushed` when a flush covers it already: the batch it goes into then closes at once.
     pub fn push(&mut self, queued: Queued, flushed: bool, now: Instant) {
-        let deadline = self.options.send_timeout.filter(|_| self.registered_once).map(|timeout| now + timeout);
+        let deadline = self.message_timeout().filter(|_| self.registered_once).map(|timeout| now + timeout);
         self.waiting.push_back(Waiting { queued, deadline, flushed });
         self.write(now);
     }
@@ -536,7 +552,8 @@ impl SegmentProducer {
         self.link = Link::Ready { generation, producer_id };
         self.name = Some(success.producer_name.clone());
         self.schema_version = success.schema_version.clone().filter(|v| !v.is_empty());
-        self.topic_epoch = success.topic_epoch;
+        // The broker leaves it out for a producer that it still has, which comes back after a refused message.
+        self.topic_epoch = success.topic_epoch.or(self.topic_epoch);
         self.max_message_size = max_message_size;
         self.registered_once = true;
         self.registration_failure = None;
@@ -549,7 +566,7 @@ impl SegmentProducer {
             self.next_sequence = next_after(last);
         }
         // The messages that got into a batch got their deadlines then.
-        if let Some(timeout) = self.options.send_timeout {
+        if let Some(timeout) = self.message_timeout() {
             for waiting in &mut self.waiting {
                 waiting.deadline.get_or_insert(now + timeout);
             }
@@ -628,7 +645,10 @@ impl SegmentProducer {
             return Outcome::Nothing;
         }
         if receipt.sequence_id > head.sequence {
-            self.actions.push_back(Action::Disconnect { generation });
+            // One the broker took after a message it refused is written again with that one.
+            if !matches!(self.link, Link::Stale { .. }) {
+                self.actions.push_back(Action::Disconnect { generation });
+            }
             return Outcome::Nothing;
         }
         let head = self.entries.pop_front().unwrap();
@@ -650,7 +670,7 @@ impl SegmentProducer {
     }
 
     /// A `CommandSendError` for the producer.
-    pub fn on_send_error(&mut self, generation: u64, error: &CommandSendError) -> Outcome {
+    pub fn on_send_error(&mut self, generation: u64, error: &CommandSendError, now: Instant) -> Outcome {
         if !self.is_current(generation) {
             return Outcome::Nothing;
         }
@@ -669,7 +689,10 @@ impl SegmentProducer {
             ServerError::NotAllowedError => Outcome::Nothing,
             // A checksum error, or anything else: register again and write everything again, as Java does.
             _ => {
-                self.actions.push_back(Action::Disconnect { generation });
+                if matches!(self.link, Link::Ready { .. }) {
+                    let retry_at = self.lost(now);
+                    self.link = Link::Stale { generation, retry_at };
+                }
                 Outcome::Nothing
             }
         }
@@ -681,10 +704,11 @@ impl SegmentProducer {
             Link::Closing { generation: g } if g == generation => self.on_closed(generation),
             // A registration in progress fails instead.
             Link::Ready { generation: g, .. } if g == generation => {
-                for entry in &mut self.entries {
-                    entry.sent = false;
-                }
-                self.retry_later(now);
+                self.link = Link::Idle { retry_at: Some(self.lost(now)) };
+                Outcome::Nothing
+            }
+            Link::Stale { generation: g, retry_at } if g == generation => {
+                self.link = Link::Idle { retry_at: Some(retry_at) };
                 Outcome::Nothing
             }
             _ => Outcome::Nothing,
@@ -711,15 +735,8 @@ impl SegmentProducer {
     pub fn close(&mut self) {
         self.closing = true;
         let failed: Vec<Queued> = match self.link {
-            Link::Ready { generation, .. } => {
-                // Its entries are written, and wait for their receipts or the close's answer. What its open batches
-                // hold was never written.
-                debug_assert!(self.entries.iter().all(|e| e.sent), "a ready producer writes its entries");
-                debug_assert!(self.waiting.is_empty(), "a ready producer batches what it gets");
-                self.link = Link::Closing { generation };
-                self.actions.push_back(Action::CloseProducer { generation });
-                std::mem::take(&mut self.batches).messages().collect()
-            }
+            // The entries it wrote wait for their receipts or the close's answer.
+            Link::Ready { generation, .. } | Link::Stale { generation, .. } => self.close_registration(generation),
             // A registration still running is closed when it completes (`on_registered`).
             Link::Connecting { .. } => self.take_all(),
             // Let go of already (`abandon`), which took what was never written: its entries wait for their receipts
@@ -741,11 +758,7 @@ impl SegmentProducer {
     pub fn abandon(&mut self) -> Vec<Queued> {
         self.abandoned = true;
         match self.link {
-            Link::Ready { generation, .. } => {
-                self.link = Link::Closing { generation };
-                self.actions.push_back(Action::CloseProducer { generation });
-                std::mem::take(&mut self.batches).messages().collect()
-            }
+            Link::Ready { generation, .. } | Link::Stale { generation, .. } => self.close_registration(generation),
             Link::Connecting { .. } => self.take_all(),
             Link::Idle { .. } => {
                 self.link = Link::Closed;
@@ -753,6 +766,17 @@ impl SegmentProducer {
             }
             Link::Gone | Link::Closing { .. } | Link::Closed => Vec::new(),
         }
+    }
+
+    /// Closes its registration, and returns the messages that were never written.
+    fn close_registration(&mut self, generation: u64) -> Vec<Queued> {
+        self.link = Link::Closing { generation };
+        self.actions.push_back(Action::CloseProducer { generation });
+        let written = self.entries.partition_point(|entry| entry.sent);
+        let mut unwritten: Vec<Queued> = self.entries.drain(written..).flat_map(|entry| entry.messages).collect();
+        unwritten.extend(std::mem::take(&mut self.batches).messages());
+        unwritten.extend(self.waiting.drain(..).map(|w| w.queued));
+        unwritten
     }
 
     /// Lets go of the messages of the sends up to `last`, which the layer above timed out. An entry goes once all of
@@ -783,6 +807,7 @@ impl SegmentProducer {
     pub fn poll_timeout(&self) -> Option<Instant> {
         let retry = match self.link {
             Link::Idle { retry_at } => retry_at,
+            Link::Stale { retry_at, .. } => Some(retry_at),
             _ => None,
         };
         // Deadlines grow in the queue's order: the oldest of the entries, and of the waiting messages, is first. The
@@ -795,18 +820,13 @@ impl SegmentProducer {
     /// Lets time pass: registers again once the backoff is over, closes the open batches once their delay is, and
     /// fails the messages past their send timeout.
     pub fn handle_timeout(&mut self, now: Instant) {
-        if let Link::Idle { retry_at: Some(at) } = self.link
-            && at <= now
-        {
-            if self.is_empty()
-                && self.options.access_mode == ProducerAccessMode::Shared
-                && !self.options.classic_reconnects
-            {
-                // Nothing to send: connect again when something is.
-                self.link = Link::Idle { retry_at: None };
-            } else {
-                self.connect();
-            }
+        let shared = self.options.access_mode == ProducerAccessMode::Shared;
+        let idle = self.is_empty() && shared && !self.options.classic_reconnects;
+        match self.link {
+            // Nothing to send: connect again when something is.
+            Link::Idle { retry_at: Some(at) } if at <= now && idle => self.link = Link::Idle { retry_at: None },
+            Link::Idle { retry_at: Some(at) } | Link::Stale { retry_at: at, .. } if at <= now => self.connect(),
+            _ => {}
         }
         if self.batches.close_at.is_some_and(|at| at <= now) {
             self.close_batches();
@@ -829,9 +849,20 @@ impl SegmentProducer {
         self.actions.pop_front()
     }
 
-    /// Whether events from registration `generation` still apply: it is the current one, or the one closing.
+    /// Whether events from registration `generation` still apply: it is the current one, the one closing, or the one
+    /// that a refused message ended.
     fn is_current(&self, generation: u64) -> bool {
-        matches!(self.link, Link::Ready { generation: g, .. } | Link::Closing { generation: g } if g == generation)
+        match self.link {
+            Link::Ready { generation: g, .. } | Link::Stale { generation: g, .. } | Link::Closing { generation: g } => {
+                g == generation
+            }
+            _ => false,
+        }
+    }
+
+    /// The send timeout, if it times its messages: the scalable producer times them itself.
+    fn message_timeout(&self) -> Option<Duration> {
+        self.options.send_timeout.filter(|_| self.options.classic_reconnects)
     }
 
     fn connect(&mut self) {
@@ -840,11 +871,28 @@ impl SegmentProducer {
         self.attempts += 1;
         self.link = Link::Connecting { generation };
         self.actions.push_back(Action::Connect { generation });
+        // What it wrote before is written again.
+        for entry in &mut self.entries {
+            entry.sent = false;
+        }
     }
 
     fn retry_later(&mut self, now: Instant) {
-        let delay = self.backoff.next_delay(self.jitter.next());
-        self.link = Link::Idle { retry_at: Some(now + delay) };
+        self.link = Link::Idle { retry_at: Some(self.next_try(now)) };
+    }
+
+    /// Its registration is gone, or a refused message ended it: when to register again.
+    fn lost(&mut self, now: Instant) -> Instant {
+        let before = LAST_TRY.mul_f64(1.0 + 4.0 * self.jitter.next());
+        self.last_try = self.options.send_timeout.map(|timeout| now + timeout.saturating_sub(before));
+        self.next_try(now)
+    }
+
+    /// When to register again: once the backoff's next delay is over, or at the last try, if that comes first, as
+    /// Java's backoff has it (its mandatory stop).
+    fn next_try(&mut self, now: Instant) -> Instant {
+        let retry_at = now + self.backoff.next_delay(self.jitter.next());
+        self.last_try.filter(|&last| now < last).map_or(retry_at, |last| retry_at.min(last))
     }
 
     /// The topic is terminated: the producer takes nothing more.

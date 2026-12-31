@@ -51,6 +51,8 @@ pub struct Harness {
     conn: ConnId,
     session_id: u64,
     next_id: u64,
+    /// The id of each segment's producer, which it keeps, as the driver has it.
+    producer_ids: HashMap<u64, u64>,
     /// Registered producers: producer id to `(segment, generation)`.
     producers: HashMap<u64, (u64, u64)>,
     /// Registrations waiting for an answer: request id to `(segment, generation, producer id)`.
@@ -99,6 +101,7 @@ impl Harness {
             conn,
             session_id: 0,
             next_id: 1,
+            producer_ids: HashMap::new(),
             producers: HashMap::new(),
             registering: HashMap::new(),
             closing: HashMap::new(),
@@ -268,8 +271,8 @@ impl Harness {
     fn act(&mut self, action: Action) {
         match action {
             Action::Connect { segment, generation, .. } => {
-                let producer_id = self.next_id;
-                let request_id = self.next_id + 1;
+                let request_id = self.next_id;
+                let producer_id = *self.producer_ids.entry(segment).or_insert(request_id + 1);
                 self.next_id += 2;
                 let mut command = self.producer.register_command(segment, producer_id).expect("no such segment");
                 command.producer.get_or_insert_default().request_id = request_id;

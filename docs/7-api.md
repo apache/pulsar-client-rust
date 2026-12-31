@@ -345,6 +345,9 @@ Built-in schemas come in this order:
   producer, as Java's does; `flush()` first publishes everything. A consumer flushes its pending acks.
 - Rust has no async drop. Dropping the last handle starts the same graceful close in the background, on the
   loop, without waiting for it. Code that needs to know when the close is done calls `close().await`.
+- A `create` or a `subscribe` that is dropped before it completes, as by a timeout around it, closes its producer or
+  its consumer too, so that none stays behind to hold the topic, a name or a subscription. Java's v4 client keeps the
+  producer of a cancelled `createAsync` until the client closes.
 
 ## 10. Rust mapping
 

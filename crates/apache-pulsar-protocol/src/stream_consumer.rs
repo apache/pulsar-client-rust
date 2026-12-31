@@ -154,13 +154,8 @@ impl StreamConsumer {
     /// [`StreamConsumer::poll_action`] for [`Action::Subscribed`].
     pub fn new(options: ConsumerOptions, topic: String, name: String, initial: BTreeSet<u64>, now: Instant) -> Self {
         let deadline = now + options.operation_timeout;
-        let session = AssignmentSession::new(
-            ScalableConsumerType::STREAM,
-            topic.clone(),
-            options.subscription.clone(),
-            name,
-            now,
-        );
+        let session =
+            AssignmentSession::new(ScalableConsumerType::STREAM, topic.clone(), options.subscription.clone(), name);
         let mut consumer = StreamConsumer {
             options,
             topic,
@@ -172,7 +167,7 @@ impl StreamConsumer {
             failed: BTreeSet::new(),
             retry_at: None,
             backoff: Backoff::new(RETRY_BACKOFF.0, RETRY_BACKOFF.1),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
             deadline,
             positions: SegmentVector::new(),
             turn: None,

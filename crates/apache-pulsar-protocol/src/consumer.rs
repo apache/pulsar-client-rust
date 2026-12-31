@@ -554,7 +554,7 @@ impl SegmentConsumer {
             subscribed_once: false,
             first_deadline,
             backoff: Backoff::new(RECONNECT_BACKOFF.0, RECONNECT_BACKOFF.1),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
             incoming: VecDeque::new(),
             taken: 0,
             hold: Hold::Off,

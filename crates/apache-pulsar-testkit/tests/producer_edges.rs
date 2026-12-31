@@ -215,9 +215,9 @@ fn send_errors() {
     assert!(
         matches!(&done[0], (send, Err(SendError::Server { error: ServerError::NotAllowedError, .. })) if *send == first)
     );
-    // Anything else but a terminated topic: register again and write everything again.
+    // Anything else but a terminated topic: register again, after a backoff, and write everything again.
     t.send_error(0, generation, 1, ServerError::ChecksumError);
-    assert_eq!(t.actions(), [Action::Disconnect { segment: 0, generation }]);
+    assert!(t.actions().is_empty());
     // For another registration: ignored.
     t.send_error(0, generation + 1, 1, ServerError::TopicTerminatedError);
     assert!(t.actions().is_empty());

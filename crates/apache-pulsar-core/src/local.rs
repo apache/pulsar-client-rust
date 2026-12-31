@@ -68,6 +68,7 @@ struct Inner {
     closed: Cell<bool>,
     /// The next service URL host to try first.
     next_host: Cell<usize>,
+    next_producer_id: Cell<u64>,
 }
 
 impl std::fmt::Debug for LocalClient {
@@ -85,6 +86,7 @@ impl LocalClient {
                 tasks: RefCell::new(Vec::new()),
                 closed: Cell::new(false),
                 next_host: Cell::new(0),
+                next_producer_id: Cell::new(0),
             }),
         }
     }
@@ -114,6 +116,12 @@ impl LocalClient {
         tasks.retain(|(_, task)| !task.is_finished());
         tasks.push((Box::new(close), compio::runtime::spawn(wake_from_any_thread(task))));
         Ok(())
+    }
+
+    /// The id of a new producer, its own on every connection of this client. It keeps it for good: a broker takes a
+    /// producer for one that comes back, and not for another of its name, by its id, its connection and its epoch.
+    pub fn new_producer_id(&self) -> u64 {
+        self.inner.next_producer_id.replace(self.inner.next_producer_id.get() + 1)
     }
 
     pub fn memory(&self) -> &Arc<MemoryLimit> {

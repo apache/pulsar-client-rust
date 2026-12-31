@@ -122,7 +122,7 @@ pub struct AssignmentSession {
 impl AssignmentSession {
     /// A session of a `kind` consumer of `topic`, the name the broker resolved, on `subscription`, registering now as
     /// `name`.
-    pub fn new(kind: ScalableConsumerType, topic: String, subscription: String, name: String, now: Instant) -> Self {
+    pub fn new(kind: ScalableConsumerType, topic: String, subscription: String, name: String) -> Self {
         AssignmentSession {
             kind,
             topic,
@@ -132,7 +132,7 @@ impl AssignmentSession {
             generation: 1,
             registered_once: false,
             backoff: Backoff::new(RETRY_BACKOFF.0, RETRY_BACKOFF.1),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
             epoch: None,
             actions: VecDeque::from([Action::Register { generation: 1 }]),
         }

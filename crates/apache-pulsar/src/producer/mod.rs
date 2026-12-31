@@ -253,7 +253,7 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
 
     /// Creates the producer, on the client's least loaded event loop, once the topic's layout is known. A Shared
     /// producer registers on each segment with the first message routed there; an exclusive one registers on every
-    /// segment now.
+    /// segment now. Dropping the future before it completes, as a timeout around it does, leaves no producer behind.
     ///
     /// # Errors
     ///

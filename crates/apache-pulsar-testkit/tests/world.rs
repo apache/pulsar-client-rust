@@ -25,8 +25,8 @@ use apache_pulsar_protocol::proto::base_command::Type;
 use apache_pulsar_protocol::proto::command_ack::{AckType, ValidationError};
 use apache_pulsar_protocol::proto::command_subscribe::{InitialPosition, SubType};
 use apache_pulsar_protocol::proto::{
-    BaseCommand, CommandAck, CommandCloseConsumer, CommandConnect, CommandConsumerStats, CommandFlow,
-    CommandGetLastMessageId, CommandPartitionedTopicMetadata, CommandPing, CommandProducer,
+    BaseCommand, CommandAck, CommandCloseConsumer, CommandCloseProducer, CommandConnect, CommandConsumerStats,
+    CommandFlow, CommandGetLastMessageId, CommandPartitionedTopicMetadata, CommandPing, CommandProducer,
     CommandRedeliverUnacknowledgedMessages, CommandScalableTopicSubscribe, CommandScalableTopicUnsubscribe,
     CommandSeek, CommandSend, CommandSubscribe, CommandUnsubscribe, CompressionType, IntRange, KeySharedMeta,
     KeySharedMode, MessageIdData, MessageMetadata, ScalableConsumerType, ServerError, SingleMessageMetadata,
@@ -71,6 +71,29 @@ fn register(world: &mut World, conn: usize, topic: &str, producer_id: u64) -> Ba
     };
     write(world, conn, &producer);
     decode_all(&world.output(conn)).remove(0)
+}
+
+/// Registers the producer named `p` on [`SEGMENT`] as `producer_id`, with `epoch`, and returns what the broker sent
+/// since.
+fn register_named(world: &mut World, conn: usize, producer_id: u64, epoch: u64) -> Vec<BaseCommand> {
+    let producer = CommandProducer {
+        topic: SEGMENT.into(),
+        producer_id,
+        request_id: 100 + producer_id,
+        producer_name: Some("p".into()),
+        epoch: Some(epoch),
+        ..Default::default()
+    };
+    write(world, conn, &BaseCommand { r#type: Type::PRODUCER.into(), producer: producer.into(), ..Default::default() });
+    decode_all(&world.output(conn))
+}
+
+/// Closes a producer, and returns what the broker sent since.
+fn close_producer(world: &mut World, conn: usize, producer_id: u64) -> Vec<BaseCommand> {
+    let close = CommandCloseProducer { producer_id, request_id: 200 + producer_id, ..Default::default() };
+    let kind = Type::CLOSE_PRODUCER.into();
+    write(world, conn, &BaseCommand { r#type: kind, close_producer: close.into(), ..Default::default() });
+    decode_all(&world.output(conn))
 }
 
 /// A Shared subscription to [`SEGMENT`], at the default position.
@@ -228,6 +251,68 @@ fn a_send_for_an_unknown_producer_closes_the_connection() {
     world.input(conn, &buf);
     assert!(!world.is_open(conn));
     assert!(world.open_connections().is_empty());
+}
+
+/// A name has one producer on a segment, until it closes or its connection goes. Another of its name is refused, unless
+/// it is the same one come back: of the same id, on the same connection, with a later epoch, where the connection lost
+/// track of it. A connection that has it still answers for it, without its topic epoch.
+#[test]
+fn a_name_has_one_producer() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let (here, there) = (connected(&mut world), connected(&mut world));
+    let busy = |world: &mut World, conn, id, epoch| {
+        let answers = register_named(world, conn, id, epoch);
+        assert_eq!((types(&answers), answers[0].error.error), (vec![Type::ERROR], ServerError::ProducerBusy));
+    };
+    let taken = |world: &mut World, conn, id, epoch| {
+        let answers = register_named(world, conn, id, epoch);
+        assert_eq!(types(&answers), [Type::PRODUCER_SUCCESS]);
+        assert_eq!(world.producers(TOPIC, 0), ["p"]);
+        answers[0].producer_success.clone()
+    };
+    taken(&mut world, here, 1, 0);
+    busy(&mut world, here, 2, 9);
+    busy(&mut world, there, 1, 9);
+    let again = taken(&mut world, here, 1, 1);
+    assert_eq!((again.producer_name.as_str(), again.last_sequence_id, again.topic_epoch), ("p", Some(-1), None));
+    world.lose_producers(TOPIC, 0);
+    assert_eq!(types(&decode_all(&world.output(here))), [Type::CLOSE_PRODUCER]);
+    busy(&mut world, here, 1, 0);
+    busy(&mut world, here, 2, 9);
+    busy(&mut world, there, 1, 9);
+    taken(&mut world, here, 1, 2);
+    assert_eq!(types(&close_producer(&mut world, here, 1)), [Type::SUCCESS]);
+    taken(&mut world, there, 1, 0);
+    world.disconnected(there);
+    taken(&mut world, here, 2, 0);
+}
+
+/// Registrations of producers fail or wait for their answer as told. While one waits, another of its id is refused, and
+/// a close discards it.
+#[test]
+fn registrations_fail_or_wait_as_told() {
+    let mut world = World::default();
+    world.create_topic(TOPIC, 1);
+    let conn = connected(&mut world);
+    world.fail_producers.push_back(ServerError::MetadataError);
+    world.hold_producers = true;
+    let refused = register_named(&mut world, conn, 1, 0);
+    assert_eq!((refused[0].error.request_id, refused[0].error.error), (101, ServerError::MetadataError));
+    assert!(register_named(&mut world, conn, 1, 1).is_empty());
+    assert_eq!(register_named(&mut world, conn, 1, 2)[0].error.error, ServerError::ServiceNotReady);
+    assert_eq!(types(&close_producer(&mut world, conn, 1)), [Type::SUCCESS]);
+    world.release_producers();
+    assert!(world.output(conn).is_empty() && world.producers(TOPIC, 0).is_empty());
+    let gone = connected(&mut world);
+    assert!(register_named(&mut world, gone, 1, 0).is_empty());
+    world.disconnected(gone);
+    assert!(register_named(&mut world, conn, 2, 0).is_empty());
+    world.hold_producers = false;
+    world.release_producers();
+    let answers = decode_all(&world.output(conn));
+    assert_eq!((types(&answers), answers[0].producer_success.request_id), (vec![Type::PRODUCER_SUCCESS], 102));
+    assert_eq!(world.producers(TOPIC, 0), ["p"]);
 }
 
 /// An entry that isn't a batch, as other clients send a lone message: its key and value are the entry's own.

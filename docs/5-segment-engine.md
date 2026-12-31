@@ -49,7 +49,7 @@ Connecting ──registered──► Ready ──connection lost──► Reconn
   or deleted topic and a fence ([9](9-classic-api.md) §6.1), and the classic consumer, once subscribed, but for a
   deleted topic ([9](9-classic-api.md) §6.2).
 - `CommandCloseProducer` or `CommandCloseConsumer` from the broker (an unload, for example) means
-  reconnect, not a fatal error.
+  reconnect, not a fatal error. So does a send that the broker refuses (§2).
 
 ## 2. Producer
 
@@ -60,6 +60,12 @@ producer also carries the property `__pulsar.v5.managed=true`. `CommandProducerS
 id the broker has stored for that name, which dedup needs (C5). For `wait-for-exclusive` it first answers "not
 ready", then again on the same request once the producer gets the topic; the request waits without a deadline
 meanwhile.
+
+A producer has one `producer_id` for good, which its client gives it, and an epoch that grows with each registration,
+as in Java. By these and by the connection, the broker tells a producer that comes back from another of its name, which
+it refuses with `ProducerBusy`. A broker that still has the producer answers for that one, without its topic epoch, and
+the producer keeps the epoch it was given. A registration that gets no answer within the operation timeout is closed on
+its connection, as Java's v4 producer closes it: the broker may still complete it, and keep the name from any other.
 
 **Sequence ids.** Each segment's producer has its own sequence ids, as Java's v4 producers do. They start after the
 configured initial id, or, without one, after the broker's last id for the name. A message gets its id when it goes
@@ -80,6 +86,14 @@ confirmed, over its segments' producers ([spec gap 14](../DESIGN.md#spec-gaps-to
   producer registers again. After a reconnect the whole queue is resent, in order, before anything new. A
   receipt at -1:-1, for a duplicate the broker discarded, completes its message with that position, as in Java
   ([spec gap 17](../DESIGN.md#spec-gaps-to-raise-upstream)).
+- A **refused send** (`CommandSendError`) fails its message if the broker doesn't allow it, and hands the queue back
+  if the topic was terminated. After any other, the producer registers again, after its backoff, and resends the queue,
+  as Java's v4 producer does: the broker refuses what comes as it unloads the topic. The connection stays, for those
+  that share it. Until the producer registers again, receipts still complete what the broker took before the refusal,
+  and a close closes the registration that it may still have.
+- The **last try.** While registrations fail, the backoff grows to a minute. A try that would come after the send
+  timeout of what was sent as the registration went comes just before it instead, once: 100 to 500 ms before. Java's
+  backoff does the same, 100 ms before (its mandatory stop).
 - The **send timeout** fails each message whose deadline passes, without invalidating the producer
   (*client-api* §2). A message's clock starts at its send, once it has room under the memory limit, and runs
   wherever it waits: for a registration, for a layout, or for its receipt. Another segment doesn't start it again,

@@ -17,6 +17,7 @@
 
 //! Exponential backoff with jitter, as the Java client's `Backoff`: 100 ms doubling up to 60 s, with ±5% jitter.
 
+use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
 /// The delays between reconnect attempts.
@@ -57,8 +58,9 @@ impl Backoff {
 pub(crate) struct Jitter(u64);
 
 impl Jitter {
-    pub(crate) fn new(seed: u64) -> Self {
-        Self(seed | 1)
+    /// With a random seed, from the only source of them that the standard library has. Xorshift can't start from 0.
+    pub(crate) fn new() -> Self {
+        Self(RandomState::new().hash_one(0) | 1)
     }
 
     pub(crate) fn next(&mut self) -> f64 {
@@ -80,6 +82,16 @@ mod tests {
         assert_eq!(delays, [100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200, 60000, 60000]);
         backoff.reset();
         assert_eq!(backoff.next_delay(0.5), Duration::from_millis(100));
+    }
+
+    /// Those made together don't go in step, from the first number on.
+    #[test]
+    fn each_jitter_is_random() {
+        let mut quarters = [0; 4];
+        for _ in 0..1000 {
+            quarters[(Jitter::new().next() * 4.0) as usize] += 1;
+        }
+        assert!(quarters.iter().all(|&count| count >= 150), "{quarters:?}");
     }
 
     #[test]

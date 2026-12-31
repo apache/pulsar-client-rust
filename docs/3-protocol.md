@@ -120,8 +120,9 @@ Init ──CONNECT──► AwaitConnected ──CONNECTED──► Ready ──
   | `session_id` | `CommandScalableTopicUpdate` |
   | `watch_id` | `CommandWatchScalableTopicsUpdate`, `CommandWatchTcAssignmentsUpdate` |
 
-  The ids of each kind come from one allocator per connection. Segment consumers and assignment sessions share
-  the `consumer_id` space, so they can never collide.
+  The ids of each kind come from one allocator per connection, but a producer's comes from its client, and stays its
+  own on every connection ([5](5-segment-engine.md) §2). Segment consumers and assignment sessions share the
+  `consumer_id` space, so they can never collide.
 - **Keepalive:** the connection answers the broker's pings, and pings after an idle interval. A missed pong
   closes the connection.
 - **Feature gating:** a connection keeps the broker's `FeatureFlags`. It refuses to send a scalable-topic command

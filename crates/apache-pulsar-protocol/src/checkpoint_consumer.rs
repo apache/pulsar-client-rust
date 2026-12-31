@@ -233,7 +233,7 @@ impl CheckpointConsumer {
     /// [`CheckpointConsumer::poll_action`] for [`Action::Subscribed`].
     pub fn new(options: ConsumerOptions, start: Checkpoint, layout: Rc<Layout>, now: Instant) -> CheckpointConsumer {
         let start = positions(start, &layout);
-        let mut consumer = CheckpointConsumer::with(options, Source::Layout(layout), start, now);
+        let mut consumer = CheckpointConsumer::with(options, Source::Layout(layout), start);
         consumer.reconcile(now);
         consumer.settle();
         consumer
@@ -250,19 +250,18 @@ impl CheckpointConsumer {
         layout: &Layout,
         group: String,
         name: String,
-        now: Instant,
     ) -> CheckpointConsumer {
         let start = positions(start, layout);
         let topic = layout.topic().to_string();
-        let session = AssignmentSession::new(ScalableConsumerType::CHECKPOINT, topic.clone(), group, name.clone(), now);
+        let session = AssignmentSession::new(ScalableConsumerType::CHECKPOINT, topic.clone(), group, name.clone());
         let options = ConsumerOptions { consumer_name: Some(name), ..options };
         let source = Source::Group(Box::new(Group { topic, session, assignment: Assignment::new() }));
-        let mut consumer = CheckpointConsumer::with(options, source, start, now);
+        let mut consumer = CheckpointConsumer::with(options, source, start);
         consumer.pass_session_actions();
         consumer
     }
 
-    fn with(options: ConsumerOptions, source: Source, start: SegmentVector, now: Instant) -> CheckpointConsumer {
+    fn with(options: ConsumerOptions, source: Source, start: SegmentVector) -> CheckpointConsumer {
         CheckpointConsumer {
             options,
             source,
@@ -273,7 +272,7 @@ impl CheckpointConsumer {
             awaiting: BTreeSet::new(),
             retry_at: None,
             backoff: Backoff::new(RETRY_BACKOFF.0, RETRY_BACKOFF.1),
-            jitter: Jitter::new(now.elapsed().as_nanos() as u64),
+            jitter: Jitter::new(),
             turn: None,
             attachments: 0,
             actions: VecDeque::new(),
@@ -811,9 +810,10 @@ impl CheckpointConsumer {
         })
     }
 
-    /// Whether every segment it reads is subscribed.
+    /// Whether every segment it reads is subscribed. One whose reader gave up isn't.
     fn all_subscribed(&self) -> bool {
-        let mut reading = self.tracks.iter().filter(|(_, track)| track.phase == Phase::Reading);
+        let mut reading =
+            self.tracks.iter().filter(|(_, track)| matches!(track.phase, Phase::Reading | Phase::Retrying));
         reading.all(|(id, _)| self.slots.get(id).is_some_and(|slot| slot.subscribed))
     }
 

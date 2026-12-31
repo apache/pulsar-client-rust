@@ -571,6 +571,22 @@ fn a_refused_send_is_written_again_after_registering_again() {
     assert_eq!(h.registrations[&0], 2, "registered again");
 }
 
+/// A receipt for a later message than the oldest on its way tells that one was lost: the producer has its connection
+/// closed, and writes everything again on a new one.
+#[test]
+fn a_lost_receipt_has_everything_written_again() {
+    let mut h = Harness::new(world(1), TOPIC, options());
+    h.world.hold_receipts = true;
+    let first = h.send(None, "first");
+    h.world.hold_receipts = false;
+    h.world.lose_receipts();
+    let second = h.send(None, "second");
+    h.run_until(Duration::from_secs(5), |h| h.result(second).is_some());
+    assert!([first, second].iter().all(|&send| h.result(send).unwrap().is_ok()));
+    assert_eq!(values_in(&h, 0), ["first", "second", "first", "second"]);
+    assert_eq!(h.registrations[&0], 2, "registered again");
+}
+
 #[test]
 fn a_forbidden_message_fails_alone() {
     let mut h = Harness::new(world(1), TOPIC, options());

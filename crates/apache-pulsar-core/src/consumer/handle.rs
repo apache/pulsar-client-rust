@@ -49,9 +49,9 @@ impl<M> Drop for Handle<M> {
 
 impl<M: Machine + 'static> Handle<M> {
     /// Starts `consumer`'s task on `client`'s loop, owned by the client, which closes it as it closes, and waits for
-    /// the consumer to be subscribed. The task applies `updates` to it, registers it through `controller` if it asks
-    /// to, passes the news of Failover's active consumer to `listener`, and fetches the schemas of its messages if
-    /// `schemas` ([`wanted`](crate::consumer::writers::wanted)).
+    /// the consumer to be subscribed: dropped before that, it closes the consumer. The task applies `updates` to it,
+    /// registers it through `controller` if it asks to, passes the news of Failover's active consumer to `listener`,
+    /// and fetches the schemas of its messages if `schemas` ([`wanted`](crate::consumer::writers::wanted)).
     pub async fn start(
         client: &LocalClient,
         consumer: M,
@@ -70,8 +70,10 @@ impl<M: Machine + 'static> Handle<M> {
             let _ = closer.unbounded_send(Request::Close { reply: None });
         };
         client.adopt(close, task.run())?;
+        // Dropped from here on, as by a timeout around it, a subscribe drops the handle, which closes the consumer.
+        let handle = Self { requests };
         is_subscribed.await.map_err(consumer_closed)??;
-        Ok(Self { requests })
+        Ok(handle)
     }
 }
 
