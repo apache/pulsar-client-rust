@@ -20,6 +20,16 @@
 use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
+/// How long before a deadline the last try comes: Java's 100 ms, and up to four times that on top, at random, so that
+/// those that lost a broker together don't all come back together.
+const LAST_TRY: Duration = Duration::from_millis(100);
+
+/// When to try once more at the latest what has `timeout` to succeed, however long the backoff's next delay is: a
+/// little before it is over. `random` is uniform in `[0, 1)`.
+pub fn last_try(timeout: Duration, random: f64) -> Duration {
+    timeout.saturating_sub(LAST_TRY.mul_f64(1.0 + 4.0 * random))
+}
+
 /// The delays between reconnect attempts.
 #[derive(Debug, Clone)]
 pub struct Backoff {
@@ -92,6 +102,14 @@ mod tests {
             quarters[(Jitter::new().next() * 4.0) as usize] += 1;
         }
         assert!(quarters.iter().all(|&count| count >= 150), "{quarters:?}");
+    }
+
+    #[test]
+    fn the_last_try_comes_a_little_before_the_time_is_over() {
+        let ms = Duration::from_millis;
+        assert_eq!(last_try(ms(30_000), 0.0), ms(29_900));
+        assert_eq!(last_try(ms(30_000), 1.0), ms(29_500));
+        assert_eq!(last_try(ms(200), 0.5), Duration::ZERO);
     }
 
     #[test]

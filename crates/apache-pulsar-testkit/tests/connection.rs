@@ -44,10 +44,12 @@ fn closed_with(events: &[Event]) -> Option<&ConnectionError> {
     })
 }
 
+/// The version too: Java `ClientCnxTest.testClientVersion`, the client's part.
 #[test]
 fn connect_advertises_the_features_the_client_honors() {
     let link = connected();
     let connect = link.broker.received_of(Type::CONNECT)[0].connect.as_option().unwrap().clone();
+    assert_eq!(connect.client_version, concat!("Pulsar-Rust-v", env!("CARGO_PKG_VERSION")));
     assert_eq!(connect.protocol_version, Some(21));
     let flags = connect.feature_flags.as_option().unwrap();
     assert_eq!(flags.supports_auth_refresh, Some(true));
@@ -131,6 +133,18 @@ fn keepalive_pings_and_closes_when_the_pong_is_missing() {
     link.advance(Duration::from_secs(30));
     let events = link.advance(Duration::from_secs(30));
     assert_eq!(closed_with(&events), Some(&ConnectionError::KeepaliveTimeout));
+}
+
+/// Without an interval, no ping, as in Java, and so none that the broker doesn't answer.
+#[test]
+fn without_a_keepalive_interval_nothing_is_pinged() {
+    let options = ConnectOptions { keepalive_interval: Duration::ZERO, ..Default::default() };
+    let mut link = Link::new(options, SimBroker { ignore_pings: true, ..Default::default() });
+    assert!(matches!(link.pump().as_slice(), [Event::Connected(_)]));
+    assert_eq!(link.client.poll_timeout(), None);
+    assert!(link.advance(Duration::from_secs(3600)).is_empty());
+    assert!(link.broker.received_of(Type::PING).is_empty());
+    assert_eq!(link.client.state(), State::Ready);
 }
 
 #[test]
@@ -401,6 +415,7 @@ fn which_failures_are_worth_reconnecting_for() {
     assert!(ConnectionError::KeepaliveTimeout.is_retryable());
     assert!(ConnectionError::Disconnected("reset".into()).is_retryable());
     assert!(!ConnectionError::TooManyAuthRounds.is_retryable());
+    assert!(!ConnectionError::Certificate("expired".into()).is_retryable());
 }
 
 #[test]

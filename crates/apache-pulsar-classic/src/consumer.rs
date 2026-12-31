@@ -622,8 +622,8 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): a setting is invalid, as each setting says: a topic
     ///   is missing, malformed, given under two names or along with one of its own partitions, or a scalable one
     ///   (`topic://`); the pattern doesn't parse, names no namespace, or comes with topics; the subscription name is
-    ///   missing; or the schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value
-    ///   messages whole.
+    ///   missing; the schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value
+    ///   messages whole; or the broker refuses the client's certificate.
     /// - [`NotFound`](ErrorKind::NotFound): a topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](ErrorKind::Authentication), [`Authorization`](ErrorKind::Authorization) and
     ///   [`IncompatibleSchema`](ErrorKind::IncompatibleSchema): the broker refused the consumer, or, with a pattern, to
@@ -631,6 +631,7 @@ impl<T: 'static> ConsumerBuilder<T, ThreadSafe> {
     /// - [`ConsumerBusy`](ErrorKind::ConsumerBusy): the subscription doesn't take the consumer: another consumer holds
     ///   an Exclusive subscription, a consumer of another type holds it, or sticky `Key_Shared` ranges overlap another
     ///   consumer's.
+    /// - [`Other`](ErrorKind::Other): the broker takes no more connections, or failed otherwise.
     /// - [`Timeout`](ErrorKind::Timeout): the broker didn't take the consumer within the operation timeout, and kept
     ///   failing with errors worth retrying.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.

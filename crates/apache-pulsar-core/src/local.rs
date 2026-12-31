@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use compio::runtime::JoinHandle;
 
-use apache_pulsar_protocol::backoff::Backoff;
+use apache_pulsar_protocol::backoff::{Backoff, last_try};
 use apache_pulsar_protocol::connection::RequestError;
 use apache_pulsar_protocol::frame::Frame;
 use apache_pulsar_protocol::lookup::{BrokerAddress, HostPort, Lookup, LookupStep, ServiceUrl};
@@ -136,91 +136,121 @@ impl LocalClient {
         if self.is_closed() { Err(Error::closed()) } else { Ok(()) }
     }
 
-    /// Finds the broker that serves `topic`, retrying connection failures with backoff, across the service URL's
-    /// hosts, until the operation timeout.
+    /// Finds the broker that serves `topic`, retrying with backoff, across the service URL's hosts, until the operation
+    /// timeout: after the failures of a connection, and the refusals of a broker that can pass, as while it can't read
+    /// its metadata.
     pub async fn lookup(&self, topic: &str) -> Result<BrokerAddress> {
         let tls = self.inner.pool.config().service.tls;
-        self.on_service(&format!("lookup of {topic}"), |host| self.lookup_from(topic, Lookup::new(topic, host, tls)))
-            .await
+        let lookup = |host| self.lookup_from(topic, Lookup::new(topic, host, tls));
+        self.on_service(&format!("lookup of {topic}"), Error::can_pass, lookup).await
     }
 
     /// The schema of `topic` at `version`, from a broker of the service URL, as Java asks for it: `None` if the topic
     /// has no schema of that version, as Java reads the broker's `TopicNotFound`. Retries connection failures as a
-    /// lookup does.
+    /// lookup does, but not the broker's: a message waits for its schema, and those behind it, so that one version that
+    /// the broker lost would hold up each message of it for the operation timeout.
     pub async fn schema(&self, topic: &str, version: &[u8]) -> Result<Option<proto::Schema>> {
-        self.on_service(&format!("the schema of {topic}"), |host| async move {
-            let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
+        self.on_service(&format!("the schema of {topic}"), Error::is_retryable, |host| async move {
             let (topic, version) = (topic.to_string(), version.to_vec());
-            let frame = connection.request(move |request_id| get_schema_command(topic, version, request_id)).await?;
-            schema_response(&frame)
+            let command = move |request_id| get_schema_command(topic, version, request_id);
+            self.ask(&BrokerAddress::direct(host), command, schema_response).await
         })
         .await
     }
 
     /// How many partitions `topic` has, from a broker of the service URL: 0 for a topic that isn't partitioned. For a
     /// topic that doesn't exist, the broker creates it if `create`, as its namespace's policies say: Java's client asks
-    /// so for a new producer or consumer, and not to look the count up again. Retries connection failures as a lookup
-    /// does. A refusal names the topic, and so does a timeout.
+    /// so for a new producer or consumer, and not to look the count up again. Retries as a lookup does. A refusal names
+    /// the topic, and so does a timeout.
     pub async fn partitions(&self, topic: &str, create: bool) -> Result<u32> {
-        self.on_service(&format!("the partitions of {topic}"), |host| async move {
-            let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
+        self.on_service(&format!("the partitions of {topic}"), Error::can_pass, |host| async move {
             let asked = topic.to_string();
-            let frame = connection.request(move |request_id| partitions_command(asked, create, request_id)).await?;
-            partitions_response(topic, &frame)
+            let command = move |request_id| partitions_command(asked, create, request_id);
+            self.ask(&BrokerAddress::direct(host), command, |frame| partitions_response(topic, frame)).await
         })
         .await
     }
 
-    /// The topics that `listing` asks for, from a broker of the service URL. Retries connection failures as a lookup
-    /// does. The non-persistent topics are those that this broker has: another may have others.
+    /// The topics that `listing` asks for, from a broker of the service URL. Retries as a lookup does. The
+    /// non-persistent topics are those that this broker has: another may have others.
     pub async fn topics(&self, listing: &ListTopics) -> Result<TopicList> {
-        self.on_service(&format!("the topics of {}", listing.namespace), |host| async move {
-            let connection = self.inner.pool.get(&BrokerAddress::direct(host)).await?;
+        self.on_service(&format!("the topics of {}", listing.namespace), Error::can_pass, |host| async move {
             let listing = listing.clone();
-            topics_response(&connection.request(move |request_id| topics_command(listing, request_id)).await?)
+            let command = move |request_id| topics_command(listing, request_id);
+            self.ask(&BrokerAddress::direct(host), command, topics_response).await
         })
         .await
     }
 
-    /// Runs `attempt` on a host of the service URL, retrying connection failures with backoff, across the hosts, until
-    /// the operation timeout. `what` names the attempt for the timeout's error.
+    /// Runs `attempt` on a host of the service URL, and again with backoff, across the hosts, while it fails with an
+    /// error that `again` finds worth it, or until each host in turn refused the connection for good. The operation
+    /// timeout ends it, with one more try just before. `what` names the attempt for the timeout's error.
     async fn on_service<T, F: Future<Output = Result<T>>>(
         &self,
         what: &str,
+        again: fn(&Error) -> bool,
         attempt: impl Fn(HostPort) -> F,
     ) -> Result<T> {
         self.check_open()?;
         let config = self.inner.pool.config();
-        let deadline = Instant::now() + config.operation_timeout;
-        let hosts = &config.service.hosts;
-        let mut backoff = Backoff::default();
-        loop {
-            let index = self.inner.next_host.get() % hosts.len();
-            let host = hosts[index].clone();
-            match attempt(host.clone()).await {
-                Ok(found) => return Ok(found),
-                Err(error) if error.is_retryable() => {
-                    // Start the next attempt, and the next lookup, at another host.
-                    self.inner.next_host.set(index + 1);
-                    let delay = backoff.next_delay(jitter());
-                    if Instant::now() + delay >= deadline {
-                        return Err(Error::new(ErrorKind::Timeout, format!("{what} timed out: {error}")));
-                    }
-                    tracing::debug!(%host, %error, ?delay, "{what} failed, retrying");
-                    compio::time::sleep(delay).await;
-                    self.check_open()?;
+        let (hosts, started) = (&config.service.hosts, Instant::now());
+        let last = started + last_try(config.operation_timeout, jitter());
+        let (mut failure, mut refusals) = (None, 0);
+        let trying = async {
+            let mut backoff = Backoff::default();
+            loop {
+                let index = self.inner.next_host.get() % hosts.len();
+                let host = hosts[index].clone();
+                let error = match attempt(host.clone()).await {
+                    Ok(found) => return Ok(found),
+                    Err(error) => error,
+                };
+                refusals = if error.refused_connection().is_some() { refusals + 1 } else { 0 };
+                if !again(&error) && !(1..hosts.len()).contains(&refusals) {
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
+                // Start the next attempt, and the next lookup, at another host.
+                self.inner.next_host.set(index + 1);
+                let (now, delay) = (Instant::now(), backoff.next_delay(jitter()));
+                let delay = if now < last { delay.min(last - now) } else { delay };
+                tracing::debug!(%host, %error, ?delay, "{what} failed, retrying");
+                failure = Some(error);
+                compio::time::sleep(delay).await;
+                self.check_open()?;
             }
+        };
+        let result = compio::time::timeout_at(started + config.operation_timeout, trying).await;
+        result.unwrap_or_else(|_| {
+            Err(match failure {
+                Some(error) => Error::with_source(ErrorKind::Timeout, format!("{what} timed out: {error}"), error),
+                None => Error::new(ErrorKind::Timeout, format!("{what} timed out")),
+            })
+        })
+    }
+
+    /// Asks the broker at `address`, and reads its answer. One that isn't ready is let go of: the next request for its
+    /// address goes out on a new connection, which can reach another broker, behind a load balancer or a proxy. Those
+    /// who use the connection keep it, where Java closes it.
+    async fn ask<T>(
+        &self,
+        address: &BrokerAddress,
+        command: impl FnOnce(u64) -> BaseCommand + 'static,
+        read: impl FnOnce(&Frame) -> Result<T>,
+    ) -> Result<T> {
+        let connection = self.inner.pool.get(address).await?;
+        let answer = connection.request(command).await.and_then(|frame| read(&frame));
+        let refusal = answer.as_ref().err().and_then(Error::server_error);
+        if refusal.is_some_and(|(error, _)| error == ServerError::ServiceNotReady) {
+            self.inner.pool.retire(&connection);
         }
+        answer
     }
 
     async fn lookup_from(&self, topic: &str, mut lookup: Lookup) -> Result<BrokerAddress> {
         loop {
-            let connection = self.inner.pool.get(lookup.target()).await?;
-            let request = lookup.clone();
-            let frame = connection.request(move |id| request.command(id)).await?;
-            match lookup.on_response(&frame)? {
+            let (target, request) = (lookup.target().clone(), lookup.clone());
+            let command = move |request_id| request.command(request_id);
+            match self.ask(&target, command, |frame| Ok(lookup.on_response(frame)?)).await? {
                 LookupStep::Ask(next) => tracing::debug!(%topic, broker = %next.physical, "lookup redirected"),
                 LookupStep::Found(address) => return Ok(address),
             }

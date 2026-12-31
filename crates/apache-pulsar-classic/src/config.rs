@@ -80,20 +80,21 @@ impl<Api> ClientBuilder<Api> {
         self
     }
 
-    /// How long a request may wait for its response, such as a lookup or a producer's registration. 30 s by default.
+    /// How long a request to a broker may take, such as a lookup or a producer's registration, with the tries that
+    /// follow a failure. 30 s by default.
     pub fn operation_timeout(mut self, timeout: Duration) -> Self {
         self.options.operation_timeout = timeout;
         self
     }
 
     /// How long connecting to a broker may take: the TCP connect, the TLS handshake and `CONNECT`, together. 10 s by
-    /// default.
+    /// default. If its host name has several addresses, each has that long, in turn, until one connects.
     pub fn connection_timeout(mut self, timeout: Duration) -> Self {
         self.options.connect_timeout = timeout;
         self
     }
 
-    /// How often to ping an idle broker. 30 s by default.
+    /// How often to ping an idle broker: 30 s by default, [`Duration::ZERO`] for never.
     pub fn keep_alive_interval(mut self, interval: Duration) -> Self {
         self.options.keepalive_interval = interval;
         self

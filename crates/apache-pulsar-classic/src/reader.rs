@@ -245,13 +245,14 @@ impl<T: 'static> ReaderBuilder<T, ThreadSafe> {
     /// - [`InvalidConfiguration`](crate::ErrorKind::InvalidConfiguration): a setting is invalid, as each setting says:
     ///   a topic or the start is missing; a topic is malformed, given under two names or along with one of its own
     ///   partitions, or a scalable one (`topic://`); the start is a message on several topics, or on a partitioned one;
-    ///   or the schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value messages
-    ///   whole.
+    ///   the schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value messages
+    ///   whole; or the broker refuses the client's certificate.
     /// - [`NotFound`](crate::ErrorKind::NotFound): a topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](crate::ErrorKind::Authentication), [`Authorization`](crate::ErrorKind::Authorization) and
     ///   [`IncompatibleSchema`](crate::ErrorKind::IncompatibleSchema): the broker refused the reader.
     /// - [`ConsumerBusy`](crate::ErrorKind::ConsumerBusy): another reader has the subscription's name.
-    /// - [`Other`](crate::ErrorKind::Other): a consumer's subscription has that name, or the broker failed otherwise.
+    /// - [`Other`](crate::ErrorKind::Other): a consumer's subscription has that name, or the broker takes no more
+    ///   connections, or failed otherwise.
     /// - [`Timeout`](crate::ErrorKind::Timeout): the broker didn't take the reader within the operation timeout, and
     ///   kept failing with errors worth retrying.
     /// - [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed): the client is closed.

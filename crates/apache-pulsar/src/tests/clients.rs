@@ -44,6 +44,69 @@ fn a_lookup_the_broker_refuses_is_not_retried() {
     });
 }
 
+/// Java `BrokerClientIntegrationTest.testCloseConnectionOnInternalServerError`: a broker that isn't ready isn't asked
+/// again over the same connection, since the next one can reach another broker behind the same address. Those who have
+/// the first one keep it, where Java closes it. However many lookups fail on it, they share the next one, and so does
+/// one that hears of it late.
+#[test]
+fn a_broker_that_isnt_ready_is_asked_again_over_another_connection() {
+    const LATE: &str = "persistent://public/default/late";
+    run(async {
+        let brokers = Cell::new(0);
+        let server = SimServer::start(None, move |address| {
+            brokers.set(brokers.get() + 1);
+            let mut behavior = self_serving(address);
+            if brokers.get() == 1 {
+                let message = "Failed due to pulsar service is not ready".into();
+                let not_ready = LookupAnswer::Fail { error: ServerError::ServiceNotReady, message };
+                behavior.broker.default_lookup = not_ready.clone();
+                behavior.broker.lookups.insert(LATE.into(), LookupAnswer::Silent);
+                // Once it is sent anything else, it answers that one too.
+                let late = move |_: &BaseCommand| (0..9).map(|request| reply::lookup(request, &not_ready)).collect();
+                behavior.broker.on_command = Some(Box::new(late));
+            }
+            behavior
+        })
+        .await;
+        let client = local::PulsarClient::builder().service_url(server.service_url("pulsar")).build().await.unwrap();
+        let address = BrokerAddress::direct(server.address.clone());
+        let first = client.connection(&address).await.unwrap();
+        let lookups = futures_util::future::join_all((0..8).map(|_| client.lookup(TOPIC)));
+        let first_to_end = futures_util::future::select(Box::pin(client.lookup(LATE)), Box::pin(lookups)).await;
+        let futures_util::future::Either::Right((lookups, late)) = first_to_end else { panic!("answered too soon") };
+        assert!(lookups.iter().all(|found| found.as_ref().is_ok_and(|found| *found == address)));
+        first.send(BaseCommand { r#type: Type::FLOW.into(), ..Default::default() }).unwrap();
+        assert_eq!(late.await.unwrap(), address);
+        assert_eq!((server.connections.get(), first.is_closed()), (2, false));
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `LookupRetryTest`, its failures by a busy broker, and what `PulsarClientException.isRetriableError` has for the
+/// others: a lookup waits out what can pass at the broker, such as trouble with its metadata, with a last try just
+/// before the operation timeout, which then says what went wrong.
+#[test]
+fn a_lookup_is_tried_again_until_the_operation_timeout() {
+    let ms = Duration::from_millis;
+    let looked_up = async |error| {
+        let refusal = LookupAnswer::Fail { error, message: "try later".into() };
+        let server = SimServer::start(None, answering(refusal)).await;
+        let builder = local::PulsarClient::builder().service_url(server.service_url("pulsar"));
+        let client = builder.operation_timeout(ms(3000)).build().await.unwrap();
+        let started = std::time::Instant::now();
+        let failed = client.lookup(TOPIC).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(failed.kind(), ErrorKind::Timeout, "{failed}");
+        assert!(failed.to_string().ends_with(&format!("{error:?}: try later")), "{failed}");
+        assert!((ms(3000)..ms(4000)).contains(&elapsed), "{elapsed:?}");
+        // After 0, 0.1, 0.3, 0.7 and 1.5 s, and once more within the last half second.
+        assert_eq!((server.received(Type::LOOKUP).len(), server.connections.get()), (6, 1), "{error:?}");
+        client.close().await.unwrap();
+    };
+    let errors = [ServerError::MetadataError, ServerError::PersistenceError, ServerError::TooManyRequests];
+    run(futures_util::future::join_all(errors.map(looked_up)));
+}
+
 #[test]
 fn lookups_follow_redirects() {
     run(async {

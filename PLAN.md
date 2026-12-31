@@ -455,5 +455,13 @@ and can refuse registrations or leave them without an answer. The checks against
 a message beside another producer and a consumer on the connection, and refuse a producer for a while; unload the topic
 of a busy one; and create a second producer of a name, or beside an exclusive one.
 
+The second, in two parts, both crates' again. First connections and lookups: a create and a subscribe wait out a
+broker's trouble with its metadata, as Java's do, and the operation timeout ends each lookup and each first
+registration, with a last try as it does. After a broker that isn't ready, the next lookup takes another connection,
+which can reach another broker. A host's address that doesn't answer no longer hides the next. A client certificate
+that the broker refuses, and a broker at its limit of connections, fail at once, and a failure to connect says why, such
+as a certificate that isn't trusted. A client that closes no longer waits for the connections being made. The simulated
+broker can refuse connections and lookups.
+
 Whatever the order, the capabilities in the list above are built once, in the shared engine, for both crates. The
 bindings come after the classic API ([9](docs/9-classic-api.md) §11).

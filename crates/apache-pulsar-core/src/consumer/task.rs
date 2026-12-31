@@ -629,6 +629,7 @@ impl<M: Machine> Task<M> {
 pub fn subscribe_error(error: RegisterError) -> Error {
     match error {
         RegisterError::Server { error, message } => Error::new(server_error_kind(EnumValue::Known(error)), message),
+        RegisterError::Connection(refused) => refused.into(),
         // Retried until the operation timeout.
         RegisterError::Unavailable(reason) => Error::new(ErrorKind::Timeout, reason),
     }
@@ -636,6 +637,7 @@ pub fn subscribe_error(error: RegisterError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use apache_pulsar_protocol::connection::ConnectionError;
     use apache_pulsar_protocol::proto::ServerError;
 
     use super::*;
@@ -644,6 +646,8 @@ mod tests {
     fn subscribe_failures_map_to_kinds() {
         let refused = RegisterError::Server { error: ServerError::AuthorizationError, message: "no".into() };
         assert_eq!(subscribe_error(refused).kind(), ErrorKind::Authorization);
+        let refused = RegisterError::Connection(ConnectionError::Certificate("expired".into()));
+        assert_eq!(subscribe_error(refused).kind(), ErrorKind::InvalidConfiguration);
         let unavailable = subscribe_error(RegisterError::Unavailable("no broker".into()));
         assert_eq!((unavailable.kind(), unavailable.to_string()), (ErrorKind::Timeout, "Timeout: no broker".into()));
     }

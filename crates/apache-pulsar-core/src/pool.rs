@@ -117,6 +117,15 @@ impl Pool {
         }
     }
 
+    /// Lets go of `connection`: the next request for its address makes another. Those who hold it keep it, and it
+    /// closes with the last of them.
+    pub fn retire(&self, connection: &ConnHandle) {
+        let mut slots = self.inner.slots.borrow_mut();
+        if matches!(slots.get(connection.address()), Some(Slot::Ready(pooled)) if pooled.is(connection)) {
+            slots.remove(connection.address());
+        }
+    }
+
     /// Closes every connection. Later requests fail with `AlreadyClosed`.
     pub async fn close(&self) {
         self.inner.closed.set(true);

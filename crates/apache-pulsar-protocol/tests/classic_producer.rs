@@ -204,16 +204,20 @@ fn a_refused_registration_fails_create() {
 }
 
 /// Create retries a registration that fails with errors worth retrying, though it has nothing to send yet, until the
-/// operation timeout.
+/// operation timeout: the backoff would go on to 51 s, but the last try comes as the time is up.
 #[test]
 fn create_retries_until_the_operation_timeout() {
     let mut t = Test::new(None);
+    let (started, mut generation) = (t.now, 0);
     let unavailable = || RegisterError::Unavailable("no broker".into());
-    t.producer.on_register_failed(0, 0, unavailable(), t.now);
-    assert!(t.actions().is_empty());
-    t.backoff(1);
-    t.now += Duration::from_secs(30);
-    t.producer.on_register_failed(0, 1, unavailable(), t.now);
+    while t.now < started + Duration::from_secs(30) {
+        t.producer.on_register_failed(0, generation, unavailable(), t.now);
+        assert!(t.actions().is_empty());
+        generation += 1;
+        t.backoff(generation);
+    }
+    assert_eq!((generation, t.now - started), (9, Duration::from_secs(30)));
+    t.producer.on_register_failed(0, generation, unavailable(), t.now);
     let failure = SendError::Unavailable("no broker".into());
     assert_eq!(t.actions(), [Action::Created(Err(failure)), Action::Closed]);
 }

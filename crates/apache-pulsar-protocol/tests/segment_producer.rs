@@ -20,6 +20,7 @@
 
 use std::time::{Duration, Instant};
 
+use apache_pulsar_protocol::connection::ConnectionError;
 use apache_pulsar_protocol::entry::decode;
 use apache_pulsar_protocol::frame::PayloadSection;
 use apache_pulsar_protocol::message_id::EntryId;
@@ -31,7 +32,7 @@ use apache_pulsar_protocol::segment_producer::{
     Action, Batching, Outcome, OutgoingMessage, ProducerOptions, Queued, RegisterError, SegmentProducer, SendError,
     SendId,
 };
-use buffa::Message;
+use buffa::{EnumValue, Message};
 use bytes::Bytes;
 
 const TOPIC: &str = "persistent://public/default/t";
@@ -524,6 +525,34 @@ fn it_registers_again_under_the_name_the_broker_gave() {
     assert_eq!(t.producer.on_register_failed(1, busy, t.now), Outcome::Nothing);
     t.backoff(2);
     assert_eq!(registration(&t), (Some("p".into()), Some(false), Some(2)));
+}
+
+/// A broker that refuses the connection, and would again, such as one that has as many as it takes, fails a first
+/// registration at once, with the messages that wait for it. One that comes back tries again, and its messages wait.
+#[test]
+fn a_refused_connection_fails_the_first_registration_only() {
+    let refused = ConnectionError::Refused {
+        error: EnumValue::Known(ServerError::NotAllowedError),
+        message: "Reached the maximum number of connections".into(),
+    };
+    let failed = || RegisterError::Connection(refused.clone());
+    let mut t = Test::new(None);
+    t.producer.push(message(0, "a"), false, t.now);
+    t.actions();
+    let error = SendError::Connection(refused.clone());
+    assert_eq!(t.producer.on_register_failed(0, failed(), t.now), Outcome::Refused(error.clone()));
+    assert_eq!(t.actions(), [Action::Done { send: 0, result: Err(error) }]);
+
+    let mut t = Test::registered(None);
+    t.producer.push(message(0, "a"), false, t.now);
+    assert_eq!(Test::written(&t.actions()), [5]);
+    assert_eq!(t.producer.on_disconnected(0, t.now), Outcome::Nothing);
+    t.backoff(1);
+    assert_eq!(t.producer.on_register_failed(1, failed(), t.now), Outcome::Nothing);
+    assert_eq!(t.producer.registration_failure(), Some(refused.to_string().as_str()));
+    t.backoff(2);
+    t.register(2);
+    assert_eq!(Test::written(&t.actions()), [5]);
 }
 
 /// While its registrations fail, it tries once more just before the send timeout, as Java's does, though its backoff

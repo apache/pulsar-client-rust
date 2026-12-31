@@ -223,14 +223,16 @@ pub enum ErrorKind {
   `ConsumerAssignError`, Key_Shared ranges that overlap another consumer's, is `ConsumerBusy`, and a transaction's
   `InvalidTxnStatus` and `TransactionNotFound` are `TransactionConflict`. `InvalidTopicName`, which Java leaves
   without a category, is `InvalidConfiguration`.
-- What the spec retries (*error-model* §3), the client retries: a lost connection, a broker that isn't ready, a
-  segment that is gone. A failure it keeps retrying ends as a `Timeout`, with the last failure in its message; a
-  message tried ten times, on a segment sealed each time, or whose sealed segment no layout replaces, fails with
-  `TopicTerminated`. What the spec surfaces comes back at once: credentials the broker refuses fail a lookup, a
-  create, a subscribe, and a producer's first registration on a segment, without a retry. A producer already
-  registered on a segment retries them as it retries the lost connection, so that its messages wait, within their send
-  timeout, for a provider with fresh ones; a running consumer subscribes the segment again after a backoff. An
-  authentication provider that fails is an `Authentication` failure, whatever its own error's kind, as in Java V5.
+- What the spec retries (*error-model* §3), the client retries: a lost connection, a broker that isn't ready or can't
+  read its metadata, a segment that is gone. A failure it keeps retrying ends as a `Timeout`, with the last failure in
+  its message; a message tried ten times, on a segment sealed each time, or whose sealed segment no layout replaces,
+  fails with `TopicTerminated`. What the spec surfaces comes back at once: credentials the broker refuses fail a lookup,
+  a create, a subscribe, and a producer's first registration on a segment, without a retry. So do a client certificate
+  that it refuses, as `InvalidConfiguration`, and a broker that takes no more connections, as `Other`
+  ([4](4-connections.md) §4). A producer already registered on a segment retries them as it retries the lost
+  connection, so that its messages wait, within their send timeout, for a provider with fresh ones; a running consumer
+  subscribes the segment again after a backoff. An authentication provider that fails is an `Authentication` failure,
+  whatever its own error's kind, as in Java V5.
 - The spec's `Interrupted` has no Rust counterpart, since Rust threads are not interrupted.
 - An async operation never fails before its future exists: every failure comes out of the future
   (*error-model* §1). Nothing in the public API panics on bad input; that is an `InvalidConfiguration` error. A

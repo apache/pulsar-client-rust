@@ -702,17 +702,18 @@ fn a_list_of_topics_times_out() {
 }
 
 /// Java `BinaryProtoLookupServiceTest.testGetTopicsDoesNotRetryNonRetriableError`: a list of topics that the broker
-/// refuses fails at once, unless the broker is only busy.
+/// refuses fails at once, unless the broker is only busy, or can't read its metadata now.
 #[test]
 fn a_refused_list_of_topics_fails_at_once() {
     run(async {
         let server = WorldServer::start(world()).await;
-        server.with(|w| w.fail_topic_lists.extend([ServerError::AuthorizationError, ServerError::TooManyRequests]));
+        let failures = [ServerError::AuthorizationError, ServerError::TooManyRequests, ServerError::MetadataError];
+        server.with(|w| w.fail_topic_lists.extend(failures));
         let client = client(&server, Duration::from_secs(10));
         let error = client.topics(&listing()).await.unwrap_err();
         assert_eq!((error.kind(), server.received(Type::GET_TOPICS_OF_NAMESPACE)), (ErrorKind::Authorization, 1));
         assert_eq!(client.topics(&listing()).await.unwrap().topics, [TOPIC]);
-        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), 3);
+        assert_eq!(server.received(Type::GET_TOPICS_OF_NAMESPACE), 4);
     });
 }
 

@@ -22,6 +22,7 @@
 use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
+use apache_pulsar_protocol::connection::ConnectionError;
 use apache_pulsar_protocol::consumer::{
     Action, ConsumerOptions, InvalidRanges, KeyShared, ReaderStart, SeekError, SeekTo, SegmentConsumer, StickyRanges,
     UnsubscribeError,
@@ -1206,8 +1207,37 @@ fn subscribe_failures() {
     t.consumer.on_subscribe_failed(2, RegisterError::Unavailable("down".into()), t.now);
     t.advance(Duration::from_secs(5));
     assert_eq!(t.actions(), [Action::Connect { generation: 3 }]);
-    t.consumer.on_subscribe_failed(3, refused(ServerError::TopicNotFound), t.now);
+    t.consumer.on_subscribe_failed(3, full(), t.now);
+    t.advance(Duration::from_secs(5));
+    assert_eq!(t.actions(), [Action::Connect { generation: 4 }]);
+    t.consumer.on_subscribe_failed(4, refused(ServerError::TopicNotFound), t.now);
     assert_eq!(t.actions(), [Action::Closed]);
+}
+
+/// A broker that has as many connections as it takes.
+fn full() -> RegisterError {
+    let error = EnumValue::Known(ServerError::NotAllowedError);
+    RegisterError::Connection(ConnectionError::Refused { error, message: "too many connections".into() })
+}
+
+/// The first subscribe is tried again until the operation timeout, here of a second: the backoff would go on to 1.5 s,
+/// but the last try comes as the time is up.
+#[test]
+fn the_first_subscribe_is_tried_once_more_as_its_time_is_up() {
+    let mut t = Test::new(options());
+    assert_eq!(t.actions(), [Action::Connect { generation: 1 }]);
+    let (started, mut generation) = (t.now, 1);
+    let unavailable = || RegisterError::Unavailable("down".into());
+    while t.now < started + Duration::from_secs(1) {
+        t.consumer.on_subscribe_failed(generation, unavailable(), t.now);
+        let next = t.consumer.poll_timeout().expect("a backoff");
+        t.advance(next - t.now);
+        generation += 1;
+        assert_eq!(t.actions(), [Action::Connect { generation }]);
+    }
+    assert_eq!((generation, t.now - started), (5, Duration::from_secs(1)));
+    t.consumer.on_subscribe_failed(generation, unavailable(), t.now);
+    assert_eq!(t.actions(), [Action::Subscribed(Err(unavailable())), Action::Closed]);
 }
 
 /// Which refusals of a subscribe are worth retrying. For the first one, Go's `TestIsNonRetriableSubscribeError`. Java's
@@ -1227,8 +1257,8 @@ fn which_refusals_of_a_subscribe_are_worth_retrying() {
         ServerError::IncompatibleSchema,
         ServerError::ConsumerAssignError,
         ServerError::NotAllowedError,
-    ]
-    .map(refused);
+    ];
+    let for_good: Vec<_> = for_good.map(refused).into_iter().chain([full()]).collect();
     let retried = [
         refused(ServerError::ServiceNotReady),
         refused(ServerError::MetadataError),
@@ -2416,9 +2446,12 @@ fn an_inclusive_classic_reader_at_the_latest_position_starts_with_the_last_messa
     t.deliver(1, single(5));
     t.take(1);
     assert!(!starts_with_the_last(&t));
-    for (to, expected) in [(SeekTo::Message(EntryId::LATEST), true), (SeekTo::PublishTime(1), false)] {
+    for (generation, to, expected) in [(1, SeekTo::Message(EntryId::LATEST), true), (2, SeekTo::PublishTime(1), false)]
+    {
         t.consumer.seek(to, t.now).unwrap();
-        t.consumer.on_sought(1, Ok(()));
+        t.reconnect();
+        t.consumer.on_sought(generation, Ok(()));
+        t.consumer.on_located(generation + 1, Ok(id(5, -1, 0)));
         assert_eq!(starts_with_the_last(&t), expected, "{to:?}");
     }
 }
@@ -2457,34 +2490,41 @@ fn a_classic_reader_seeks_to_a_message() {
 }
 
 /// Only the broker knows where a publish time leads, or the latest position. A classic reader that seeks there is done
-/// once it subscribed again and was told, whether it subscribes before the broker answers the seek or after. It then
-/// keeps that place, as one that starts at the latest position does.
+/// once it subscribed again and was told, whether the broker answers the seek before it closes the reader's consumer,
+/// after that, or once the reader subscribed again. It then keeps that place, as one that starts at the latest position
+/// does.
 #[test]
 fn a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told() {
     for (to, meanwhile) in
         [(SeekTo::PublishTime(1234), EntryId::EARLIEST), (SeekTo::Message(EntryId::LATEST), EntryId::LATEST)]
     {
-        for answered_first in [true, false] {
+        for answered in ["before the close", "after the close", "once subscribed again"] {
             let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
             t.deliver(1, single(1));
             t.take(1);
             t.consumer.seek(to, t.now).unwrap();
+            assert_eq!(seeks(&t.actions()), [1]);
+            if answered == "before the close" {
+                t.consumer.on_sought(1, Ok(()));
+                // On its way since before the seek.
+                t.deliver(1, single(2));
+                assert!(t.actions().is_empty());
+            }
             t.consumer.on_disconnected(1, t.now);
-            t.actions();
-            if answered_first {
+            if answered == "after the close" {
                 t.consumer.on_sought(1, Ok(()));
             }
             t.advance(Duration::from_millis(200));
             assert_eq!((next_start(&t), t.actions()), (meanwhile, vec![Action::Connect { generation: 2 }]));
             t.consumer.on_subscribed(2, 7);
-            if !answered_first {
+            if answered == "once subscribed again" {
                 assert!(t.actions().is_empty());
                 t.consumer.on_sought(1, Ok(()));
             }
             assert_eq!((next_start(&t), t.actions()), (meanwhile, vec![Action::Locate { generation: 2 }]));
             assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::InProgress));
             t.consumer.on_located(2, Ok(id(6, -1, 0)));
-            assert_eq!(t.actions(), [granted(), Action::Sought(Ok(()))]);
+            assert_eq!((t.actions(), t.consumer.available()), (vec![granted(), Action::Sought(Ok(()))], 0));
             t.reconnect();
             assert_eq!(next_start(&t), id(7, -1, 0));
         }
@@ -2493,8 +2533,9 @@ fn a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told() {
 
 /// If a classic reader has to subscribe again before it was told where its seek led, the broker may have lost the
 /// place, with the topic: the reader seeks again. If the broker doesn't tell, or not within the operation timeout, the
-/// seek fails, and the reader goes on from wherever it is. A seek that the broker didn't answer fails at once, and the
-/// reader's place is what it was.
+/// seek fails, and the reader goes on from wherever it is. So it does if the broker answers, but doesn't close the
+/// reader's consumer within that time. A seek that the broker didn't answer fails at once, and the reader's place is what
+/// it was.
 #[test]
 fn a_classic_reader_seeks_again_until_it_knows_its_place() {
     let to = SeekTo::PublishTime(1234);
@@ -2536,6 +2577,15 @@ fn a_classic_reader_seeks_again_until_it_knows_its_place() {
     t.consumer.on_located(2, Ok(id(6, -1, 0)));
     assert_eq!((next_start(&t), t.actions()), (id(7, -1, 0), vec![granted()]));
 
+    t.consumer.seek(to, t.now).unwrap();
+    t.consumer.on_sought(2, Ok(()));
+    t.actions();
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_secs(1)));
+    t.advance(Duration::from_secs(1));
+    assert_eq!((next_start(&t), t.actions()), (EntryId::EARLIEST, vec![Action::Sought(Err(SeekError::Timeout))]));
+
+    let mut t = moved();
+    t.consumer.on_located(2, Ok(id(6, -1, 0)));
     t.consumer.seek(to, t.now).unwrap();
     t.consumer.on_disconnected(2, t.now);
     t.actions();

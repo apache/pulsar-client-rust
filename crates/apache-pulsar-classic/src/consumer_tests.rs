@@ -2110,6 +2110,26 @@ fn a_topic_whose_partitions_arent_known_fails_the_subscribe() {
     });
 }
 
+/// A subscribe waits out a broker's trouble with its metadata, as Java's does, as it asks for the partitions of its
+/// topics, or for the topics that match a pattern.
+#[test]
+fn a_subscribe_waits_out_a_brokers_trouble_with_its_metadata() {
+    run(async {
+        let server = WorldServer::start(world_to_match(true)).await;
+        let client = local_client(&server).await;
+        server.with(|w| {
+            w.fail_partition_lookups.extend([ServerError::MetadataError; 2]);
+            w.fail_topic_lists.extend([ServerError::MetadataError; 2]);
+        });
+        let named = builder_on(&client, [MATCHING[0].0], SubscriptionType::Shared).subscribe();
+        named.await.unwrap();
+        assert_eq!(server.received(Type::PARTITIONED_METADATA), 3);
+        matching(&client, PATTERN).subscribe().await.unwrap();
+        assert!(server.received(Type::GET_TOPICS_OF_NAMESPACE) >= 3);
+        client.close().await.unwrap();
+    });
+}
+
 /// Java `TopicsConsumerImplTest.testSubscriptionMustCompleteWhenOperationTimeoutOnMultipleTopics`: a subscribe that the
 /// broker doesn't answer in time, on one topic or on all, fails with a timeout, and leaves no consumer.
 #[test]

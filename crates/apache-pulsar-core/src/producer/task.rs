@@ -393,6 +393,7 @@ where
 /// The public error for a send's failure.
 pub fn send_error(error: SendError) -> Error {
     let kind = match &error {
+        SendError::Connection(refused) => return refused.clone().into(),
         SendError::AlreadyClosed => ErrorKind::AlreadyClosed,
         SendError::Timeout | SendError::TimedOutRetrying(_) | SendError::Unavailable(_) => ErrorKind::Timeout,
         SendError::Server { error, .. } => server_error_kind(EnumValue::Known(*error)),
@@ -405,6 +406,7 @@ pub fn send_error(error: SendError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use apache_pulsar_protocol::connection::ConnectionError;
     use apache_pulsar_protocol::layout::LayoutError;
 
     use super::*;
@@ -412,7 +414,9 @@ mod tests {
     #[test]
     fn send_failures_map_to_kinds() {
         let terminated = SendError::Server { error: ServerError::TopicTerminatedError, message: "sealed".into() };
+        let refused = SendError::Connection(ConnectionError::Certificate("expired".into()));
         let cases = [
+            (refused, ErrorKind::InvalidConfiguration),
             (SendError::AlreadyClosed, ErrorKind::AlreadyClosed),
             (SendError::Timeout, ErrorKind::Timeout),
             (SendError::TimedOutRetrying("no broker".into()), ErrorKind::Timeout),

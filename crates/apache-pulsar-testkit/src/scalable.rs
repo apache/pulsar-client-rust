@@ -267,8 +267,12 @@ struct TopicWatch {
 #[derive(Debug)]
 pub struct World {
     pub features: FeatureFlags,
+    /// Refuse the connections with this error, as a broker that has as many as it takes does.
+    pub refuse_connections: Option<ServerError>,
     /// How to answer `CommandLookupTopic`, for every topic.
     pub lookup: LookupAnswer,
+    /// Errors to answer the next `CommandLookupTopic` with, one each.
+    pub fail_lookups: VecDeque<ServerError>,
     /// Whether a lookup of a missing topic creates it, with one segment.
     pub auto_create: bool,
     /// Whether segments discard a sequence id at or below the last one stored for the producer name.
@@ -305,6 +309,9 @@ pub struct World {
     pub hold_seeks: bool,
     /// Errors to answer the next seeks with, one each, instead of moving the subscription.
     pub fail_seeks: VecDeque<ServerError>,
+    /// While set, the consumers that a seek closes aren't told, until [`World::release_closes`]: the broker can answer a
+    /// seek by time first.
+    pub hold_closes: bool,
     /// While set, `CommandGetLastMessageId` waits unanswered until [`World::release_last_message_ids`].
     pub hold_last_message_ids: bool,
     /// Errors to answer the next `CommandGetLastMessageId` with, one each.
@@ -343,6 +350,7 @@ pub struct World {
     held_producers: Vec<(ConnId, BaseCommand)>,
     held_subscribes: Vec<(ConnId, BaseCommand)>,
     held_seeks: Vec<(ConnId, BaseCommand)>,
+    held_closes: Vec<(ConnId, BaseCommand)>,
     held_last_message_ids: Vec<(ConnId, BaseCommand)>,
     held_schemas: Vec<(ConnId, BaseCommand)>,
     next_conn: ConnId,
@@ -362,7 +370,9 @@ impl Default for World {
                 supports_scalable_topics: Some(true),
                 ..Default::default()
             },
+            refuse_connections: None,
             lookup: LookupAnswer::Silent,
+            fail_lookups: VecDeque::new(),
             auto_create: true,
             dedup: false,
             batch_index_acks: true,
@@ -377,6 +387,7 @@ impl Default for World {
             hold_subscribes_to: BTreeSet::new(),
             hold_seeks: false,
             fail_seeks: VecDeque::new(),
+            hold_closes: false,
             hold_last_message_ids: false,
             fail_last_message_ids: VecDeque::new(),
             hold_schemas: false,
@@ -397,6 +408,7 @@ impl Default for World {
             held_producers: Vec::new(),
             held_subscribes: Vec::new(),
             held_seeks: Vec::new(),
+            held_closes: Vec::new(),
             held_last_message_ids: Vec::new(),
             held_schemas: Vec::new(),
             next_conn: 0,
@@ -773,6 +785,13 @@ impl World {
         }
     }
 
+    /// Tells the consumers that seeks closed while [`World::hold_closes`] was set, in order.
+    pub fn release_closes(&mut self) {
+        for (conn, close) in std::mem::take(&mut self.held_closes) {
+            self.push(conn, close);
+        }
+    }
+
     /// Stores an entry in a segment as if another client produced it, a batch and/or compressed as `metadata`
     /// says, and dispatches it. Returns its `(ledger id, entry id)`.
     ///
@@ -1021,8 +1040,12 @@ impl World {
         let EnumValue::Known(kind) = command.r#type else { return };
         match kind {
             Type::CONNECT => {
-                let connected = reply::connected(self.features.clone());
-                self.push(conn, connected);
+                let answer = match self.refuse_connections {
+                    // It answers no request: as the broker's -1, on the wire.
+                    Some(error) => reply::error(u64::MAX, error, "Reached the maximum number of connections"),
+                    None => reply::connected(self.features.clone()),
+                };
+                self.push(conn, answer);
             }
             Type::PING => self.push(conn, reply::pong()),
             Type::PARTITIONED_METADATA => {
@@ -1034,7 +1057,11 @@ impl World {
                 self.push(conn, answer);
             }
             Type::LOOKUP if self.lookup != LookupAnswer::Silent => {
-                let answer = reply::lookup(command.lookupTopic.request_id, &self.lookup);
+                let failed = self.fail_lookups.pop_front().map(|error| {
+                    let message = format!("{error:?}");
+                    LookupAnswer::Fail { error, message }
+                });
+                let answer = reply::lookup(command.lookupTopic.request_id, failed.as_ref().unwrap_or(&self.lookup));
                 self.push(conn, answer);
             }
             Type::SCALABLE_TOPIC_LOOKUP if self.lookups_to_answer == 0 => {}

@@ -234,8 +234,9 @@ impl<T: 'static> QueueConsumerBuilder<T, ThreadSafe> {
     /// # Errors
     ///
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the topic or the subscription name is missing or
-    ///   malformed, the receiver queue or the acknowledgment group size is 0, or the schema is a key/value schema with
-    ///   a part of [`Schema::auto_consume`], which reads key/value messages whole.
+    ///   malformed, the receiver queue or the acknowledgment group size is 0, the schema is a key/value schema with a
+    ///   part of [`Schema::auto_consume`], which reads key/value messages whole, or the broker refuses the client's
+    ///   certificate.
     /// - [`NotFound`](ErrorKind::NotFound): the topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](ErrorKind::Authentication), [`Authorization`](ErrorKind::Authorization) and
     ///   [`UnsupportedBroker`](ErrorKind::UnsupportedBroker), from the brokers.
@@ -244,6 +245,7 @@ impl<T: 'static> QueueConsumerBuilder<T, ThreadSafe> {
     ///   another kind holds it.
     /// - [`Timeout`](ErrorKind::Timeout): no layout, or a segment not subscribed, within the operation timeout;
     ///   [`Connect`](ErrorKind::Connect): the broker that serves the topic can't be reached.
+    /// - [`Other`](ErrorKind::Other): the broker takes no more connections, or failed otherwise.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.
     pub async fn subscribe(self) -> Result<QueueConsumer<T>> {
         let ThreadSafe(client) = &self.client;

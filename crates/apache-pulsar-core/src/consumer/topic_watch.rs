@@ -120,7 +120,7 @@ impl TopicWatch {
             }
             Err(error) => match RegisterError::from(error) {
                 RegisterError::Server { error, .. } => WatchEvent::Refused(error),
-                RegisterError::Unavailable(_) => self.lost(),
+                RegisterError::Connection(_) | RegisterError::Unavailable(_) => self.lost(),
             },
         }
     }

@@ -18,7 +18,11 @@
 //! Client options: what the builder refuses, the TLS setups it accepts, and the authentication providers.
 
 use compio::rustls;
-use compio::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use compio::rustls::client::danger::HandshakeSignatureValid;
+use compio::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use compio::rustls::server::WebPkiClientVerifier;
+use compio::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use compio::rustls::{CertificateError, DigitallySignedStruct, DistinguishedName};
 
 use super::*;
 use crate::auth::Authentication;
@@ -51,26 +55,77 @@ fn server_config(
     client_ca: Option<&[u8]>,
     names: &[&str],
 ) -> (TlsAcceptor, TempFile) {
+    let verifier = client_ca.map(|pem| -> Arc<dyn ClientCertVerifier> {
+        use rustls::pki_types::pem::PemObject;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(pem).unwrap()).unwrap();
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap()
+    });
+    let (config, trust) = server_verifying(versions, verifier, names);
+    (TlsAcceptor::from(config), trust)
+}
+
+/// A broker's TLS setup speaking `versions`, with a certificate for `names`, and a file to trust that certificate. With
+/// `verifier`, it requires a client certificate that this one takes.
+fn server_verifying(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    verifier: Option<Arc<dyn ClientCertVerifier>>,
+    names: &[&str],
+) -> (Arc<rustls::ServerConfig>, TempFile) {
     let names = names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     let certified = rcgen::generate_simple_self_signed(names).unwrap();
     let cert: CertificateDer<'static> = certified.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder =
-        rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
-    let builder = match client_ca {
+    let builder = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap();
+    let builder = match verifier {
         None => builder.with_no_client_auth(),
-        Some(pem) => {
-            use rustls::pki_types::pem::PemObject;
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(CertificateDer::from_pem_slice(pem).unwrap()).unwrap();
-            let verifier =
-                rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap();
-            builder.with_client_cert_verifier(verifier)
-        }
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
     };
     let config = builder.with_single_cert(vec![cert], key).unwrap();
-    (TlsAcceptor::from(Arc::new(config)), TempFile::new(certified.cert.pem().as_bytes()))
+    (Arc::new(config), TempFile::new(certified.cert.pem().as_bytes()))
+}
+
+/// Refuses each client certificate for the same reason, which gives the TLS alert.
+#[derive(Debug)]
+struct Refusing(CertificateError);
+
+impl ClientCertVerifier for Refusing {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Err(self.0.clone().into())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// Builds a client from `builder`, looks `TOPIC` up, and closes it.
@@ -265,6 +320,75 @@ fn mutual_tls_presents_the_client_certificate() {
 
         // Without the certificate, the broker refuses the handshake.
         assert!(lookup_with(builder()).await.is_err());
+    });
+}
+
+/// A broker's TLS handshakes with `config`, one connection at a time, which refuse the client: its port, and how many
+/// connections it took. Unlike `SimServer`'s, which leaves the alert behind as it closes, it sends it.
+fn refusing_handshakes(config: Arc<rustls::ServerConfig>) -> (u16, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut tls = rustls::ServerConnection::new(config.clone()).unwrap();
+            assert!(tls.complete_io(&mut tcp.unwrap()).is_err(), "the handshake went through");
+        }
+    });
+    (port, connections)
+}
+
+/// Java `ClientCnxTlsTest` and `TlsProducerConsumerTest.testMissingTlsClientCertificateFailsWithoutRetry`, only on
+/// master: a broker that refuses the client's certificate, or misses it, fails the lookup at once, with its alert,
+/// whether that comes during the client's handshake, in TLS 1.2, or after it, in TLS 1.3
+/// (`testTlsAuthenticationAlertIsNotRetriable`). After any other alert the client tries again
+/// (`testOtherConnectionFailuresRemainRetriable`), and the timeout says why.
+#[test]
+fn a_refused_client_certificate_isnt_tried_again() {
+    let other = CertificateError::Other(rustls::OtherError(Arc::new(std::fmt::Error)));
+    let refused = [
+        (None, "CertificateRequired"),
+        (Some(CertificateError::BadEncoding), "BadCertificate"),
+        (Some(CertificateError::InvalidPurpose), "UnsupportedCertificate"),
+        (Some(CertificateError::Revoked), "CertificateRevoked"),
+        (Some(CertificateError::Expired), "CertificateExpired"),
+        (Some(other), "CertificateUnknown"),
+        (Some(CertificateError::UnknownIssuer), "UnknownCA"),
+    ];
+    let retried = [
+        (Some(CertificateError::BadSignature), "DecryptError"),
+        (Some(CertificateError::ApplicationVerificationFailure), "AccessDenied"),
+    ];
+    run(async {
+        let (chain, key) = certificate(&["client"]);
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            for (why, alert) in refused.iter().chain(&retried) {
+                let verifier = Arc::new(Refusing(why.clone().unwrap_or(CertificateError::BadEncoding)));
+                let (config, ca_file) = server_verifying(&[version], Some(verifier), &["localhost"]);
+                let (port, connections) = refusing_handshakes(config);
+                let builder = local::PulsarClient::builder()
+                    .service_url(format!("pulsar+ssl://localhost:{port}"))
+                    .tls_policy(trusting(ca_file.path()));
+                let error = error_of(match why {
+                    None => lookup_with(builder).await,
+                    Some(_) => {
+                        let tls = TlsAuthentication::from_pem(chain.clone(), key.clone());
+                        lookup_with(builder.authentication(tls)).await
+                    }
+                });
+                let connections = connections.load(Ordering::SeqCst);
+                let what = format!("{version:?}, {alert}, {connections} connections: {error}");
+                assert!(error.to_string().ends_with(&format!("received fatal alert: {alert}")), "{what}");
+                if retried.iter().any(|(_, retried)| retried == alert) {
+                    assert_eq!(error.kind(), ErrorKind::Timeout, "{what}");
+                    assert!(connections > 1, "{what}");
+                } else {
+                    assert_eq!((error.kind(), connections), (ErrorKind::InvalidConfiguration, 1), "{what}");
+                }
+            }
+        }
     });
 }
 

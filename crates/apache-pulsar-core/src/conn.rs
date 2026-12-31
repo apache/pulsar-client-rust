@@ -24,6 +24,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
+use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
@@ -33,7 +34,7 @@ use apache_pulsar_protocol::connection::{
     BrokerInfo, ConnectOptions, Connection, ConnectionError, Event, IdKind, State, push_target,
 };
 use apache_pulsar_protocol::frame::Frame;
-use apache_pulsar_protocol::lookup::BrokerAddress;
+use apache_pulsar_protocol::lookup::{BrokerAddress, HostPort};
 use apache_pulsar_protocol::proto::{BaseCommand, MessageMetadata};
 use bytes::Bytes;
 use compio::runtime::JoinHandle;
@@ -119,6 +120,11 @@ impl ConnHandle {
         self.inner.closed.get()
     }
 
+    /// Whether both are handles to the same connection.
+    pub(crate) fn is(&self, other: &ConnHandle) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Sends a request built from its request id, and waits for the response.
     pub async fn request(&self, build: impl FnOnce(u64) -> BaseCommand + 'static) -> Result<Frame> {
         let (reply, response) = oneshot::channel();
@@ -202,19 +208,27 @@ fn provider_failed(error: Error) -> Error {
     Error::with_source(ErrorKind::Authentication, format!("the authentication provider failed: {error}"), error)
 }
 
-/// Connects to `address` and completes the handshake within the connect timeout.
+/// Why there is no connection to `address`.
+fn connect_failed(address: &HostPort, error: io::Error) -> Error {
+    if let Some(refused) = net::refused_certificate(&error) {
+        return refused.into();
+    }
+    if error.kind() == io::ErrorKind::TimedOut {
+        return Error::new(ErrorKind::Timeout, format!("connecting to {address} timed out"));
+    }
+    // With the reason, such as the certificate at fault: the retries keep only the message.
+    Error::with_source(ErrorKind::Connect, format!("can't connect to {address}: {error}"), error)
+}
+
+/// Connects to `address` and completes the handshake within the connect timeout, which each address of its host has.
 pub(crate) async fn open(address: BrokerAddress, config: &ClientConfig) -> Result<ConnHandle> {
-    let started = Instant::now();
-    let timeout = config.connect_timeout;
-    let stream = compio::time::timeout(timeout, net::connect(&address.physical, config.tls.as_ref()))
-        .await
-        .map_err(|_| Error::new(ErrorKind::Timeout, format!("connecting to {} timed out", address.physical)))?
-        .map_err(|e| Error::with_source(ErrorKind::Connect, format!("can't connect to {}", address.physical), e))?;
+    let connected = net::connect(&address.physical, config.tls.as_ref(), config.connect_timeout).await;
+    let (stream, deadline) = connected.map_err(|error| connect_failed(&address.physical, error))?;
 
     // The provider may fetch a token: it counts against the connect timeout too.
     let (auth_method, auth_data) = match &config.authentication {
         Some(auth) => {
-            let data = compio::time::timeout(timeout.saturating_sub(started.elapsed()), auth.auth_data())
+            let data = compio::time::timeout_at(deadline, auth.auth_data())
                 .await
                 .map_err(|_| Error::new(ErrorKind::Timeout, "the authentication provider did not answer in time"))?
                 .map_err(provider_failed)?;
@@ -226,7 +240,7 @@ pub(crate) async fn open(address: BrokerAddress, config: &ClientConfig) -> Resul
         auth_method,
         auth_data,
         proxy_to_broker_url: address.through_proxy().then(|| address.proxy_target()),
-        handshake_timeout: timeout.saturating_sub(started.elapsed()),
+        handshake_timeout: deadline.saturating_duration_since(Instant::now()),
         operation_timeout: config.operation_timeout,
         keepalive_interval: config.keepalive_interval,
         ..Default::default()
@@ -372,7 +386,8 @@ impl Driver {
                 true
             }
             Poll::Ready(Err(error)) => {
-                self.connection.close(ConnectionError::Disconnected(error.to_string()));
+                let refused = net::refused_certificate(&error);
+                self.connection.close(refused.unwrap_or_else(|| ConnectionError::Disconnected(error.to_string())));
                 true
             }
         }

@@ -251,7 +251,8 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     /// # Errors
     ///
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the topic is missing or malformed, the schema is
-    ///   one only consumers decode with ([`Schema::auto_consume`]), or this build leaves the codec out.
+    ///   one only consumers decode with ([`Schema::auto_consume`]), this build leaves the codec out, or the broker
+    ///   refuses the client's certificate.
     /// - [`NotFound`](ErrorKind::NotFound): the topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](ErrorKind::Authentication), [`Authorization`](ErrorKind::Authorization) and
     ///   [`UnsupportedBroker`](ErrorKind::UnsupportedBroker), from the broker that serves the topic.
@@ -260,6 +261,7 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     ///   meets them in its sends.
     /// - [`Timeout`](ErrorKind::Timeout): no layout, or for an exclusive producer no segment's broker, within the
     ///   operation timeout; [`Connect`](ErrorKind::Connect): the broker that serves the topic can't be reached.
+    /// - [`Other`](ErrorKind::Other): the broker takes no more connections, or failed otherwise.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.
     pub async fn create(self) -> Result<Producer<T>> {
         let ThreadSafe(client) = &self.client;

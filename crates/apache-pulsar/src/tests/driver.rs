@@ -18,6 +18,8 @@
 //! The connection driver: writes the socket takes only in part, a read that fails, connect timeouts, requests
 //! that fail before reaching the broker, authentication challenges, pushed commands and refusals.
 
+use apache_pulsar_protocol::proto::ServerError;
+
 use super::*;
 
 #[test]
@@ -491,11 +493,113 @@ fn a_refused_connection_says_why() {
     });
 }
 
+/// A broker that has as many connections as it takes.
+fn full(address: &HostPort) -> Behavior {
+    let mut behavior = self_serving(address);
+    behavior.broker.refuse = Some(ServerError::NotAllowedError);
+    behavior
+}
+
+/// A broker that has as many connections as it takes says so as the client connects: the lookup fails with that at
+/// once.
+#[test]
+fn a_broker_at_its_limit_of_connections_isnt_asked_again() {
+    run(async {
+        let server = SimServer::start(None, full).await;
+        let client = local::PulsarClient::builder().service_url(server.service_url("pulsar")).build().await.unwrap();
+        let error = client.lookup(TOPIC).await.unwrap_err();
+        assert_eq!(error.to_string(), "Other: broker refused the connection: NotAllowedError: refused");
+        assert_eq!(server.connections.get(), 1);
+        client.close().await.unwrap();
+    });
+}
+
+/// With several hosts in the service URL, a broker that takes no more connections leaves the lookup to the next one,
+/// where the client stays, once that one is ready. The lookup fails once they all refuse it, one after the other.
+#[test]
+fn a_broker_at_its_limit_of_connections_leaves_a_lookup_to_the_next_host() {
+    run(async {
+        let refusing = SimServer::start(None, full).await;
+        let connections = Cell::new(0);
+        let server = SimServer::start(None, move |address| {
+            connections.set(connections.get() + 1);
+            let mut behavior = self_serving(address);
+            if connections.get() == 1 {
+                behavior.broker.default_lookup =
+                    LookupAnswer::Fail { error: ServerError::ServiceNotReady, message: "starting".into() };
+            }
+            behavior
+        })
+        .await;
+        let url = format!("pulsar://{},{}", refusing.address, server.address);
+        let client = local::PulsarClient::builder().service_url(url).build().await.unwrap();
+        for _ in 0..3 {
+            client.lookup(TOPIC).await.unwrap();
+        }
+        assert_eq!((refusing.connections.get(), server.connections.get()), (2, 2));
+        client.close().await.unwrap();
+
+        let url = format!("pulsar://{0},{0}", refusing.address);
+        let client = local::PulsarClient::builder().service_url(url).build().await.unwrap();
+        let error = client.lookup(TOPIC).await.unwrap_err();
+        assert_eq!(error.to_string(), "Other: broker refused the connection: NotAllowedError: refused");
+        assert_eq!(refusing.connections.get(), 4);
+        client.close().await.unwrap();
+    });
+}
+
+/// Java `MutualAuthenticationTest.testAuthentication`: a broker can challenge the client before it is connected. It is
+/// once it answered, over the same connection.
+#[test]
+fn a_challenge_can_come_before_the_client_is_connected() {
+    /// Answers `CONNECT`, then the broker's challenge.
+    struct Mutual;
+    impl crate::Authentication for Mutual {
+        fn method_name(&self) -> &str {
+            "MutualAuthentication"
+        }
+        fn auth_data(&self) -> crate::auth::AuthFuture {
+            Box::pin(async { Ok(b"MutualClientAuthInit".to_vec()) })
+        }
+        fn challenge(&self, challenge: &[u8]) -> crate::auth::AuthFuture {
+            assert_eq!(challenge, b"ResponseMutualClientAuthInit");
+            Box::pin(async { Ok(b"MutualClientStep1".to_vec()) })
+        }
+    }
+
+    run(async {
+        let server = SimServer::start(None, |address| {
+            let mut behavior = self_serving(address);
+            behavior.push_after_connect = vec![reply::auth_challenge(b"ResponseMutualClientAuthInit")];
+            // It doesn't answer CONNECT, but the client's answer to its challenge, the only other command.
+            behavior.broker.mute = true;
+            let connected = reply::connected(behavior.broker.features.clone());
+            behavior.broker.on_command = Some(Box::new(move |_| vec![connected.clone()]));
+            behavior
+        })
+        .await;
+        let client = local::PulsarClient::builder()
+            .service_url(server.service_url("pulsar"))
+            .authentication(Mutual)
+            .build()
+            .await
+            .unwrap();
+        client.lookup(TOPIC).await.unwrap();
+        let connects = server.received(Type::CONNECT);
+        assert_eq!(connects.len(), 1);
+        let connect = connects[0].connect.as_option().unwrap();
+        assert_eq!(connect.auth_method_name.as_deref(), Some("MutualAuthentication"));
+        assert_eq!(connect.auth_data.as_deref(), Some(&b"MutualClientAuthInit"[..]));
+        assert_eq!(server.auth_responses(), ["MutualClientStep1"]);
+        client.close().await.unwrap();
+    });
+}
+
 #[test]
 fn streams_print_whether_they_are_encrypted() {
     run(async {
         let server = SimServer::start(None, self_serving).await;
-        let plain = crate::net::connect(&server.address, None).await.unwrap();
+        let (plain, _) = crate::net::connect(&server.address, None, Duration::from_secs(10)).await.unwrap();
         assert_eq!(format!("{plain:?}"), "Stream::Plain");
 
         let (acceptor, _) = tls_fixture();
@@ -505,7 +609,8 @@ fn streams_print_whether_they_are_encrypted() {
             .tls_policy(TlsPolicy::insecure())
             .into_config()
             .unwrap();
-        let tls = crate::net::connect(&server.address, config.tls.as_ref()).await.unwrap();
+        let (tls, _) =
+            crate::net::connect(&server.address, config.tls.as_ref(), Duration::from_secs(10)).await.unwrap();
         assert_eq!(format!("{tls:?}"), "Stream::Tls");
     });
 }

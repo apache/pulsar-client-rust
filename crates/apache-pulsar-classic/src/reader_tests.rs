@@ -691,6 +691,34 @@ fn a_seek_ends_once_the_broker_tells_where_it_led() {
     });
 }
 
+/// A broker under load can answer a seek by time before it closes the reader's consumer, as 4.0.14 and 5.0.1 do. The seek
+/// waits for that too, and then for the reader to know where it led: past the last message, it has none to read, and it
+/// can seek again.
+#[test]
+fn a_seek_waits_for_the_close_that_its_answer_overtook() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        send(&client, &numbered(0..3), false).await;
+        let reader = reader(&client, &MessageId::earliest(), false).await;
+        assert_eq!(read_to_the_end(&reader).await, numbered(0..3));
+
+        server.with(|w| w.hold_closes = true);
+        let mut seeking = Box::pin(reader.seek_by_time(SystemTime::now() + Duration::from_secs(1)));
+        let over = compio::time::timeout(Duration::from_millis(100), &mut seeking).await;
+        assert!(over.is_err(), "the broker answered, but didn't close the consumer yet");
+        server.with(|w| {
+            w.hold_closes = false;
+            w.release_closes();
+        });
+        seeking.await.unwrap();
+        assert!(!has_message(&reader).await);
+        reader.seek_by_time(UNIX_EPOCH).await.unwrap();
+        assert_eq!((server.received(Type::SEEK), read_to_the_end(&reader).await), (2, numbered(0..3)));
+        client.close().await.unwrap();
+    });
+}
+
 /// Go `TestReaderConnectError`: a reader whose broker can't be reached isn't created. Then
 /// `TestReaderWithMultipleHosts`: it is, and reads, if another host of the service URL can.
 #[test]
