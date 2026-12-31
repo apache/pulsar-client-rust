@@ -88,7 +88,8 @@ loops serves both. How an application gets both handles on one core client is se
 The same shape as `apache-pulsar` ([7](7-api.md)):
 
 - **Three APIs, one implementation:** thread-safe (the default), local and blocking ([7](7-api.md) §1), with builders
-  over plain-data configuration ([7](7-api.md) §11).
+  over plain-data configuration ([7](7-api.md) §11). The thread-safe one's futures and builders are `Send`: the
+  application can spawn tasks that create producers, consumers and readers, and use them.
 - **Client:** `PulsarClient`, with `new_producer`, `new_consumer` and `new_reader`, each taking a schema.
 - **Names** follow Java's v4 builders, in Rust's case, as `apache-pulsar` does for V5.
 - **Errors:** `apache-pulsar`'s `Error` and `ErrorKind`, plus the kinds the classic API needs.

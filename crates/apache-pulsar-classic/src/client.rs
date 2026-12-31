@@ -30,6 +30,10 @@ use crate::reader::ReaderBuilder;
 use crate::{Result, Schema};
 
 /// A Pulsar client. `Send + Sync`, and cheap to clone: clones are the same client.
+///
+/// Its futures, and those of its producers, consumers and readers, run on any executor and are `Send`, as its builders
+/// are: a task that the application spawns, as with `tokio::spawn`, can create producers, consumers and readers, and
+/// use them, with a clone of the client.
 #[derive(Clone)]
 pub struct PulsarClient {
     pub(crate) core: Client,

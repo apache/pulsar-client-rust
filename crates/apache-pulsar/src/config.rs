@@ -28,24 +28,29 @@ pub(crate) use apache_pulsar_core::config::{ClientConfig, bounded};
 
 use crate::auth::Authentication;
 use crate::error::Result;
+use crate::{PulsarClient, local};
+
+// Each marker holds its API's client. A builder of producers or consumers has the marker of its API as its client, and
+// so is `Send` if that client is. A type that only names its API has a `PhantomData<fn() -> Api>`, which is always
+// `Send` and `Sync`: a `PhantomData<Api>` wouldn't be for the local API, whose client stays on one thread.
 
 /// Marks a builder for the thread-safe client.
-#[derive(Debug, Clone, Copy)]
-pub enum ThreadSafe {}
+#[derive(Debug, Clone)]
+pub struct ThreadSafe(pub(crate) PulsarClient);
 
 /// Marks a builder for the local client.
-#[derive(Debug, Clone, Copy)]
-pub enum Local {}
+#[derive(Debug, Clone)]
+pub struct Local(pub(crate) local::PulsarClient);
 
-/// Marks a builder for the blocking client.
-#[derive(Debug, Clone, Copy)]
-pub enum Blocking {}
+/// Marks a builder for the blocking client, which wraps the thread-safe one.
+#[derive(Debug, Clone)]
+pub struct Blocking(pub(crate) PulsarClient);
 
 /// Builds a client. `PulsarClient::builder()` and `local::PulsarClient::builder()` both return one; the type
 /// parameter only decides which client `build` makes.
 pub struct ClientBuilder<Api> {
     pub(crate) options: ClientOptions,
-    _api: PhantomData<Api>,
+    _api: PhantomData<fn() -> Api>,
 }
 
 impl<Api> fmt::Debug for ClientBuilder<Api> {

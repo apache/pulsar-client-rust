@@ -31,7 +31,7 @@ The shapes below are proposals; details will move as the code is written.
 
 | Module | Types | For |
 |---|---|---|
-| `apache_pulsar` | `Send + Sync` handles. Futures that run on any executor. | Everyone; the default. |
+| `apache_pulsar` | `Send + Sync` handles. Futures that run on any executor, and are `Send`, as the builders are: the application can spawn tasks that create producers and consumers, and use them. | Everyone; the default. |
 | `apache_pulsar::local` | A `!Send` client, used inside a compio runtime the caller runs; its producers run on that runtime. A producer's handle only holds a channel to its task, so it is `Send` too. | Thread-per-core applications ([2](2-architecture.md) §4.2). |
 | `apache_pulsar::blocking` | Blocking wrappers over the default API. | Code without an async runtime (*client-api* §1). |
 
