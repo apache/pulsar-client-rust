@@ -309,6 +309,9 @@ pub struct World {
     pub hold_seeks: bool,
     /// Errors to answer the next seeks with, one each, instead of moving the subscription.
     pub fail_seeks: VecDeque<ServerError>,
+    /// While set, the consumers that a seek closes aren't told, until [`World::release_closes`]: the broker can answer a
+    /// seek by time first.
+    pub hold_closes: bool,
     /// While set, `CommandGetLastMessageId` waits unanswered until [`World::release_last_message_ids`].
     pub hold_last_message_ids: bool,
     /// Errors to answer the next `CommandGetLastMessageId` with, one each.
@@ -347,6 +350,7 @@ pub struct World {
     held_producers: Vec<(ConnId, BaseCommand)>,
     held_subscribes: Vec<(ConnId, BaseCommand)>,
     held_seeks: Vec<(ConnId, BaseCommand)>,
+    held_closes: Vec<(ConnId, BaseCommand)>,
     held_last_message_ids: Vec<(ConnId, BaseCommand)>,
     held_schemas: Vec<(ConnId, BaseCommand)>,
     next_conn: ConnId,
@@ -383,6 +387,7 @@ impl Default for World {
             hold_subscribes_to: BTreeSet::new(),
             hold_seeks: false,
             fail_seeks: VecDeque::new(),
+            hold_closes: false,
             hold_last_message_ids: false,
             fail_last_message_ids: VecDeque::new(),
             hold_schemas: false,
@@ -403,6 +408,7 @@ impl Default for World {
             held_producers: Vec::new(),
             held_subscribes: Vec::new(),
             held_seeks: Vec::new(),
+            held_closes: Vec::new(),
             held_last_message_ids: Vec::new(),
             held_schemas: Vec::new(),
             next_conn: 0,
@@ -776,6 +782,13 @@ impl World {
     pub fn release_seeks(&mut self) {
         for (conn, answer) in std::mem::take(&mut self.held_seeks) {
             self.push(conn, answer);
+        }
+    }
+
+    /// Tells the consumers that seeks closed while [`World::hold_closes`] was set, in order.
+    pub fn release_closes(&mut self) {
+        for (conn, close) in std::mem::take(&mut self.held_closes) {
+            self.push(conn, close);
         }
     }
 

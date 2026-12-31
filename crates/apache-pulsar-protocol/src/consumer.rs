@@ -85,7 +85,8 @@
 //!   cluster. Or they start some time back, which the broker counts each time that a subscribe says so. Only the broker
 //!   knows where that leads, where the latest position is, or that of a publish time. A classic reader that starts or
 //!   seeks there asks it first ([`Action::Locate`]), then waits for the messages: if it has to subscribe again before
-//!   the first one, it goes on from the same place.
+//!   the first one, it goes on from the same place. The broker's answer to a seek to a publish time can come before it
+//!   closes the reader's consumer: the reader waits for that too, and asks once it has subscribed again.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
@@ -388,7 +389,8 @@ enum Seek {
     Waiting { to: SeekTo, deadline: Instant },
     /// For the broker's answer, on the subscription of `generation`.
     Sent { to: SeekTo, generation: u64, deadline: Instant },
-    /// For a classic reader to subscribe again and learn where the broker moved it, until `deadline`.
+    /// For the broker to close a classic reader's consumer, if it didn't yet, and for the reader to subscribe again and
+    /// learn where the broker moved it, until `deadline`.
     Moved { to: SeekTo, deadline: Instant },
 }
 
@@ -1147,11 +1149,13 @@ impl SegmentConsumer {
         if sent != generation {
             return;
         }
-        let closed = self.subscription() != Some(generation);
-        if result.is_ok() && closed && self.persistent && self.place.is_some() && to.is_for_the_broker_to_tell() {
+        if result.is_ok() && self.persistent && self.place.is_some() && to.is_for_the_broker_to_tell() {
             self.seek = Some(Seek::Moved { to, deadline });
-            // Subscribed again before the answer came.
-            if let Link::Ready { generation: current, consumer_id } = self.link {
+            // Subscribed again before the answer came. If it is on the same subscription still, the answer overtook the
+            // close of its consumer, which is to come.
+            if let Link::Ready { generation: current, consumer_id } = self.link
+                && current != generation
+            {
                 self.locate_or_start(current, consumer_id);
             }
             return;
@@ -1343,8 +1347,11 @@ impl SegmentConsumer {
     }
 
     fn retry_later(&mut self, now: Instant) {
-        // The broker may have lost the place that a seek moved a classic reader to: it seeks again.
-        if let Some(Seek::Moved { to, deadline }) = self.seek {
+        // The broker may have lost the place that a seek moved a classic reader to: it seeks again. Not if it was
+        // subscribed until now: this is the close that the answer overtook, and the broker keeps its place.
+        if let Some(Seek::Moved { to, deadline }) = self.seek
+            && !matches!(self.link, Link::Ready { .. })
+        {
             self.seek = Some(Seek::Waiting { to, deadline });
         }
         let retry_at = now + self.backoff.next_delay(self.jitter.next());

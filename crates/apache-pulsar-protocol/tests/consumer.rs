@@ -2446,9 +2446,12 @@ fn an_inclusive_classic_reader_at_the_latest_position_starts_with_the_last_messa
     t.deliver(1, single(5));
     t.take(1);
     assert!(!starts_with_the_last(&t));
-    for (to, expected) in [(SeekTo::Message(EntryId::LATEST), true), (SeekTo::PublishTime(1), false)] {
+    for (generation, to, expected) in [(1, SeekTo::Message(EntryId::LATEST), true), (2, SeekTo::PublishTime(1), false)]
+    {
         t.consumer.seek(to, t.now).unwrap();
-        t.consumer.on_sought(1, Ok(()));
+        t.reconnect();
+        t.consumer.on_sought(generation, Ok(()));
+        t.consumer.on_located(generation + 1, Ok(id(5, -1, 0)));
         assert_eq!(starts_with_the_last(&t), expected, "{to:?}");
     }
 }
@@ -2487,34 +2490,41 @@ fn a_classic_reader_seeks_to_a_message() {
 }
 
 /// Only the broker knows where a publish time leads, or the latest position. A classic reader that seeks there is done
-/// once it subscribed again and was told, whether it subscribes before the broker answers the seek or after. It then
-/// keeps that place, as one that starts at the latest position does.
+/// once it subscribed again and was told, whether the broker answers the seek before it closes the reader's consumer,
+/// after that, or once the reader subscribed again. It then keeps that place, as one that starts at the latest position
+/// does.
 #[test]
 fn a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told() {
     for (to, meanwhile) in
         [(SeekTo::PublishTime(1234), EntryId::EARLIEST), (SeekTo::Message(EntryId::LATEST), EntryId::LATEST)]
     {
-        for answered_first in [true, false] {
+        for answered in ["before the close", "after the close", "once subscribed again"] {
             let mut t = Test::subscribed(reading_from(EntryId::EARLIEST, false));
             t.deliver(1, single(1));
             t.take(1);
             t.consumer.seek(to, t.now).unwrap();
+            assert_eq!(seeks(&t.actions()), [1]);
+            if answered == "before the close" {
+                t.consumer.on_sought(1, Ok(()));
+                // On its way since before the seek.
+                t.deliver(1, single(2));
+                assert!(t.actions().is_empty());
+            }
             t.consumer.on_disconnected(1, t.now);
-            t.actions();
-            if answered_first {
+            if answered == "after the close" {
                 t.consumer.on_sought(1, Ok(()));
             }
             t.advance(Duration::from_millis(200));
             assert_eq!((next_start(&t), t.actions()), (meanwhile, vec![Action::Connect { generation: 2 }]));
             t.consumer.on_subscribed(2, 7);
-            if !answered_first {
+            if answered == "once subscribed again" {
                 assert!(t.actions().is_empty());
                 t.consumer.on_sought(1, Ok(()));
             }
             assert_eq!((next_start(&t), t.actions()), (meanwhile, vec![Action::Locate { generation: 2 }]));
             assert_eq!(t.consumer.seek(EARLIEST, t.now), Err(SeekError::InProgress));
             t.consumer.on_located(2, Ok(id(6, -1, 0)));
-            assert_eq!(t.actions(), [granted(), Action::Sought(Ok(()))]);
+            assert_eq!((t.actions(), t.consumer.available()), (vec![granted(), Action::Sought(Ok(()))], 0));
             t.reconnect();
             assert_eq!(next_start(&t), id(7, -1, 0));
         }
@@ -2523,8 +2533,9 @@ fn a_classic_reader_that_seeks_by_time_keeps_the_place_it_was_told() {
 
 /// If a classic reader has to subscribe again before it was told where its seek led, the broker may have lost the
 /// place, with the topic: the reader seeks again. If the broker doesn't tell, or not within the operation timeout, the
-/// seek fails, and the reader goes on from wherever it is. A seek that the broker didn't answer fails at once, and the
-/// reader's place is what it was.
+/// seek fails, and the reader goes on from wherever it is. So it does if the broker answers, but doesn't close the
+/// reader's consumer within that time. A seek that the broker didn't answer fails at once, and the reader's place is what
+/// it was.
 #[test]
 fn a_classic_reader_seeks_again_until_it_knows_its_place() {
     let to = SeekTo::PublishTime(1234);
@@ -2566,6 +2577,15 @@ fn a_classic_reader_seeks_again_until_it_knows_its_place() {
     t.consumer.on_located(2, Ok(id(6, -1, 0)));
     assert_eq!((next_start(&t), t.actions()), (id(7, -1, 0), vec![granted()]));
 
+    t.consumer.seek(to, t.now).unwrap();
+    t.consumer.on_sought(2, Ok(()));
+    t.actions();
+    assert_eq!(t.consumer.poll_timeout(), Some(t.now + Duration::from_secs(1)));
+    t.advance(Duration::from_secs(1));
+    assert_eq!((next_start(&t), t.actions()), (EntryId::EARLIEST, vec![Action::Sought(Err(SeekError::Timeout))]));
+
+    let mut t = moved();
+    t.consumer.on_located(2, Ok(id(6, -1, 0)));
     t.consumer.seek(to, t.now).unwrap();
     t.consumer.on_disconnected(2, t.now);
     t.actions();
