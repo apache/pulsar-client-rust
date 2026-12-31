@@ -64,6 +64,9 @@ fn connection_failures_map_to_kinds() {
     assert_eq!(kind(refused(ServerError::AuthorizationError)), ErrorKind::Authorization);
     // A refusal with no more precise kind is a failure to connect.
     assert_eq!(kind(refused(ServerError::UnknownError)), ErrorKind::Connect);
+    // One that would come again isn't, as from a broker at its limit of connections.
+    assert_eq!(kind(refused(ServerError::NotAllowedError)), ErrorKind::Other);
+    assert_eq!(kind(ConnectionError::Certificate("expired".into())), ErrorKind::InvalidConfiguration);
     assert_eq!(kind(ConnectionError::UnsupportedBroker("scalable topics")), ErrorKind::UnsupportedBroker);
     assert_eq!(kind(ConnectionError::TooManyAuthRounds), ErrorKind::Authentication);
     assert_eq!(kind(ConnectionError::Authentication("expired".into())), ErrorKind::Authentication);
@@ -117,6 +120,14 @@ fn the_brokers_refusal_is_found_in_an_error() {
 
     let registration = RegisterError::from(refused);
     assert!(matches!(registration, RegisterError::Server { error: ServerError::ProducerBusy, .. }), "{registration:?}");
+    // One of the connection, which would come again.
+    for refused in [
+        ConnectionError::Refused { error: EnumValue::Known(ServerError::NotAllowedError), message: "full".into() },
+        ConnectionError::Certificate("expired".into()),
+        ConnectionError::UnsupportedBroker("scalable topics"),
+    ] {
+        assert_eq!(RegisterError::from(Error::from(refused.clone())), RegisterError::Connection(refused));
+    }
     let registration = RegisterError::from(Error::closed());
     assert!(matches!(&registration, RegisterError::Unavailable(m) if m.contains("closed")), "{registration:?}");
 }

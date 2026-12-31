@@ -41,7 +41,7 @@ Connecting ──registered──► Ready ──connection lost──► Reconn
 ```
 
 - **Connecting:** look up the topic, get a pooled connection, register (`CommandProducer`, or
-  `CommandSubscribe`).
+  `CommandSubscribe`). A first registration is tried again until the operation timeout, once more as it is over.
 - **Reconnecting:** re-register with backoff. A producer then resends its pending messages, in order.
 - **Fatal errors** are the ones the scalable layer has to act on: the topic was terminated or deleted, the
   producer was fenced, the schema is incompatible, or authorization was denied. The engine reports them up and

@@ -24,13 +24,14 @@ use apache_pulsar_protocol::connection::{ConnectionError, RequestError};
 use apache_pulsar_protocol::lookup::{LookupError, UrlError};
 use apache_pulsar_protocol::producer::RegisterError;
 use apache_pulsar_protocol::proto::ServerError;
+use apache_pulsar_protocol::segment_producer::retriable;
 use buffa::EnumValue;
 
 /// The category of an [`Error`]: what the application can branch on (*error-model* §2).
 ///
-/// The client retries what it can resolve itself: a lost connection, a broker that isn't ready, a segment that a
-/// split or a merge replaced. Those reach the application only once the retries run out, mostly as
-/// [`Timeout`](Self::Timeout). The other kinds come back at once, and the client doesn't retry them:
+/// The client retries what it can resolve itself: a lost connection, a broker that isn't ready or can't read its
+/// metadata, a segment that a split or a merge replaced. Those reach the application only once the retries run out,
+/// mostly as [`Timeout`](Self::Timeout). The other kinds come back at once, and the client doesn't retry them:
 ///
 /// - [`NotFound`](Self::NotFound), [`Authentication`](Self::Authentication), [`Authorization`](Self::Authorization),
 ///   [`IncompatibleSchema`](Self::IncompatibleSchema), [`InvalidConfiguration`](Self::InvalidConfiguration) and
@@ -99,8 +100,8 @@ pub enum ErrorKind {
     /// Encrypting or decrypting a message failed. Not raised yet: end-to-end encryption comes in a later release.
     Crypto,
     /// A builder's settings, or an argument, are invalid: a topic or a subscription name that is missing or
-    /// malformed, a codec this build leaves out, a schema used where it doesn't apply, TLS files that can't be read,
-    /// bytes that aren't a message id or a checkpoint.
+    /// malformed, a codec this build leaves out, a schema used where it doesn't apply, TLS files that can't be read, a
+    /// client certificate that the broker refuses or misses, bytes that aren't a message id or a checkpoint.
     InvalidConfiguration,
     /// The service URL is malformed: it takes `pulsar://` or `pulsar+ssl://`, and one or more `host:port`.
     InvalidServiceUrl,
@@ -155,6 +156,20 @@ impl Error {
     /// Whether trying again may succeed: connection and timeout failures, not configuration or permission ones.
     pub(crate) fn is_retryable(&self) -> bool {
         matches!(self.kind, ErrorKind::Connect | ErrorKind::NotConnected | ErrorKind::Timeout)
+    }
+
+    /// Whether a lookup that failed with it is worth another try: as [`Error::is_retryable`] says, and after the
+    /// refusals that a registration retries, as while the broker can't read its metadata.
+    pub(crate) fn can_pass(&self) -> bool {
+        self.is_retryable() || self.server_error().is_some_and(|(error, _)| retriable(error))
+    }
+
+    /// Why the connection won't do, if that would come again: the broker has as many as it takes, wants another client
+    /// certificate, or lacks what the request needs. Credentials that it refuses count as the refusal of a request.
+    pub(crate) fn refused_connection(&self) -> Option<&ConnectionError> {
+        let refused = self.source.as_deref()?.downcast_ref::<ConnectionError>()?;
+        let credentials = matches!(self.kind, ErrorKind::Authentication | ErrorKind::Authorization);
+        (!refused.is_retryable() && !credentials).then_some(refused)
     }
 
     #[doc(hidden)]
@@ -230,10 +245,11 @@ pub fn server_error_kind(error: EnumValue<ServerError>) -> ErrorKind {
 impl From<ConnectionError> for Error {
     fn from(error: ConnectionError) -> Self {
         let kind = match &error {
-            ConnectionError::Refused { error, .. } => match server_error_kind(*error) {
-                ErrorKind::Other => ErrorKind::Connect,
+            ConnectionError::Refused { error: refusal, .. } => match server_error_kind(*refusal) {
+                ErrorKind::Other if error.is_retryable() => ErrorKind::Connect,
                 kind => kind,
             },
+            ConnectionError::Certificate(_) => ErrorKind::InvalidConfiguration,
             ConnectionError::UnsupportedBroker(_) => ErrorKind::UnsupportedBroker,
             ConnectionError::TooManyAuthRounds | ConnectionError::Authentication(_) => ErrorKind::Authentication,
             ConnectionError::HandshakeTimeout => ErrorKind::Timeout,
@@ -270,11 +286,14 @@ impl From<UrlError> for Error {
     }
 }
 
-/// Why a producer or a consumer couldn't register: the broker's refusal, or no broker to ask. Credentials the broker
-/// refused, or the provider couldn't supply, count as the broker's `AuthenticationError`, which isn't retried, as a
-/// lookup doesn't retry them.
+/// Why a producer or a consumer couldn't register: the broker's refusal, of it or of the connection, or no broker to
+/// ask. Credentials the broker refused, or the provider couldn't supply, count as the broker's `AuthenticationError`,
+/// which isn't retried, as a lookup doesn't retry them.
 impl From<Error> for RegisterError {
     fn from(error: Error) -> Self {
+        if let Some(refused) = error.refused_connection() {
+            return RegisterError::Connection(refused.clone());
+        }
         match error.server_error() {
             Some((error, message)) => RegisterError::Server { error, message },
             None if error.kind() == ErrorKind::Authentication => {

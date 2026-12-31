@@ -87,6 +87,8 @@ impl Env {
             ("ca.cert.pem", &secrets.ca),
             ("client.cert.pem", &secrets.client.0),
             ("client.key.pem", &secrets.client.1),
+            ("expired.cert.pem", &secrets.expired.0),
+            ("expired.key.pem", &secrets.expired.1),
         ] {
             std::fs::write(dir.join(name), contents).unwrap();
         }
@@ -135,6 +137,11 @@ impl Env {
 
     pub fn client_key(&self) -> PathBuf {
         self.dir.join("client.key.pem")
+    }
+
+    /// A client certificate that the broker and the proxy would take, had it not expired, and its key.
+    pub fn expired_certificate(&self) -> (PathBuf, PathBuf) {
+        (self.dir.join("expired.cert.pem"), self.dir.join("expired.key.pem"))
     }
 
     /// Runs `pulsar-admin` in the broker container, as the admin, and returns what it printed.
@@ -484,13 +491,14 @@ fn start(request: testcontainers::ContainerRequest<GenericImage>, ready: &str) -
     })
 }
 
-/// A CA, the broker's, the proxy's and a client's certificates as `(certificate, key)` PEM pairs, and the HS256
-/// key that signs the tokens.
+/// A CA, the broker's, the proxy's, a client's and an expired client's certificates as `(certificate, key)` PEM pairs,
+/// and the HS256 key that signs the tokens.
 struct Secrets {
     ca: String,
     broker: (String, String),
     proxy: (String, String),
     client: (String, String),
+    expired: (String, String),
     token_key: Vec<u8>,
 }
 
@@ -504,22 +512,24 @@ impl Secrets {
         let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
         let issuer = Issuer::new(ca, ca_key);
 
-        let leaf = |cn: &str, names: &[&str], usage: ExtendedKeyUsagePurpose| {
+        let leaf = |cn: &str, names: &[&str], usage: ExtendedKeyUsagePurpose, until: i32| {
             let key = KeyPair::generate().unwrap();
             let mut params = CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
             params.distinguished_name.push(DnType::CommonName, cn);
             params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
             params.extended_key_usages = vec![usage];
+            params.not_after = rcgen::date_time_ymd(until, 1, 1);
             (params.signed_by(&key, &issuer).unwrap().pem(), key.serialize_pem())
         };
-        let server = ExtendedKeyUsagePurpose::ServerAuth;
-        let broker = leaf(BROKER, &["localhost", BROKER, "127.0.0.1"], server.clone());
-        let proxy = leaf(PROXY, &["localhost", PROXY, "127.0.0.1"], server);
-        let client = leaf("apr-it-mtls-client", &[], ExtendedKeyUsagePurpose::ClientAuth);
+        let (server, user) = (ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth);
+        let broker = leaf(BROKER, &["localhost", BROKER, "127.0.0.1"], server.clone(), 4096);
+        let proxy = leaf(PROXY, &["localhost", PROXY, "127.0.0.1"], server, 4096);
+        let client = leaf("apr-it-mtls-client", &[], user.clone(), 4096);
+        let expired = leaf("apr-it-expired-client", &[], user, 2025);
 
         let mut token_key = vec![0; 32];
         SystemRandom::new().fill(&mut token_key).unwrap();
-        Secrets { ca: ca_pem, broker, proxy, client, token_key }
+        Secrets { ca: ca_pem, broker, proxy, client, expired, token_key }
     }
 
     /// An HS256 JWT for `role`, as `bin/pulsar tokens create` makes it: the role is the subject, with no expiry.

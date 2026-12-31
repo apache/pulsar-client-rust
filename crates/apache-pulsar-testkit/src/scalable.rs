@@ -267,8 +267,12 @@ struct TopicWatch {
 #[derive(Debug)]
 pub struct World {
     pub features: FeatureFlags,
+    /// Refuse the connections with this error, as a broker that has as many as it takes does.
+    pub refuse_connections: Option<ServerError>,
     /// How to answer `CommandLookupTopic`, for every topic.
     pub lookup: LookupAnswer,
+    /// Errors to answer the next `CommandLookupTopic` with, one each.
+    pub fail_lookups: VecDeque<ServerError>,
     /// Whether a lookup of a missing topic creates it, with one segment.
     pub auto_create: bool,
     /// Whether segments discard a sequence id at or below the last one stored for the producer name.
@@ -362,7 +366,9 @@ impl Default for World {
                 supports_scalable_topics: Some(true),
                 ..Default::default()
             },
+            refuse_connections: None,
             lookup: LookupAnswer::Silent,
+            fail_lookups: VecDeque::new(),
             auto_create: true,
             dedup: false,
             batch_index_acks: true,
@@ -1021,8 +1027,12 @@ impl World {
         let EnumValue::Known(kind) = command.r#type else { return };
         match kind {
             Type::CONNECT => {
-                let connected = reply::connected(self.features.clone());
-                self.push(conn, connected);
+                let answer = match self.refuse_connections {
+                    // It answers no request: as the broker's -1, on the wire.
+                    Some(error) => reply::error(u64::MAX, error, "Reached the maximum number of connections"),
+                    None => reply::connected(self.features.clone()),
+                };
+                self.push(conn, answer);
             }
             Type::PING => self.push(conn, reply::pong()),
             Type::PARTITIONED_METADATA => {
@@ -1034,7 +1044,11 @@ impl World {
                 self.push(conn, answer);
             }
             Type::LOOKUP if self.lookup != LookupAnswer::Silent => {
-                let answer = reply::lookup(command.lookupTopic.request_id, &self.lookup);
+                let failed = self.fail_lookups.pop_front().map(|error| {
+                    let message = format!("{error:?}");
+                    LookupAnswer::Fail { error, message }
+                });
+                let answer = reply::lookup(command.lookupTopic.request_id, failed.as_ref().unwrap_or(&self.lookup));
                 self.push(conn, answer);
             }
             Type::SCALABLE_TOPIC_LOOKUP if self.lookups_to_answer == 0 => {}

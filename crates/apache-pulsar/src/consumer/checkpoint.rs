@@ -172,8 +172,9 @@ impl<T: 'static> CheckpointConsumerBuilder<T, ThreadSafe> {
     ///
     /// # Errors
     ///
-    /// - [`InvalidConfiguration`](crate::ErrorKind::InvalidConfiguration): the topic is missing or malformed, or the
-    ///   schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value messages whole.
+    /// - [`InvalidConfiguration`](crate::ErrorKind::InvalidConfiguration): the topic is missing or malformed, the
+    ///   schema is a key/value schema with a part of [`Schema::auto_consume`], which reads key/value messages whole, or
+    ///   the broker refuses the client's certificate.
     /// - [`NotFound`](crate::ErrorKind::NotFound): the topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](crate::ErrorKind::Authentication), [`Authorization`](crate::ErrorKind::Authorization) and
     ///   [`UnsupportedBroker`](crate::ErrorKind::UnsupportedBroker), from the brokers.
@@ -182,7 +183,7 @@ impl<T: 'static> CheckpointConsumerBuilder<T, ThreadSafe> {
     ///   subscribed, within the operation timeout; [`Connect`](crate::ErrorKind::Connect): the broker that serves the
     ///   topic can't be reached.
     /// - [`Other`](crate::ErrorKind::Other): the controller refused a member of a group, as a 5.0.1 broker does for a
-    ///   regular `persistent://` topic until the topic migrates.
+    ///   regular `persistent://` topic until the topic migrates; or the broker takes no more connections.
     /// - [`AlreadyClosed`](crate::ErrorKind::AlreadyClosed): the client is closed.
     pub async fn create(mut self) -> Result<CheckpointConsumer<T>> {
         let ApiClient::ThreadSafe(client) = &self.client else { unreachable!() };

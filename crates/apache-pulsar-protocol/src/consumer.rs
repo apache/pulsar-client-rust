@@ -802,6 +802,7 @@ impl SegmentConsumer {
                 *error != ServerError::TopicNotFound
             }
             RegisterError::Server { error, .. } => retriable(*error),
+            RegisterError::Connection(_) => self.subscribed_once,
             RegisterError::Unavailable(_) => true,
         };
         if worth_retrying && (self.subscribed_once || now < self.first_deadline) {
@@ -1346,8 +1347,10 @@ impl SegmentConsumer {
         if let Some(Seek::Moved { to, deadline }) = self.seek {
             self.seek = Some(Seek::Waiting { to, deadline });
         }
-        let delay = self.backoff.next_delay(self.jitter.next());
-        self.link = Link::Idle { retry_at: now + delay };
+        let retry_at = now + self.backoff.next_delay(self.jitter.next());
+        // The first subscribe is tried once more as its time is up.
+        let last_try = Some(self.first_deadline).filter(|&last| !self.subscribed_once && now < last);
+        self.link = Link::Idle { retry_at: last_try.map_or(retry_at, |last| retry_at.min(last)) };
     }
 
     fn finish_close(&mut self) {

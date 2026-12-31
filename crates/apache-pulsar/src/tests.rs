@@ -362,7 +362,8 @@ fn tls_with_a_trusted_ca() {
         assert!(futures_util::future::join_all(lookups).await.iter().all(|r| r.is_ok()));
         client.close().await.unwrap();
 
-        // Without trusting the CA, every handshake fails until the operation timeout.
+        // Without trusting the CA, every handshake fails until the operation timeout, which says why: Java
+        // `ClientCnxTlsTest.testOtherConnectionFailuresRemainRetriable`, only on master.
         let url = format!("pulsar+ssl://localhost:{}", server.address.port);
         let untrusting = local::PulsarClient::builder()
             .service_url(url)
@@ -371,7 +372,11 @@ fn tls_with_a_trusted_ca() {
             .build()
             .await
             .unwrap();
-        assert!(untrusting.lookup(TOPIC).await.is_err());
+        let connections = server.connections.get();
+        let error = untrusting.lookup(TOPIC).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+        assert!(error.to_string().ends_with("invalid peer certificate: UnknownIssuer"), "{error}");
+        assert!(server.connections.get() > connections + 1);
         untrusting.close().await.unwrap();
     });
 }

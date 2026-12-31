@@ -338,13 +338,15 @@ impl<T: 'static> ProducerBuilder<T, ThreadSafe> {
     ///
     /// - [`InvalidConfiguration`](ErrorKind::InvalidConfiguration): the topic is missing, malformed or a scalable
     ///   topic's (`topic://`); the schema is one only consumers decode with ([`Schema::auto_consume`]); this build
-    ///   leaves the codec out; a message router comes without the custom routing mode, or the reverse; or the partition
-    ///   switch frequency or the interval of the partition updates is zero.
+    ///   leaves the codec out; a message router comes without the custom routing mode, or the reverse; the partition
+    ///   switch frequency or the interval of the partition updates is zero; or the broker refuses the client's
+    ///   certificate.
     /// - [`NotFound`](ErrorKind::NotFound): the topic doesn't exist, and the broker doesn't create it.
     /// - [`Authentication`](ErrorKind::Authentication), [`Authorization`](ErrorKind::Authorization),
     ///   [`ProducerBusy`](ErrorKind::ProducerBusy), [`ProducerFenced`](ErrorKind::ProducerFenced),
     ///   [`IncompatibleSchema`](ErrorKind::IncompatibleSchema) and [`TopicTerminated`](ErrorKind::TopicTerminated):
     ///   the broker refused the producer.
+    /// - [`Other`](ErrorKind::Other): the broker takes no more connections, or failed otherwise.
     /// - [`Timeout`](ErrorKind::Timeout): the broker didn't register the producer within the operation timeout, and
     ///   kept failing with errors worth retrying.
     /// - [`AlreadyClosed`](ErrorKind::AlreadyClosed): the client is closed.

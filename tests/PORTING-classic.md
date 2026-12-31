@@ -1265,6 +1265,114 @@ Where the producer differs from Java:
 - The last try before the send timeout comes 100 to 500 ms before. Java's is meant for 100 ms before, and comes up to
   5% of its last delay sooner or later, so that it can come too late.
 
+## Step 5, part 2a: connections and lookups
+
+Done, in both crates. A lookup waits out what can pass at a broker, as Java's does, until the operation timeout, and
+leaves a broker that isn't ready for another connection. Each address of a host has the connect timeout. A refusal that
+would come again, of the client's certificate or of one connection more, fails at once, and every failure to connect
+says why. The simulated broker can refuse connections and lookups now. The engine's tests are in [p-segment],
+[p-producer] and [p-consumer], those of a connection in [`connection.rs`][tk-connection], and those of a lookup in
+[`lookup.rs`][tk-lookup]. The API's are in [`producer_tests.rs`][c-producer] and [`consumer_tests.rs`][c-consumer], and,
+for the connections that both crates share, in the V5 crate's [`tests.rs`][d-tests] and its modules. The check against
+4.0.14 and 5.0.1 is in `connections.rs` of [c-integration]. All are covered, but for what a row says.
+
+- A lookup that fails.
+  - With what can pass: Java `LookupRetryTest`'s `testProducerTooManyOnPMR` and `testProducerTooManyOnLookup`, and Go
+    `TestRetryWithCtxBackground` and `TestRetryWithCtxTimeout`: API
+    `a_lookup_is_tried_again_until_the_operation_timeout` and `create_waits_out_a_brokers_trouble_with_its_metadata`.
+    Java `BrokerServiceLookupTest.testLookupConnectionNotCloseIfGetUnloadingExOrMetadataEx`, whose tries stay on their
+    connection: the first of these.
+  - As the broker isn't ready: Java `BrokerClientIntegrationTest.testCloseConnectionOnInternalServerError` (partly
+    covered: the next try takes another connection, but the first one stays with the producers on it): API
+    `a_broker_that_isnt_ready_is_asked_again_over_another_connection` and
+    `a_broker_that_isnt_ready_for_a_lookup_keeps_its_producers`.
+  - As its connection goes: Java `ClientErrorsTest.testLookupWithDisconnection`: API
+    `request_in_flight_when_the_connection_drops_is_retried`.
+  - For good: Go `TestLookupWithLookupFailure` and `TestLookupWithInvalidUrlResponse`: engine
+    `failure_carries_the_server_error` and `answers_a_lookup_cannot_follow`, API
+    `a_lookup_the_broker_refuses_is_not_retried`.
+- Where a lookup goes.
+  - Its answers: Go `TestLookupSuccess`, `TestTlsLookupSuccess`, `TestLookupWithProxy`, `TestTlsLookupWithProxy`,
+    `TestLookupWithRedirect` and `TestTlsLookupWithRedirect`: engine `direct_answer`, `tls_uses_the_tls_url`,
+    `proxy_answer_keeps_the_physical_address` and `redirects_carry_the_authoritative_flag`. Java
+    `BrokerServiceLookupTest.testMultipleBrokerLookup` and `BinaryProtoLookupServiceTest`'s `maxLookupRedirectsTest1`
+    and `maxLookupRedirectsTest2`: API `lookups_follow_redirects`, engine `redirect_loop_stops_after_the_limit`.
+  - A topic's partitions: Java `LookupServiceTest.testGetPartitionedTopicMetadataByPulsarClient` and Go
+    `TestGetPartitionedTopicMetadataSuccess`: API `partition_counts_come_from_the_service`.
+  - A service URL of several hosts: Java `PulsarMultiHostClientTest`'s `testGetPartitionedTopicDataTimeout` and
+    `testMultiHostUrlRetrySuccess`, and Go `TestLookupSuccessWithMultipleHosts` and `TestClientClusteredTestSuite`: API
+    `lookup_moves_to_the_next_service_host` and `a_reader_needs_a_broker_that_can_be_reached`, in
+    [`reader_tests.rs`][c-reader].
+- Connecting.
+  - To each address of a host in turn: Java `ConnectionPoolTest`'s `testSingleIpAddress` and `testDoubleIpAddress`:
+    `an_address_that_doesnt_answer_doesnt_hide_the_next`, in [`net.rs`][core-net]. To a broker behind a proxy: its
+    `testSetProxyToTargetBrokerAddress`: API `connections_through_a_proxy_name_the_broker`.
+  - In time: Java `ConnectionTimeoutTest.testLowTimeout`: API `the_connect_timeout_covers_the_tls_handshake`.
+  - With TLS, only on master: Java `ClientCnxTlsTest`'s `testTlsAuthenticationAlertIsNotRetriable` and
+    `testOtherConnectionFailuresRemainRetriable`, and
+    `TlsProducerConsumerTest.testMissingTlsClientCertificateFailsWithoutRetry`: API
+    `a_refused_client_certificate_isnt_tried_again` and `tls_with_a_trusted_ca`, real, on 5.0.1 and its proxy, the V5
+    crate's `a_refused_client_certificate_fails_at_once`.
+  - Refused: Java `ClientCnxTest.testReceiveErrorAtSendConnectFrameState`: engine
+    `refused_connection_is_not_retryable_for_auth_errors`, API `a_refused_connection_says_why`. As the broker closes the
+    connection: its `testChannelInactiveFailsConnectionFutureWithConnectException`, only on master: API
+    `a_socket_closed_while_the_credential_is_fetched_fails_the_connection`.
+  - After a challenge: Java `MutualAuthenticationTest.testAuthentication`: API
+    `a_challenge_can_come_before_the_client_is_connected`.
+  - What each side tells: Java `ClientCnxTest.testClientVersion` and Go `TestInitVersion` and `TestVersionHasNoSpaces`:
+    engine `connect_advertises_the_features_the_client_honors`, real `the_broker_shows_the_clients_version`. Java
+    `ClientCnxTest.testScalableTopicSupportRequiresExplicitFeatureFlag`: engine
+    `scalable_commands_need_the_broker_feature`.
+- A connection, once it is there.
+  - A request without an answer: Java `ClientCnxTest.testClientCnxTimeout`, and `ClientCnxRequestTimeoutQueueTest`'s
+    `testCommandRequestTimeout`, `testGetLastMessageIdRequestTimeout`, `testGetTopicsRequestTimeout`,
+    `testGetSchemaRequestTimeout` and `testGetOrCreateSchemaRequestTimeout`: engine
+    `requests_time_out_and_late_responses_are_dropped`, API `unanswered_request_times_out`.
+  - Its pings: Go `TestDefaultKeepAliveInterval`: engine `keepalive_pings_and_closes_when_the_pong_is_missing`.
+  - Closed: Go `TestConnectionRejectRequestsAfterClose`: engine `close_fails_later_requests`, API
+    `requests_on_a_closed_connection_fail`.
+- A subscribe that fails, or a consumer whose connection does: Java `ClientErrorsTest`, whose tests each have a twin on
+  a partitioned topic.
+  - With what can pass: its `testSubscribeSuccessAfterRetry`, `testSubscribeFailAfterRetryTimeout` and, whatever its
+    name says, `testSubscribeFailWithoutRetry`: engine `subscribe_failures` and
+    `which_refusals_of_a_subscribe_are_worth_retrying`, API `a_subscribe_waits_out_a_brokers_trouble_with_its_metadata`
+    and `a_subscribe_on_several_topics_ends_by_the_operation_timeout`.
+  - Without an answer: its `testCreatedConsumerSendsCloseConsumerAfterTimeout`: API
+    `a_subscribe_that_times_out_is_closed`, in [`consumer.rs`][core-consumer].
+  - For good, on one partition: its `testOneConsumerFailShouldCloseAllConsumersInPartitionedConsumer` and
+    `testFlowSendWhenPartitionedSubscribeCompletes`: engine
+    `a_partition_refused_fails_the_subscribe_once_all_have_answered` and
+    `subscribes_on_every_partition_and_asks_for_messages_once_all_did`, in [p-classic]. Beside another consumer: its
+    `testSubscribeFailDoesNotFailOtherConsumer`: real `a_second_exclusive_consumer_is_refused`.
+  - Its `testConsumerReconnect`, and Java `ClientCnxTest.testHandleCloseConsumer`: engine
+    `a_reconnect_brings_back_what_was_not_acknowledged` and `an_unload_closes_the_consumer_and_it_comes_back`, in
+    [`consumer.rs`][tk-consumer].
+- The delays between tries: Go `TestBackoff_NextMinValue`, `TestBackoff_NextExponentialBackoff` and
+  `TestBackoff_NextMaxValue`: `doubles_up_to_the_max` and `jitter_stays_within_five_percent`, in
+  [`backoff.rs`][p-backoff].
+- Closing the client.
+  - While a create waits for a broker, all only on master: Java `PulsarClientImplTest`'s
+    `testCloseClosesConnectionWhenShutdownStartsDuringEventLoopTask` and `testPoolCloseClosesChannelRegisteredAfterIt`,
+    and `ConnectionPoolConnectFailureTest.testConnectFailureAfterEventLoopTerminated`: API
+    `closing_the_client_ends_a_create_that_waits_for_its_connection`, `closing_while_a_connection_is_being_made` and
+    `closing_while_a_connection_attempt_fails`.
+  - Once closed: Java `PulsarClientImplTest.testLookupsFailOnClosedClient`, only on master, and Go
+    `TestMultipleCloseClient`: API `lookup_over_the_pool`.
+
+Where the client differs from Java:
+
+- A connection that it leaves, as the broker wasn't ready, stays with the producers and consumers on it, and closes with
+  the last of them. Java closes it with them all. And it leaves it for no other reason: Java also does after 50 lookups
+  that a broker was too busy for, or didn't answer, within a minute.
+- With several hosts in the service URL, a lookup that one of them refuses for good asks the others before it fails.
+  Java's fails, and the next one starts at the next host.
+- The operation timeout ends a lookup, whatever is under way, with a last try 100 to 500 ms before. Java's last try
+  comes as the time is up, and can take as long again.
+- It asks for a schema again if the connection fails, or the broker isn't ready or is too busy, where Java fails the
+  message's value.
+- The thread-safe client's close closes what a broker is registering for it, and waits for the answers. Java's doesn't
+  tell the broker.
+
 ## Behaviour no Java or Go test covers
 
 New tests, in the part named:
@@ -1342,6 +1450,17 @@ New tests, in the part named:
   - a create that is dropped as it waits for exclusive access: API `a_dropped_create_leaves_the_line`;
   - a subscribe that is dropped once the broker answered it, as a create: V5's
     `a_dropped_subscribe_closes_the_consumer`, in [`consumer_tests.rs`][d-consumer].
+- With connections and lookups (step 5's part 2a):
+  - a broker that takes no more connections: engine `a_refused_connection_fails_the_first_registration_only`, API
+    `a_broker_at_its_limit_of_connections_isnt_asked_again`,
+    `a_broker_at_its_limit_of_connections_leaves_a_lookup_to_the_next_host` and
+    `a_topics_broker_that_takes_no_more_connections`;
+  - the last try of a first registration, as its time is up: engine `create_retries_until_the_operation_timeout` and
+    `the_first_subscribe_is_tried_once_more_as_its_time_is_up`;
+  - a client that doesn't ping: engine `without_a_keepalive_interval_nothing_is_pinged`;
+  - a host none of whose addresses connects: `a_host_that_cant_be_reached_says_why`, in [`net.rs`][core-net];
+  - a client that closes while a broker, which answers nothing more, registers several consumers for it: API
+    `closing_the_client_closes_what_is_registering_at_once`.
 - On many topics, of which a message or a deadline touches only its own: engine
   `receives_go_on_in_turn_as_topics_come_go_and_empty`, `each_topic_has_its_own_deadlines` and
   `a_topic_that_is_gone_leaves_no_deadline`.
@@ -1436,14 +1555,19 @@ is 100 ms at least; each partition's queue is `min(queue, 50000 / partitions)`, 
 [c-reader]: ../crates/apache-pulsar-classic/src/reader_tests.rs
 [core-consumer]: ../crates/apache-pulsar-core/tests/consumer.rs
 [core-links]: ../crates/apache-pulsar-core/src/links/consumer.rs
+[core-net]: ../crates/apache-pulsar-core/src/net.rs
 [core-topic-watch]: ../crates/apache-pulsar-core/src/consumer/topic_watch.rs
 [d-consumer]: ../crates/apache-pulsar/src/consumer_tests.rs
+[d-tests]: ../crates/apache-pulsar/src/tests.rs
+[p-backoff]: ../crates/apache-pulsar-protocol/src/backoff.rs
 [p-classic]: ../crates/apache-pulsar-protocol/tests/classic_consumer.rs
 [p-consumer]: ../crates/apache-pulsar-protocol/tests/consumer.rs
 [p-producer]: ../crates/apache-pulsar-protocol/tests/classic_producer.rs
 [p-segment]: ../crates/apache-pulsar-protocol/tests/segment_producer.rs
 [p-topic-list]: ../crates/apache-pulsar-protocol/src/topic_list.rs
+[tk-connection]: ../crates/apache-pulsar-testkit/tests/connection.rs
 [tk-consumer]: ../crates/apache-pulsar-testkit/tests/consumer.rs
+[tk-lookup]: ../crates/apache-pulsar-testkit/tests/lookup.rs
 [tk-producer]: ../crates/apache-pulsar-testkit/tests/producer.rs
 [tk-producer-edges]: ../crates/apache-pulsar-testkit/tests/producer_edges.rs
 [tk-seek]: ../crates/apache-pulsar-testkit/tests/seek.rs

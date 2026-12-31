@@ -933,6 +933,8 @@ fn naming(error: RegisterError, topic: &str) -> RegisterError {
             RegisterError::Server { error, message: format!("{topic}: {message}") }
         }
         RegisterError::Unavailable(reason) => RegisterError::Unavailable(format!("{topic}: {reason}")),
+        // The broker refuses any connection of the client's, whatever the topic.
+        refused @ RegisterError::Connection(_) => refused,
     }
 }
 

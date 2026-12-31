@@ -54,8 +54,9 @@ use std::time::{Duration, Instant};
 use buffa::{Message, SizeCache};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::backoff::{Backoff, Jitter};
+use crate::backoff::{Backoff, Jitter, last_try};
 use crate::compression;
+use crate::connection::ConnectionError;
 use crate::hash::KeyHash;
 use crate::layout::LayoutError;
 use crate::message_id::EntryId;
@@ -66,9 +67,6 @@ use crate::proto::{
 };
 
 const RECONNECT_BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(60));
-/// How long before the send timeout a producer that can't register tries once more: Java's 100 ms, and up to four times
-/// that on top, at random, so that the producers that lost a broker together don't all come back together.
-const LAST_TRY: Duration = Duration::from_millis(100);
 
 /// The producer's configuration.
 #[derive(Debug, Clone)]
@@ -168,6 +166,9 @@ pub enum SendError {
     /// Registering a segment's producer kept failing with errors worth retrying.
     #[error("{0}")]
     Unavailable(String),
+    /// The connection that a segment's producer has won't do ([`RegisterError::Connection`]).
+    #[error(transparent)]
+    Connection(ConnectionError),
     /// A classic producer's router picked a partition its topic doesn't have.
     #[error("the message router picked partition {partition}, of {partitions}")]
     InvalidPartition { partition: u32, partitions: u32 },
@@ -178,6 +179,10 @@ pub enum SendError {
 pub enum RegisterError {
     /// The broker refused it.
     Server { error: ServerError, message: String },
+    /// The connection won't do, and wouldn't the next time: the broker has as many as it takes, wants another client
+    /// certificate, or lacks what the request needs. A first registration fails with that. A later one is tried again,
+    /// as after any lost connection.
+    Connection(ConnectionError),
     /// No connection, or no answer: worth retrying.
     Unavailable(String),
 }
@@ -386,8 +391,8 @@ pub struct SegmentProducer {
     first_deadline: Instant,
     backoff: Backoff,
     jitter: Jitter,
-    /// Once its registration is gone: when to try to register at the latest, once, so that what is sent as it goes can
-    /// still make its send timeout.
+    /// When to try to register at the latest, once: for the first registration, as its time is up; once its
+    /// registration is gone, so that what is sent as it goes can still make its send timeout.
     last_try: Option<Instant>,
     /// Its messages, oldest first: entries, then the open batches, then those waiting for a registration.
     entries: VecDeque<Entry>,
@@ -428,7 +433,7 @@ impl SegmentProducer {
             first_deadline,
             backoff: Backoff::new(RECONNECT_BACKOFF.0, RECONNECT_BACKOFF.1),
             jitter: Jitter::new(),
-            last_try: None,
+            last_try: Some(first_deadline),
             entries: VecDeque::new(),
             batches: Batches::default(),
             waiting: VecDeque::new(),
@@ -582,6 +587,7 @@ impl SegmentProducer {
         }
         self.registration_failure = Some(match &error {
             RegisterError::Server { error, message } => format!("{error:?}: {message}"),
+            RegisterError::Connection(error) => error.to_string(),
             RegisterError::Unavailable(reason) => reason.clone(),
         });
         let error = match error {
@@ -617,6 +623,13 @@ impl SegmentProducer {
                     return Outcome::Nothing;
                 }
                 SendError::Unavailable(format!("{error:?}: {message}"))
+            }
+            RegisterError::Connection(error) => {
+                if self.registered_once {
+                    self.retry_later(now);
+                    return Outcome::Nothing;
+                }
+                SendError::Connection(error)
             }
             RegisterError::Unavailable(reason) => {
                 if self.registered_once || now < self.first_deadline {
@@ -883,8 +896,8 @@ impl SegmentProducer {
 
     /// Its registration is gone, or a refused message ended it: when to register again.
     fn lost(&mut self, now: Instant) -> Instant {
-        let before = LAST_TRY.mul_f64(1.0 + 4.0 * self.jitter.next());
-        self.last_try = self.options.send_timeout.map(|timeout| now + timeout.saturating_sub(before));
+        let random = self.jitter.next();
+        self.last_try = self.options.send_timeout.map(|timeout| now + last_try(timeout, random));
         self.next_try(now)
     }
 
@@ -1013,8 +1026,8 @@ impl SegmentProducer {
     }
 }
 
-/// Whether a broker's refusal to register a producer or consumer is worth retrying.
-pub(crate) fn retriable(error: ServerError) -> bool {
+/// Whether a broker's refusal, of a producer, of a consumer or of a lookup, is worth another try: it can pass.
+pub fn retriable(error: ServerError) -> bool {
     matches!(
         error,
         ServerError::ServiceNotReady

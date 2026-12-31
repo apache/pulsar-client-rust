@@ -22,6 +22,7 @@
 use std::ops::{Range, RangeInclusive};
 use std::time::{Duration, Instant};
 
+use apache_pulsar_protocol::connection::ConnectionError;
 use apache_pulsar_protocol::consumer::{
     Action, ConsumerOptions, InvalidRanges, KeyShared, ReaderStart, SeekError, SeekTo, SegmentConsumer, StickyRanges,
     UnsubscribeError,
@@ -1206,8 +1207,37 @@ fn subscribe_failures() {
     t.consumer.on_subscribe_failed(2, RegisterError::Unavailable("down".into()), t.now);
     t.advance(Duration::from_secs(5));
     assert_eq!(t.actions(), [Action::Connect { generation: 3 }]);
-    t.consumer.on_subscribe_failed(3, refused(ServerError::TopicNotFound), t.now);
+    t.consumer.on_subscribe_failed(3, full(), t.now);
+    t.advance(Duration::from_secs(5));
+    assert_eq!(t.actions(), [Action::Connect { generation: 4 }]);
+    t.consumer.on_subscribe_failed(4, refused(ServerError::TopicNotFound), t.now);
     assert_eq!(t.actions(), [Action::Closed]);
+}
+
+/// A broker that has as many connections as it takes.
+fn full() -> RegisterError {
+    let error = EnumValue::Known(ServerError::NotAllowedError);
+    RegisterError::Connection(ConnectionError::Refused { error, message: "too many connections".into() })
+}
+
+/// The first subscribe is tried again until the operation timeout, here of a second: the backoff would go on to 1.5 s,
+/// but the last try comes as the time is up.
+#[test]
+fn the_first_subscribe_is_tried_once_more_as_its_time_is_up() {
+    let mut t = Test::new(options());
+    assert_eq!(t.actions(), [Action::Connect { generation: 1 }]);
+    let (started, mut generation) = (t.now, 1);
+    let unavailable = || RegisterError::Unavailable("down".into());
+    while t.now < started + Duration::from_secs(1) {
+        t.consumer.on_subscribe_failed(generation, unavailable(), t.now);
+        let next = t.consumer.poll_timeout().expect("a backoff");
+        t.advance(next - t.now);
+        generation += 1;
+        assert_eq!(t.actions(), [Action::Connect { generation }]);
+    }
+    assert_eq!((generation, t.now - started), (5, Duration::from_secs(1)));
+    t.consumer.on_subscribe_failed(generation, unavailable(), t.now);
+    assert_eq!(t.actions(), [Action::Subscribed(Err(unavailable())), Action::Closed]);
 }
 
 /// Which refusals of a subscribe are worth retrying. For the first one, Go's `TestIsNonRetriableSubscribeError`. Java's
@@ -1227,8 +1257,8 @@ fn which_refusals_of_a_subscribe_are_worth_retrying() {
         ServerError::IncompatibleSchema,
         ServerError::ConsumerAssignError,
         ServerError::NotAllowedError,
-    ]
-    .map(refused);
+    ];
+    let for_good: Vec<_> = for_good.map(refused).into_iter().chain([full()]).collect();
     let retried = [
         refused(ServerError::ServiceNotReady),
         refused(ServerError::MetadataError),

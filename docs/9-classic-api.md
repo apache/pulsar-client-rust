@@ -251,7 +251,7 @@ ids come by name.
   `regex-lite` crate, which refuses some of Java's: look-around, backreferences, `\p{…}`, `\Q…\E` and operations on
   character classes.
 - **The topics come from a broker,** any of the service URL's, with `CommandGetTopicsOfNamespace`, which is sent again
-  if its connection closes before the answer, until the operation timeout. The consumer asks before it subscribes, then
+  as a lookup is ([4](4-connections.md) §3), until the operation timeout. The consumer asks before it subscribes, then
   every minute by default, with the hash of the topics that it has: if they are still the same, the broker only says so.
   The broker leaves out the topics that don't match, unless the pattern is longer than it takes, 50 characters by
   default: then the consumer does. A partitioned topic is listed as its partitions that exist, so the consumer looks no

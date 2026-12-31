@@ -262,9 +262,10 @@ fn run_loop(
                 () = jobs.select_next_some() => {}
             }
         };
+        // What is under way ends here, such as a create that waits for a broker: its caller hears that the client
+        // closed.
+        drop(jobs);
         let _ = client.close().await;
-        // Jobs still running end with the client closed.
-        while jobs.next().await.is_some() {}
         ack
     });
     drop(runtime);

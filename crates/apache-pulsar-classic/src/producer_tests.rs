@@ -466,6 +466,87 @@ fn create_tries_again_while_the_broker_isnt_ready() {
     });
 }
 
+/// Java's client asks again after any failure that can pass (`PulsarClientImpl.getPartitionedTopicMetadata`): a create
+/// waits out a broker's trouble with its metadata, as it asks for the topic's partitions, and for the broker that has
+/// it. If that doesn't pass, it fails at the operation timeout, and says why.
+#[test]
+fn create_waits_out_a_brokers_trouble_with_its_metadata() {
+    use proto::ServerError::{MetadataError, PersistenceError, UnknownError};
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        server.with(|w| {
+            w.fail_partition_lookups.extend([MetadataError, PersistenceError, UnknownError]);
+            w.fail_lookups.extend([MetadataError, PersistenceError, UnknownError]);
+        });
+        client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap();
+        assert_eq!((server.received(Type::PARTITIONED_METADATA), server.received(Type::LOOKUP)), (4, 4));
+        client.close().await.unwrap();
+
+        let client = quick_client(&server).await;
+        server.with(|w| w.fail_partition_lookups.extend([MetadataError; 10]));
+        let error = client.new_producer(Schema::string()).topic(TOPIC).create().await.unwrap_err();
+        let why = format!("Timeout: the partitions of {TOPIC} timed out: Other: broker error MetadataError: {TOPIC}: ");
+        assert!(error.to_string().starts_with(&why), "{error}");
+        client.close().await.unwrap();
+    });
+}
+
+/// A broker that isn't ready for a lookup is asked again over another connection. The producer on the first one stays
+/// on it, where Java's would register again, and the connection closes with the producer.
+#[test]
+fn a_broker_that_isnt_ready_for_a_lookup_keeps_its_producers() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let client = local_client(&server).await;
+        let create = || client.new_producer(Schema::string()).topic(TOPIC).create();
+        let first = create().await.unwrap();
+        server.with(|w| w.fail_partition_lookups.push_back(proto::ServerError::ServiceNotReady));
+        let second = create().await.unwrap();
+        first.send("first".into()).await.unwrap();
+        second.send("second".into()).await.unwrap();
+        assert_eq!(server.received(Type::PRODUCER), 2);
+        assert_eq!(server.world.borrow().open_connections(), [0, 1]);
+        first.close().await.unwrap();
+        wait_until("its connection closes", || server.world.borrow().open_connections() == [1]).await;
+        second.send("again".into()).await.unwrap();
+        assert_eq!((server.received(Type::PRODUCER), stored_values(&server).len()), (2, 3));
+        client.close().await.unwrap();
+    });
+}
+
+/// The broker of a topic has as many connections as it takes: a create and a subscribe fail with that, at once. The
+/// producer that the topic had, before it moved there, keeps trying, and its message waits.
+#[test]
+fn a_topics_broker_that_takes_no_more_connections() {
+    run(async {
+        let server = WorldServer::start(world()).await;
+        let full = WorldServer::start(World::default()).await;
+        full.with(|w| w.refuse_connections = Some(proto::ServerError::NotAllowedError));
+        let client = local_client(&server).await;
+        let create = || client.new_producer(Schema::string()).topic(TOPIC).create();
+        let producer = create().await.unwrap();
+        let elsewhere = full.world.borrow().lookup.clone();
+        let here = server.with(|w| {
+            w.unload(TOPIC, 0);
+            std::mem::replace(&mut w.lookup, elsewhere)
+        });
+        let why = "Other: broker refused the connection: NotAllowedError: Reached the maximum number of connections";
+        assert_eq!(create().await.unwrap_err().to_string(), why);
+        let subscribe = client.new_consumer(Schema::string()).topics([TOPIC, PARTITIONED]).subscription_name("s");
+        assert_eq!(subscribe.subscribe().await.unwrap_err().to_string(), why);
+        let tries = full.received(Type::CONNECT);
+        let twice = Box::pin(wait_until("it tries twice", || full.received(Type::CONNECT) >= tries + 2));
+        let Either::Right(((), sent)) = select(Box::pin(producer.send("waits".into())), twice).await else {
+            panic!("stored by a broker that takes no connection");
+        };
+        server.with(|w| w.lookup = here);
+        sent.await.unwrap();
+        assert_eq!(stored_values(&server), ["waits"]);
+        client.close().await.unwrap();
+    });
+}
+
 /// Java `ClientErrorsTest.testProducerCreateFailAfterRetryTimeout`: a create whose registration gets no answer fails
 /// once the operation timeout is over, and closes that registration. The producer's name is free then, though the
 /// broker gets to the registration later.
@@ -737,6 +818,53 @@ fn the_thread_safe_client_creates_on_its_loops() {
         })
     });
     assert_eq!(rt.block_on(async { stored_values(&server) }), ["from a thread"]);
+}
+
+/// Java `PulsarClientImplTest.testCloseClosesConnectionWhenShutdownStartsDuringEventLoopTask`, only on master: a client
+/// closes, though a create waits for a broker that took its connection and doesn't answer. The create fails, and the
+/// broker sees the connection end.
+#[test]
+fn closing_the_client_ends_a_create_that_waits_for_its_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let builder = PulsarClient::builder().service_url(format!("pulsar://{}", listener.local_addr().unwrap()));
+    let builder = builder.connection_timeout(Duration::from_secs(60));
+    let client = futures_executor::block_on(builder.build()).unwrap();
+    std::thread::scope(|threads| {
+        let create = || client.new_producer(Schema::string()).topic(TOPIC).create();
+        let create = threads.spawn(move || futures_executor::block_on(create()).unwrap_err());
+        let (mut connection, _) = listener.accept().unwrap();
+        let closing = Instant::now();
+        futures_executor::block_on(client.close()).unwrap();
+        assert!(closing.elapsed() < Duration::from_secs(10), "{:?}", closing.elapsed());
+        assert_eq!(create.join().unwrap().kind(), ErrorKind::AlreadyClosed);
+        // Reaches the end only if the client closed its end.
+        connection.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::io::Read::read_to_end(&mut connection, &mut Vec::new()).unwrap();
+    });
+}
+
+/// A client closes what a broker is registering for it, a consumer on each partition here, and waits for the answers as
+/// for any other producer or consumer that closes: for all of them at once, when the broker gives none.
+#[test]
+fn closing_the_client_closes_what_is_registering_at_once() {
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(WorldServer::start(world()));
+    server.with(|w| w.hold_subscribes = true);
+    let timeout = Duration::from_secs(2);
+    let builder = PulsarClient::builder().service_url(server.url()).operation_timeout(timeout);
+    let client = futures_executor::block_on(builder.build()).unwrap();
+    std::thread::scope(|threads| {
+        let consumer = || client.new_consumer(Schema::string()).topic(PARTITIONED).subscription_name("s");
+        let subscribe = threads.spawn(move || futures_executor::block_on(consumer().subscribe()).unwrap_err());
+        rt.block_on(wait_until("the broker has them all", || server.received(Type::SUBSCRIBE) == 3));
+        server.hold_output(true);
+        let closing = Instant::now();
+        let close = threads.spawn(|| futures_executor::block_on(client.close()).unwrap());
+        rt.block_on(wait_until("the client is closed", || close.is_finished()));
+        assert_eq!(server.received(Type::CLOSE_CONSUMER), 3);
+        assert!(closing.elapsed() < timeout * 2, "{:?}", closing.elapsed());
+        assert_eq!(subscribe.join().unwrap().kind(), ErrorKind::AlreadyClosed);
+    });
 }
 
 #[test]

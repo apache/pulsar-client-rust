@@ -36,6 +36,7 @@ use apache_pulsar_protocol::proto::{BaseCommand, CommandCloseProducer, CommandPr
 use buffa::MessageView;
 use bytes::Bytes;
 use futures_channel::mpsc;
+use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
 
@@ -203,15 +204,16 @@ impl Links {
         }));
     }
 
-    /// Closes the registrations that never completed, so a queued wait-for-exclusive producer leaves the broker's
-    /// line. Dropping them unregisters their producer ids.
+    /// Closes the registrations that never completed, all at once, so a queued wait-for-exclusive producer leaves the
+    /// broker's line. Dropping them unregisters their producer ids.
     pub async fn close_unfinished(&mut self) {
         let pending: Vec<(ConnHandle, u64)> =
             self.registering.values().filter_map(|registered| registered.borrow().clone()).collect();
         self.registrations = FuturesUnordered::new();
-        for (connection, producer_id) in pending {
+        let close = async |(connection, producer_id): (ConnHandle, u64)| {
             let _ = connection.request(move |request_id| close_command(producer_id, request_id)).await;
-        }
+        };
+        join_all(pending.into_iter().map(close)).await;
     }
 }
 

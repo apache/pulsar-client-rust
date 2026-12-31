@@ -30,6 +30,7 @@
 
 mod acks;
 mod compaction;
+mod connections;
 mod env;
 mod key_shared;
 mod last_message_ids;
@@ -96,6 +97,7 @@ fn main() {
         reader::TESTS,
         reader_topics::TESTS,
         producers::TESTS,
+        connections::TESTS,
     ];
     let tests = TESTS.iter().chain(modules.into_iter().flatten()).map(|&(name, test)| {
         let env = env.clone();

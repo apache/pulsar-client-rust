@@ -474,7 +474,8 @@ fn a_missing_topic_is_created_or_not_found() {
     });
 }
 
-/// A broker without scalable topics fails the subscribe, and is sent nothing scalable (C15).
+/// A broker without scalable topics fails the subscribe, and is sent nothing scalable (C15), be it the topic's or its
+/// controller's.
 #[test]
 fn a_broker_without_scalable_topics_is_refused() {
     run(async {
@@ -486,6 +487,15 @@ fn a_broker_without_scalable_topics_is_refused() {
         let error = subscribe.await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnsupportedBroker, "{error}");
         assert_eq!(server.received(Type::SCALABLE_TOPIC_LOOKUP) + server.received(Type::SCALABLE_TOPIC_SUBSCRIBE), 0);
+        client.close().await.unwrap();
+
+        let (controller, server) = (server, WorldServer::start(self::world(1)).await);
+        server.with(|w| w.controller.url = Some(controller.url()));
+        let client = local_client(&server).await;
+        let subscribe = client.new_stream_consumer(Schema::bytes()).topic(TOPIC).subscription_name(SUB).subscribe();
+        let error = subscribe.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnsupportedBroker, "{error}");
+        assert_eq!((controller.received(Type::CONNECT), controller.received(Type::SCALABLE_TOPIC_SUBSCRIBE)), (2, 0));
         client.close().await.unwrap();
     });
 }

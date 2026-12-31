@@ -30,7 +30,7 @@ mod schemas;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apache_pulsar::{
     Checkpoint, ClientBuilder, CompressionPolicy, CompressionType, ErrorKind, Local, Message, ProducerAccessMode,
@@ -50,6 +50,7 @@ const TESTS: &[Test] = &[
     ("plaintext_proxy", plaintext_proxy),
     ("tls_with_token", tls_with_token),
     ("tls_with_client_certificate", tls_with_client_certificate),
+    ("a_refused_client_certificate_fails_at_once", a_refused_client_certificate_fails_at_once),
     ("missing_credentials_are_refused", missing_credentials_are_refused),
     ("a_java_consumer_reads_what_was_produced", a_java_consumer_reads_what_was_produced),
     ("a_java_consumer_reads_rust_batches", a_java_consumer_reads_rust_batches),
@@ -186,6 +187,24 @@ fn tls_with_client_certificate(env: &Env) {
             let policy = TlsPolicy::pem(env.ca(), env.client_cert(), env.client_key());
             let builder = token_client(url, Some(env.token.clone())).tls_policy(policy);
             produce_once(builder).await.unwrap_or_else(|e| panic!("{url}, with a token: {e}"));
+        });
+    }
+}
+
+/// A broker, or a proxy, that refuses the client's certificate, an expired one here, says so with a TLS alert: a create
+/// fails with it long before the operation timeout. Java `TlsProducerConsumerTest`'s
+/// `testMissingTlsClientCertificateFailsWithoutRetry`, only on master, for a broker that misses the certificate.
+fn a_refused_client_certificate_fails_at_once(env: &Env) {
+    let (chain, key) = env.expired_certificate();
+    for url in [env::BROKER_TLS_URL, env::PROXY_TLS_URL] {
+        run(async {
+            let expired = TlsAuthentication::from_pem_files(&chain, &key).unwrap();
+            let builder = local::PulsarClient::builder().service_url(url).tls_policy(trusting(env));
+            let started = Instant::now();
+            let error = produce_once(builder.authentication(expired)).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidConfiguration, "{url}: {error}");
+            assert!(error.to_string().ends_with("received fatal alert: CertificateExpired"), "{url}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{url}: {:?}", started.elapsed());
         });
     }
 }

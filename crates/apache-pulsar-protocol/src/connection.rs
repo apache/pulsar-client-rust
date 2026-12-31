@@ -67,7 +67,7 @@ pub struct ConnectOptions {
     pub handshake_timeout: Duration,
     /// How long a request may wait for its response.
     pub operation_timeout: Duration,
-    /// How often to ping an otherwise idle broker. A ping still unanswered at the next tick closes the
+    /// How often to ping an otherwise idle broker; zero not to. A ping still unanswered at the next tick closes the
     /// connection.
     pub keepalive_interval: Duration,
 }
@@ -187,6 +187,9 @@ pub enum ConnectionError {
     TooManyAuthRounds,
     #[error("authentication failed: {0}")]
     Authentication(String),
+    /// The broker's TLS alert for a client certificate that it doesn't take, or that it misses.
+    #[error("the broker refused the client's certificate: {0}")]
+    Certificate(String),
     #[error("the broker does not support {0}")]
     UnsupportedBroker(&'static str),
     #[error("the connection is not ready")]
@@ -198,8 +201,8 @@ pub enum ConnectionError {
 }
 
 impl ConnectionError {
-    /// Whether reconnecting can help. Refusals for authentication or authorization, and an unsupported broker,
-    /// won't be fixed by trying again.
+    /// Whether reconnecting can help. Refusals for authentication or authorization, of the client's certificate, or as
+    /// the broker has as many connections as it takes, and an unsupported broker, won't be fixed by trying again.
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Refused { error, .. } => !matches!(
@@ -208,7 +211,9 @@ impl ConnectionError {
                     ServerError::AuthenticationError | ServerError::AuthorizationError | ServerError::NotAllowedError
                 )
             ),
-            Self::UnsupportedBroker(_) | Self::TooManyAuthRounds | Self::Authentication(_) => false,
+            Self::UnsupportedBroker(_) | Self::TooManyAuthRounds | Self::Authentication(_) | Self::Certificate(_) => {
+                false
+            }
             _ => true,
         }
     }
@@ -521,7 +526,8 @@ impl Connection {
                         self.decoder.set_max_message_size(max);
                     }
                     self.state = State::Ready;
-                    self.next_keepalive = Some(now + self.options.keepalive_interval);
+                    let interval = self.options.keepalive_interval;
+                    self.next_keepalive = (!interval.is_zero()).then(|| now + interval);
                     self.broker = Some(info.clone());
                     self.events.push_back(Event::Connected(info));
                     Ok(())
